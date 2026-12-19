@@ -26,6 +26,7 @@ struct ServerState {
     next_id: u64,
     collections: BTreeMap<String, BTreeMap<String, Value>>,
     pod_logs: BTreeMap<(String, String), String>,
+    pod_log_errors: BTreeMap<(String, String), (StatusCode, String)>,
     writes: Vec<RecordedWrite>,
 }
 
@@ -58,6 +59,20 @@ impl MockApiserver {
     /// Clears the recorded write log between test steps.
     pub(crate) fn clear_writes(&self) {
         self.lock().writes.clear();
+    }
+
+    /// Configures `GET /api/v1/namespaces/{namespace}/pods/{pod_name}/log` to return an HTTP error status.
+    pub(crate) fn set_pod_log_error(
+        &self,
+        namespace: &str,
+        pod_name: &str,
+        code: StatusCode,
+        message: &str,
+    ) {
+        self.lock().pod_log_errors.insert(
+            (namespace.to_string(), pod_name.to_string()),
+            (code, message.to_string()),
+        );
     }
 
     /// Inserts or replaces an object directly in storage without recording a client write.
@@ -304,6 +319,14 @@ impl MockApiserver {
         if method == Method::GET
             && let Some((ns, pod_name)) = parse_pod_log_path(&path)
         {
+            if let Some((err_code, err_msg)) = self
+                .lock()
+                .pod_log_errors
+                .get(&(ns.clone(), pod_name.clone()))
+                .cloned()
+            {
+                return status_response(err_code, "LogError", &err_msg);
+            }
             let maybe_log = self.lock().pod_logs.get(&(ns, pod_name)).cloned();
             return match maybe_log {
                 Some(text) => text_response(StatusCode::OK, &apply_pod_log_params(&text, &query)),

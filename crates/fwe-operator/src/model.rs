@@ -1783,9 +1783,52 @@ async fn fetch_verify_job_pod_log(
         .await
     {
         Ok(log) => Ok(Some(log)),
-        Err(kube::Error::Api(resp)) if resp.code == 404 => Ok(None),
+        Err(kube::Error::Api(resp)) if matches!(resp.code, 400 | 404) => Ok(None),
         Err(err) => Err(err.into()),
     }
+}
+
+fn prev_status_matches_current_spec_files(
+    prev_status: Option<&FweModelStatus>,
+    spec: &FweModelSpec,
+) -> bool {
+    let Some(st) = prev_status else {
+        return false;
+    };
+    st.nodes.iter().any(|node_st| {
+        if node_st.files.len() != spec.files.len() {
+            return false;
+        }
+        let files_match = spec.files.iter().zip(&node_st.files).all(|(spec_f, memo)| {
+            if memo.path != spec_f.path {
+                return false;
+            }
+            match (
+                normalize_sha256(&spec_f.sha256),
+                normalize_sha256(&memo.sha256),
+            ) {
+                (Ok(a), Ok(b)) => a == b,
+                _ => false,
+            }
+        });
+        if !files_match {
+            return false;
+        }
+        match (&spec.store, &node_st.store) {
+            (None, None) => true,
+            (Some(spec_st), Some(memo_st)) => {
+                memo_st.path == spec_st.path
+                    && match (
+                        normalize_sha256(&spec_st.sha256),
+                        normalize_sha256(&memo_st.sha256),
+                    ) {
+                        (Ok(a), Ok(b)) => a == b,
+                        _ => false,
+                    }
+            }
+            _ => false,
+        }
+    })
 }
 
 async fn delete_job_if_exists(jobs_api: &Api<Job>, job_name: &str) -> Result<(), OperatorError> {
@@ -2570,7 +2613,9 @@ pub async fn reconcile_fwemodel(
                     JobPhase::Failed(reason) => {
                         let detail =
                             fetch_verify_job_pod_log(client, namespace, &job_name, job_uid)
-                                .await?
+                                .await
+                                .ok()
+                                .flatten()
                                 .and_then(|log| {
                                     log.lines()
                                         .rev()
@@ -2738,9 +2783,11 @@ pub async fn reconcile_fwemodel(
     outcome.all_verified = all_verified;
 
     let any_verified_for_current_primary = next_nodes.iter().any(|n| n.verified);
+    let can_retain_prev_routed_layers = any_verified_for_current_primary
+        && prev_status_matches_current_spec_files(prev_status, &model.spec);
     let routed_layers = match latest_routed_layers {
         Some(layers) => layers,
-        None if any_verified_for_current_primary => {
+        None if can_retain_prev_routed_layers => {
             prev_status.map_or_else(Vec::new, |s| s.routed_layers.clone())
         }
         None => Vec::new(),
@@ -4299,6 +4346,132 @@ mod tests {
             out_fixed_retry.scheduled_jobs,
             vec![fix_job],
             "files fixed on disk before failure ingestion must not be locked out by cooldown"
+        );
+
+        // 4. HTTP 400 (`ContainerCreating`) or 502 (`kubelet unreachable`) on `pods/{pod}/log`
+        //    during failed Job ingestion never wedges reconciliation or starves sibling roots:
+        server.seed("/api/v1/nodes", &sample_cluster_node("node-log-400"))?;
+        server.seed("/api/v1/nodes", &sample_cluster_node("node-log-502"))?;
+        let mut log_err_model =
+            sample_fwemodel("log-err", "inference", &["node-log-400", "node-log-502"]);
+        log_err_model.metadata.uid = Some("00000000-0000-0000-0000-000000000203".to_string());
+        server.seed(&models_col, &log_err_model)?;
+        let job_400 = verify_job_name("log-err", "node-log-400");
+        let job_502 = verify_job_name("log-err", "node-log-502");
+        let _ = reconcile_fwemodel(&client, &cfg, "inference", "log-err", None, t0).await?;
+
+        server.fail_job("inference", &job_400, "DeadlineExceeded", Some("ignored"))?;
+        server.fail_job("inference", &job_502, "DeadlineExceeded", Some("ignored"))?;
+        let jobs_col = "/apis/batch/v1/namespaces/inference/jobs";
+        let uid_400 = server
+            .get_stored::<Job>(jobs_col, &job_400)
+            .and_then(|j| j.metadata.uid)
+            .unwrap_or_default();
+        let uid_502 = server
+            .get_stored::<Job>(jobs_col, &job_502)
+            .and_then(|j| j.metadata.uid)
+            .unwrap_or_default();
+        server.set_pod_log_error(
+            "inference",
+            &format!("{job_400}-{uid_400}-pod-0"),
+            http::StatusCode::BAD_REQUEST,
+            "container verify-model in pod is waiting to start: MountVolume.SetUp failed",
+        );
+        server.set_pod_log_error(
+            "inference",
+            &format!("{job_502}-{uid_502}-pod-0"),
+            http::StatusCode::BAD_GATEWAY,
+            "kubelet proxy connection refused",
+        );
+
+        let out_log_errs = reconcile_fwemodel(
+            &client,
+            &cfg,
+            "inference",
+            "log-err",
+            None,
+            t0 + SignedDuration::from_secs(10),
+        )
+        .await?;
+        assert_eq!(out_log_errs.failed_jobs.len(), 2);
+        assert!(server.get_stored::<Job>(jobs_col, &job_400).is_none());
+        assert!(server.get_stored::<Job>(jobs_col, &job_502).is_none());
+
+        // 5. Updating `spec.files` to a new model digest without a new `routedLayers` payload
+        //    clears stale `status.routedLayers` from the superseded model even if `prev_status` survived:
+        use fwe_operator_api::ModelRoutedLayerLayout;
+        server.seed("/api/v1/nodes", &sample_cluster_node("node-rl"))?;
+        let mut rl_model = sample_fwemodel("rl-swap", "inference", &["node-rl"]);
+        rl_model.metadata.uid = Some("00000000-0000-0000-0000-000000000204".to_string());
+        server.seed(&models_col, &rl_model)?;
+        let rl_job = verify_job_name("rl-swap", "node-rl");
+        let _ = reconcile_fwemodel(&client, &cfg, "inference", "rl-swap", None, t0).await?;
+        let mut rep_with_rl: VerifyJobReport =
+            serde_json::from_str(&sample_report_json("node-rl", 1_766_140_000, 1_766_140_000))?;
+        rep_with_rl.verify_store_stdout = Some(
+            "verify-store OK: layout equals the GGUF plan; 256 records in 1 layers byte-equal (8060928 bytes)"
+                .to_string(),
+        );
+        rep_with_rl.routed_layers = vec![ModelRoutedLayerLayout {
+            layer: 3,
+            n_experts: 256,
+            gate_type: 17,
+            up_type: 17,
+            down_type: 18,
+            gate_bytes: 2_424_832,
+            up_bytes: 2_424_832,
+            down_bytes: 3_211_264,
+        }];
+        server.complete_job_with_log(
+            "inference",
+            &rl_job,
+            &serde_json::to_string(&rep_with_rl)?,
+        )?;
+        let _ = reconcile_fwemodel(&client, &cfg, "inference", "rl-swap", None, t0).await?;
+
+        // Swap `spec.files[0].sha256` to a new digest while keeping `prev_status` untouched (simulating
+        // a status-patch conflict on the scheduling tick), and complete the new Job with `routed_layers = []`:
+        let mut swapped: FweModel = server
+            .get_stored(&models_col, "rl-swap")
+            .ok_or("missing rl-swap")?;
+        assert_eq!(
+            swapped.status.as_ref().map(|s| s.routed_layers.len()),
+            Some(1)
+        );
+        let new_sha = "9999999999999999999999999999999999999999999999999999999999999999";
+        swapped.spec.files[0].sha256 = new_sha.to_string();
+        swapped.spec.store = None;
+        swapped.metadata.generation = Some(2);
+        let fresh_job = build_model_verify_job(
+            &swapped,
+            &swapped.spec.roots[0],
+            None,
+            None,
+            Some(600),
+            "ghcr.io/xerootg/fwe-engine:test",
+        )?;
+        server.seed(&models_col, &swapped)?;
+        server.seed(jobs_col, &fresh_job)?;
+        let mut rep_dense: VerifyJobReport =
+            serde_json::from_str(&sample_report_json("node-rl", 1_766_140_000, 1_766_140_000))?;
+        rep_dense.files[0].sha256 = new_sha.to_string();
+        rep_dense.store = None;
+        rep_dense.verify_store_stdout = None;
+        rep_dense.routed_layers = Vec::new();
+        server.complete_job_with_log("inference", &rl_job, &serde_json::to_string(&rep_dense)?)?;
+
+        let out_swapped =
+            reconcile_fwemodel(&client, &cfg, "inference", "rl-swap", None, t0).await?;
+        assert!(out_swapped.all_verified);
+        let stored_swapped: FweModel = server
+            .get_stored(&models_col, "rl-swap")
+            .ok_or("missing rl-swap")?;
+        assert!(
+            stored_swapped
+                .status
+                .as_ref()
+                .is_some_and(|s| s.routed_layers.is_empty()),
+            "stale routedLayers from previous model digest must not leak onto new model"
         );
         Ok(())
     }
