@@ -1,0 +1,79 @@
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: fweservings.fwe.xerootg.github.io
+spec:
+  group: fwe.xerootg.github.io
+  names:
+    kind: FweServing
+    plural: fweservings
+    singular: fweserving
+  scope: Namespaced
+  versions:
+  - name: v1alpha1
+    schema:
+      openAPIV3Schema:
+        description: Auto-generated derived type for FweServingSpec via `CustomResource`
+        properties:
+          spec:
+            description: Declares one logical serving deployment across one or more node-pinned backends.
+            properties:
+              phase:
+                default: Parked
+                description: Desired rollout phase (`Parked`, `Canary`, or `Serving`).
+                enum:
+                - Parked
+                - Canary
+                - Serving
+                type: string
+            type: object
+          status:
+            description: Observed status subresource for [`FweServing`].
+            nullable: true
+            properties:
+              conditions:
+                description: Reconciled serving rollout conditions.
+                items:
+                  description: Kubernetes status condition attached to an `fwe-operator` custom resource.
+                  properties:
+                    lastTransitionTime:
+                      description: RFC 3339 timestamp of the last status transition.
+                      nullable: true
+                      type: string
+                    message:
+                      description: Human-readable message naming the exact condition and next action.
+                      type: string
+                    observedGeneration:
+                      description: "`.metadata.generation` observed when this condition was evaluated."
+                      format: int64
+                      nullable: true
+                      type: integer
+                    reason:
+                      description: Programmatic PascalCase token describing the last transition cause.
+                      type: string
+                    status:
+                      description: Condition truth value (`True`, `False`, or `Unknown`).
+                      enum:
+                      - "True"
+                      - "False"
+                      - Unknown
+                      type: string
+                    type:
+                      description: PascalCase condition type (`Verified`, `Probed`, `Ready`, `Failed`).
+                      type: string
+                  required:
+                  - message
+                  - reason
+                  - status
+                  - type
+                  type: object
+                type: array
+            type: object
+        required:
+        - spec
+        title: FweServing
+        type: object
+    served: true
+    storage: true
+    subresources:
+      status: {}

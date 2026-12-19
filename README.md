@@ -1,0 +1,44 @@
+# fwe-operator
+
+Kubernetes operator for [`fwe-engine`](https://github.com/xerootg/fwe-engine), managing model verification, routed-expert placement sets, node hardware capability status, canary digest checks, and serving rollouts across heterogeneous GPU and CPU nodes.
+
+## Git-Owns-Intent Rule
+
+Git holds all **decided** intent; the operator owns only **computed** runtime state:
+
+- **Decided in Git (`spec`):** which model shards and store exist (`FweModel`), which nodes serve them, slot counts, context budgets, client classes, expert bank sizes, routing histograms (`FweExpertPlacement`), and the target rollout phase (`FweServing.spec.phase`: `Parked`, `Canary`, or `Serving`).
+- **Computed by the operator (`status` and owned child resources):** per-file digest verification Jobs, deterministic expert placement set `ConfigMap`s, observed node capability snapshots (`FweNode`), generated serving `Deployment`s, canary digest verdicts, and router backend list updates.
+
+The operator never writes back to Git and never edits user-authored `spec` fields.
+
+## Workspace Layout and Crate Firewalls
+
+All crates forbid `unsafe` code at compile time (`unsafe_code = "forbid"`).
+
+- [`crates/fwe-place`](crates/fwe-place): Pure routed-expert placement planner and `.set` parser/formatter. Carries zero Kubernetes or network I/O dependencies.
+- [`crates/fwe-operator-api`](crates/fwe-operator-api): Custom Resource Definition types (`FweModel`, `FweServing`, `FweExpertPlacement`, `FweNode`) under API group `fwe.xerootg.github.io/v1alpha1`, OpenAPI v3 schema emission, and the `crdgen` binary writing [`deploy/crds/`](deploy/crds). Depends only on `kube`'s `derive` surface with no HTTP client, TLS stack, or controller runtime.
+- [`crates/fwe-operator`](crates/fwe-operator): Reconcile controllers, child resource templates, and the `fwe-operator` CLI binary (including offline break-glass manifest rendering).
+
+## Regenerating CRDs
+
+[`deploy/crds/`](deploy/crds) is committed and verified against the Rust types in `cargo test`. After changing any CRD schema or the single `API_GROUP` constant in `crates/fwe-operator-api/src/lib.rs`, regenerate the manifests with:
+
+```sh
+cargo run -p fwe-operator-api --bin crdgen
+```
+
+## Verification Gates
+
+Every change must pass all five gates on both `amd64` and `arm64`:
+
+```sh
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo clippy --workspace --no-default-features --all-targets -- -D warnings
+cargo test --workspace
+cargo test --workspace --release
+```
+
+## Licence
+
+`fwe-operator` is licensed under the GNU Affero General Public License v3.0 only (`AGPL-3.0-only`); see [`LICENSE`](LICENSE). Combining `GPL-3.0-only` crates from `fwe-engine` (`fwe-core`, `fwe-formats`) into this `AGPL-3.0-only` network service is permitted under GPLv3 section 13.

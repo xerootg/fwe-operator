@@ -1,0 +1,78 @@
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: fweexpertplacements.fwe.xerootg.github.io
+spec:
+  group: fwe.xerootg.github.io
+  names:
+    kind: FweExpertPlacement
+    plural: fweexpertplacements
+    singular: fweexpertplacement
+  scope: Namespaced
+  versions:
+  - name: v1alpha1
+    schema:
+      openAPIV3Schema:
+        description: Auto-generated derived type for FweExpertPlacementSpec via `CustomResource`
+        properties:
+          spec:
+            description: >-
+              Declares routed-expert placement inputs (model, routing histogram, bank and box
+              budgets).
+            properties:
+              model:
+                description: Name of the `FweModel` in the same namespace whose expert layout is planned.
+                type: string
+            required:
+            - model
+            type: object
+          status:
+            description: Observed status subresource for [`FweExpertPlacement`].
+            nullable: true
+            properties:
+              conditions:
+                description: Reconciled placement and advertised-set conditions.
+                items:
+                  description: Kubernetes status condition attached to an `fwe-operator` custom resource.
+                  properties:
+                    lastTransitionTime:
+                      description: RFC 3339 timestamp of the last status transition.
+                      nullable: true
+                      type: string
+                    message:
+                      description: Human-readable message naming the exact condition and next action.
+                      type: string
+                    observedGeneration:
+                      description: "`.metadata.generation` observed when this condition was evaluated."
+                      format: int64
+                      nullable: true
+                      type: integer
+                    reason:
+                      description: Programmatic PascalCase token describing the last transition cause.
+                      type: string
+                    status:
+                      description: Condition truth value (`True`, `False`, or `Unknown`).
+                      enum:
+                      - "True"
+                      - "False"
+                      - Unknown
+                      type: string
+                    type:
+                      description: PascalCase condition type (`Verified`, `Probed`, `Ready`, `Failed`).
+                      type: string
+                  required:
+                  - message
+                  - reason
+                  - status
+                  - type
+                  type: object
+                type: array
+            type: object
+        required:
+        - spec
+        title: FweExpertPlacement
+        type: object
+    served: true
+    storage: true
+    subresources:
+      status: {}
