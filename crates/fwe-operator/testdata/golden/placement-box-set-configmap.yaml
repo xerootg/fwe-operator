@@ -1,0 +1,26 @@
+apiVersion: v1
+kind: ConfigMap
+data:
+  box-a.set: |
+    5 2
+    5 0
+    3 1
+metadata:
+  annotations:
+    fwe.xerootg.github.io/box-name: box-a
+    fwe.xerootg.github.io/placement-name: glm-flash-boxes
+    fwe.xerootg.github.io/set-sha256: 4bad271147e1d4565db2053d715d2aadf4fecec0901d93120e05e362d30837c5
+  labels:
+    app.kubernetes.io/component: expert-placement-set
+    app.kubernetes.io/managed-by: fwe-operator
+    fwe.xerootg.github.io/box: box-a
+    fwe.xerootg.github.io/placement: glm-flash-boxes
+  name: glm-flash-boxes-box-a-set
+  namespace: inference
+  ownerReferences:
+  - apiVersion: fwe.xerootg.github.io/v1alpha1
+    blockOwnerDeletion: true
+    controller: true
+    kind: FweExpertPlacement
+    name: glm-flash-boxes
+    uid: placement-uid-1

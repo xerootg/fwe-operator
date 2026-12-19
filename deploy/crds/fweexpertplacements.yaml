@@ -16,22 +16,207 @@ spec:
         description: Auto-generated derived type for FweExpertPlacementSpec via `CustomResource`
         properties:
           spec:
-            description: >-
-              Declares a routed-expert placement resource referencing an
-              [`FweModel`](super::FweModel).
+            description: |-
+              Declares a routed-expert placement plan from a routing histogram `ConfigMap` and a
+              verified `FweModel` to per-box `.set` `ConfigMap`s and coverage status.
             properties:
+              bank:
+                description: >-
+                  Host expert bank capacity, alignment, and overlap-tail configuration against
+                  which remote sets are planned.
+                properties:
+                  alignBytes:
+                    description: >-
+                      Exact power-of-two bank slot alignment in bytes; mutually exclusive with
+                      `alignMiB`.
+                    format: uint64
+                    minimum: 0.0
+                    nullable: true
+                    type: integer
+                  alignMiB:
+                    description: >-
+                      Bank slot alignment in MiB (defaults to `2` MiB when both `alignMiB` and
+                      `alignBytes` are omitted).
+                    format: double
+                    nullable: true
+                    type: number
+                  bytes:
+                    description: Exact host bank capacity in bytes; mutually exclusive with `mib`.
+                    format: uint64
+                    minimum: 0.0
+                    nullable: true
+                    type: integer
+                  mib:
+                    description: Host bank capacity in MiB (`2^20` bytes); mutually exclusive with `bytes`.
+                    format: double
+                    nullable: true
+                    type: number
+                  overlapBytes:
+                    description: >-
+                      Exact memory-valve bank overlap tail capacity in bytes; mutually exclusive with
+                      `overlapMiB`.
+                    format: uint64
+                    minimum: 0.0
+                    nullable: true
+                    type: integer
+                  overlapMiB:
+                    description: >-
+                      Memory-valve bank overlap tail capacity in MiB (defaults to `0` when omitted);
+                      mutually exclusive with `overlapBytes`.
+                    format: double
+                    nullable: true
+                    type: number
+                type: object
+              boxes:
+                description: Remote expert boxes receiving disjoint assigned `.set` `ConfigMap`s.
+                items:
+                  description: >-
+                    One remote expert box capacity and capability declaration in
+                    [`FweExpertPlacementSpec`].
+                  properties:
+                    advertisedSet:
+                      description: >-
+                        Optional explicit `ConfigMap` reference containing the box's advertised served
+                        `.set` file.
+                      nullable: true
+                      properties:
+                        configMap:
+                          description: Name of the `ConfigMap` in the same namespace as the [`FweExpertPlacement`].
+                          type: string
+                        key:
+                          description: >-
+                            Optional `.data` key inside `configMap`; when omitted, defaults to a single
+                            entry or canonical filename.
+                          nullable: true
+                          type: string
+                      required:
+                      - configMap
+                      type: object
+                    budgetBytes:
+                      description: >-
+                        Exact box resident expert budget in bytes; mutually exclusive with `budgetGiB`
+                        and `budgetMiB`.
+                      format: uint64
+                      minimum: 0.0
+                      nullable: true
+                      type: integer
+                    budgetGiB:
+                      description: >-
+                        Box resident expert budget in GiB (`2^30` bytes); mutually exclusive with
+                        `budgetMiB` and `budgetBytes`.
+                      format: double
+                      nullable: true
+                      type: number
+                    budgetMiB:
+                      description: >-
+                        Box resident expert budget in MiB (`2^20` bytes); mutually exclusive with
+                        `budgetGiB` and `budgetBytes`.
+                      format: double
+                      nullable: true
+                      type: number
+                    combos:
+                      description: >-
+                        Optional allowed `[gate_up_ggml_type, down_ggml_type]` two-element pairs;
+                        defaults to `f53q` combos when omitted.
+                      items:
+                        items:
+                          format: uint32
+                          minimum: 0.0
+                          type: integer
+                        type: array
+                      nullable: true
+                      type: array
+                    compute:
+                      description: >-
+                        Optional compute backend family (`level-zero`, `hip`, `cuda`, `cpu`) serving
+                        experts on this box.
+                      nullable: true
+                      properties:
+                        arch:
+                          description: >-
+                            Optional target microarchitecture identifier (for example `sm_90`, `sm_121`,
+                            `gfx1151`).
+                          nullable: true
+                          type: string
+                        kind:
+                          description: Accelerator backend family (`cuda`, `hip`, `level-zero`, or `cpu`).
+                          enum:
+                          - cuda
+                          - hip
+                          - level-zero
+                          - cpu
+                          type: string
+                      required:
+                      - kind
+                      type: object
+                    name:
+                      description: Unique box identifier (used as `<box>.set` filename stem and status map key).
+                      type: string
+                    node:
+                      description: Optional target Kubernetes `Node` name hosting this remote expert box.
+                      nullable: true
+                      type: string
+                  required:
+                  - name
+                  type: object
+                type: array
+              layers:
+                description: >-
+                  Optional subset of zero-based layer indices eligible for remote box placement
+                  (all placeable routed layers when empty).
+                items:
+                  format: uint32
+                  minimum: 0.0
+                  type: integer
+                type: array
               model:
-                description: Name of the `FweModel` in the same namespace whose expert layout is planned.
+                description: >-
+                  Name of the verified `FweModel` in the same namespace whose routed-expert
+                  layout is planned.
                 type: string
+              routing:
+                description: >-
+                  Routing trace histogram `ConfigMap` reference and selection counter mode
+                  (`decode` or `decode+prompt`).
+                properties:
+                  csv:
+                    description: "`ConfigMap` holding the routing histogram CSV (`layer,expert,decode_selections,prompt_selections`)."
+                    properties:
+                      configMap:
+                        description: Name of the `ConfigMap` in the same namespace as the [`FweExpertPlacement`].
+                        type: string
+                      key:
+                        description: >-
+                          Optional `.data` key inside `configMap`; when omitted, defaults to a single
+                          entry or canonical filename.
+                        nullable: true
+                        type: string
+                    required:
+                    - configMap
+                    type: object
+                  rank:
+                    default: decode
+                    description: >-
+                      Selection counter mode used to rank experts and compute coverage shares
+                      (`decode` or `decode+prompt`).
+                    enum:
+                    - decode
+                    - decode+prompt
+                    type: string
+                required:
+                - csv
+                type: object
             required:
+            - bank
             - model
+            - routing
             type: object
           status:
             description: Observed status subresource for [`FweExpertPlacement`].
             nullable: true
             properties:
               conditions:
-                description: Reconciled placement and advertised-set conditions.
+                description: Reconciled placement and advertised-set conditions (`Ready`).
                 items:
                   description: Kubernetes status condition attached to an `fwe-operator` custom resource.
                   properties:
@@ -67,6 +252,176 @@ spec:
                   - type
                   type: object
                 type: array
+              observedGeneration:
+                description: "`.metadata.generation` of the [`FweExpertPlacement`] observed when `plan` and `sets` were published."
+                format: int64
+                nullable: true
+                type: integer
+              plan:
+                description: Computed host bank slot geometry and selection coverage shares.
+                nullable: true
+                properties:
+                  bankSlots:
+                    description: Per-group host bank slot summaries in ascending first-layer order.
+                    items:
+                      description: Host bank layout group slot summary recorded in [`PlacementPlanStatus`].
+                      properties:
+                        layers:
+                          description: Zero-based transformer layers belonging to this layout group.
+                          items:
+                            format: uint32
+                            minimum: 0.0
+                            type: integer
+                          type: array
+                        of:
+                          description: >-
+                            Total routed experts across all layers in this group (`layers.len() *
+                            n_experts`).
+                          format: uint32
+                          minimum: 0.0
+                          type: integer
+                        recordBytes:
+                          description: Byte size of one expert record (`gate + up + down`) in this group.
+                          format: uint64
+                          minimum: 0.0
+                          type: integer
+                        slots:
+                          description: Host bank slot count computed by `fwe_core::expert_bank::BankGeometry::plan`.
+                          format: uint32
+                          minimum: 0.0
+                          type: integer
+                        types:
+                          description: Three-element `[gate_type, up_type, down_type]` GGML storage type vector.
+                          items:
+                            format: uint32
+                            minimum: 0.0
+                            type: integer
+                          type: array
+                      required:
+                      - of
+                      - recordBytes
+                      - slots
+                      - types
+                      type: object
+                    type: array
+                  coverage:
+                    description: Selection coverage across the host bank, remote boxes, and local NVMe fallback.
+                    properties:
+                      bank:
+                        description: Fraction of selections over banked layers served from the host expert bank.
+                        format: double
+                        type: number
+                      boxes:
+                        additionalProperties:
+                          format: double
+                          type: number
+                        description: >-
+                          Fraction of selections served by each remote box (outside the predicted host
+                          bank).
+                        type: object
+                      nvme:
+                        description: >-
+                          Fraction of selections falling back to local NVMe when all remote boxes are
+                          online.
+                        format: double
+                        type: number
+                      nvmeIfBoxDown:
+                        additionalProperties:
+                          format: double
+                          type: number
+                        description: >-
+                          Fraction of selections falling back to local NVMe if each single remote box
+                          goes down.
+                        type: object
+                    required:
+                    - bank
+                    - nvme
+                    type: object
+                required:
+                - coverage
+                type: object
+              served:
+                additionalProperties:
+                  description: >-
+                    Advertised remote-box `.set` comparison recorded in
+                    [`FweExpertPlacementStatus::served`].
+                  properties:
+                    advertisedAt:
+                      description: RFC 3339 timestamp recorded for the advertised set snapshot.
+                      nullable: true
+                      type: string
+                    advertisedRecords:
+                      description: Count of unique `(layer, expert)` entries in the advertised set when parseable.
+                      format: uint64
+                      minimum: 0.0
+                      nullable: true
+                      type: integer
+                    extraRecords:
+                      description: >-
+                        Count of unexpected `(layer, expert)` entries present in the advertised set
+                        (omitted when zero).
+                      format: uint64
+                      minimum: 0.0
+                      nullable: true
+                      type: integer
+                    matchesPlan:
+                      description: >-
+                        Whether the box's advertised `(layer, expert)` set equals the planned set
+                        (order-independent, duplicate-free).
+                      type: boolean
+                    message:
+                      description: Human-readable mismatch or parse failure summary when `matchesPlan` is `false`.
+                      nullable: true
+                      type: string
+                    missingRecords:
+                      description: >-
+                        Count of planned `(layer, expert)` entries missing from the advertised set
+                        (omitted when zero).
+                      format: uint64
+                      minimum: 0.0
+                      nullable: true
+                      type: integer
+                  required:
+                  - matchesPlan
+                  type: object
+                description: >-
+                  Comparison of each box's advertised served `.set` against the planned set,
+                  keyed by box name.
+                type: object
+              sets:
+                additionalProperties:
+                  description: >-
+                    Published `<box>.set` `ConfigMap` summary recorded in
+                    [`FweExpertPlacementStatus::sets`].
+                  properties:
+                    bytes:
+                      description: >-
+                        Total packed expert record weight bytes (`sum(record_bytes)`) assigned to this
+                        box.
+                      format: uint64
+                      minimum: 0.0
+                      type: integer
+                    configMap:
+                      description: Name of the operator-managed `ConfigMap` holding `<box>.set`.
+                      type: string
+                    records:
+                      description: Number of `(layer, expert)` records assigned to this box.
+                      format: uint64
+                      minimum: 0.0
+                      type: integer
+                    sha256:
+                      description: >-
+                        Lowercase 64-character hexadecimal SHA-256 digest of the `<box>.set` UTF-8
+                        payload.
+                      type: string
+                  required:
+                  - bytes
+                  - configMap
+                  - records
+                  - sha256
+                  type: object
+                description: Published `<box>.set` `ConfigMap` metadata keyed by box name.
+                type: object
             type: object
         required:
         - spec
