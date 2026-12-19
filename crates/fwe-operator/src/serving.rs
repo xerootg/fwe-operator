@@ -15,9 +15,10 @@ use fwe_operator_api::{
 use fwe_place::MIB;
 use k8s_openapi::api::apps::v1::{Deployment, DeploymentSpec, DeploymentStrategy};
 use k8s_openapi::api::core::v1::{
-    Capabilities, ConfigMap, ConfigMapProjection, ConfigMapVolumeSource, Container, ContainerPort,
-    EnvVar, EnvVarSource, ExecAction, HTTPGetAction, HostPathVolumeSource, KeyToPath, Lifecycle,
-    LifecycleHandler, PodSpec, PodTemplateSpec, Probe, ProjectedVolumeSource, ResourceRequirements,
+    Affinity, Capabilities, ConfigMap, ConfigMapProjection, ConfigMapVolumeSource, Container,
+    ContainerPort, EnvVar, EnvVarSource, ExecAction, HTTPGetAction, HostPathVolumeSource,
+    KeyToPath, Lifecycle, LifecycleHandler, NodeAffinity, NodeSelector, NodeSelectorRequirement,
+    NodeSelectorTerm, PodSpec, PodTemplateSpec, Probe, ProjectedVolumeSource, ResourceRequirements,
     SecretKeySelector, SecretVolumeSource, SecurityContext, Service, ServicePort, ServiceSpec,
     Toleration, Volume, VolumeMount, VolumeProjection,
 };
@@ -30,8 +31,8 @@ use serde_json::Value;
 use thiserror::Error;
 
 use crate::model::{
-    validate_absolute_host_path as validate_model_host_path, validate_fwemodel_spec,
-    validate_relative_artifact_path,
+    normalize_sha256, validate_absolute_host_path as validate_model_host_path,
+    validate_fwemodel_spec, validate_relative_artifact_path,
 };
 use crate::node::{CONDITION_PROBED, parse_k8s_cpu_millicores, parse_k8s_memory_quantity};
 use crate::placement::{
@@ -142,9 +143,9 @@ pub enum ServingRenderError {
         detail: String,
     },
 
-    /// Configured memory request or host expert bank exceeds `FweNode` reported system RAM.
+    /// Configured memory request, host expert bank, prompt cache RAM, or HBM bank exceeds `FweNode` reported memory capacity.
     #[error(
-        "backend `{backend}` on node `{node}` requests {requested_bytes} bytes ({detail}), exceeding node systemBytes {system_bytes}"
+        "backend `{backend}` on node `{node}` requests {requested_bytes} bytes ({detail}), exceeding node capacity {system_bytes} bytes"
     )]
     NodeMemoryExceeded {
         /// Backend name.
@@ -153,9 +154,9 @@ pub enum ServingRenderError {
         node: String,
         /// Requested bytes.
         requested_bytes: u64,
-        /// Reported OS-visible RAM in bytes on `FweNode`.
+        /// Reported memory pool capacity in bytes on `FweNode`.
         system_bytes: u64,
-        /// Which memory budget exceeded `system_bytes`.
+        /// Which memory budget exceeded node capacity.
         detail: String,
     },
 
@@ -170,9 +171,9 @@ pub enum ServingRenderError {
         detail: String,
     },
 
-    /// Backend `canary.orderId` disagrees with the probed `FweNode` arithmetic `orderId`.
+    /// Backend `canary.orderId` disagrees with `FweNode.status.device.orderId`, `FweModel.status.goldOrderIds`, or the gold `ConfigMap`.
     #[error(
-        "backend `{backend}` declares canary.orderId `{canary_order_id}`, but FweNode `{node}` reports orderId `{node_order_id}`"
+        "backend `{backend}` on node `{node}` declares canary.orderId `{canary_order_id}`, but {detail} (observed `{node_order_id}`)"
     )]
     OrderMismatch {
         /// Backend name.
@@ -181,8 +182,21 @@ pub enum ServingRenderError {
         node: String,
         /// `canary.orderId` declared on the backend.
         canary_order_id: String,
-        /// `status.device.orderId` reported on `FweNode`.
+        /// Observed `orderId` (from `FweNode`, `FweModel.status.goldOrderIds`, or gold `ConfigMap`).
         node_order_id: String,
+        /// Human-readable source and mismatch explanation.
+        detail: String,
+    },
+
+    /// Referenced gold-table `ConfigMap` in the bundle has an invalid or mismatched `model_sha256` or missing required gold metadata.
+    #[error("backend `{backend}` gold ConfigMap `{golds}` mismatch: {detail}")]
+    GoldConfigMapMismatch {
+        /// Backend name.
+        backend: String,
+        /// Gold `ConfigMap` name (`canary.golds`).
+        golds: String,
+        /// Mismatch explanation.
+        detail: String,
     },
 
     /// Target `FweServing` name was not found in `--from`.
@@ -253,7 +267,7 @@ pub struct RenderedBackendResources {
     pub deployment: Deployment,
 }
 
-/// Collection of custom resources loaded from local YAML files for [`render_serving`].
+/// Collection of custom resources (and optional `v1/ConfigMap`s) loaded from local YAML files for [`render_serving`].
 #[derive(Clone, Debug, Default)]
 pub struct RenderBundle {
     /// `FweServing` resources keyed by `(namespace, name)`.
@@ -264,6 +278,8 @@ pub struct RenderBundle {
     pub placements: BTreeMap<(String, String), FweExpertPlacement>,
     /// Cluster-scoped `FweNode` resources keyed by `name`.
     pub nodes: BTreeMap<String, FweNode>,
+    /// Namespaced `v1/ConfigMap` resources keyed by `(namespace, name)` (used to cross-check `canary.golds` when co-located).
+    pub config_maps: BTreeMap<(String, String), ConfigMap>,
 }
 
 fn fnv1a_u64(bytes: &[u8]) -> u64 {
@@ -541,9 +557,12 @@ const fn expected_vendor_for_kind(kind: ComputeKind) -> Option<GpuVendor> {
 }
 
 fn device_resource_matches_compute_kind(resource: &str, kind: ComputeKind) -> bool {
+    if !resource.contains('/') || !is_valid_k8s_label_key(resource) {
+        return false;
+    }
     match kind {
-        ComputeKind::Cuda => resource == "nvidia.com/gpu" || resource.starts_with("nvidia.com/"),
-        ComputeKind::Hip => resource == "amd.com/gpu" || resource.starts_with("amd.com/"),
+        ComputeKind::Cuda => resource.starts_with("nvidia.com/"),
+        ComputeKind::Hip => resource.starts_with("amd.com/"),
         ComputeKind::LevelZero => resource.starts_with("gpu.intel.com/"),
         ComputeKind::Cpu => false,
     }
@@ -723,13 +742,19 @@ pub fn validate_fweserving_spec(spec: &FweServingSpec) -> Result<(), ServingRend
                 "`spec.clients.classesSecret` `{sec}` must be a valid DNS-1123 Secret name"
             )));
         }
-        if !clients.classes_secret_key.is_empty()
-            && !is_valid_config_map_key(&clients.classes_secret_key)
-        {
-            return Err(ServingRenderError::InvalidSpec(format!(
-                "`spec.clients.classesSecretKey` `{}` is not a valid Secret key",
-                clients.classes_secret_key
-            )));
+        if !clients.classes_secret_key.is_empty() {
+            if clients.classes_secret.is_none() {
+                return Err(ServingRenderError::InvalidSpec(
+                    "`spec.clients.classesSecretKey` requires `spec.clients.classesSecret` to be set"
+                        .to_string(),
+                ));
+            }
+            if !is_valid_config_map_key(&clients.classes_secret_key) {
+                return Err(ServingRenderError::InvalidSpec(format!(
+                    "`spec.clients.classesSecretKey` `{}` is not a valid Secret key",
+                    clients.classes_secret_key
+                )));
+            }
         }
         if let Some(sec) = clients.api_key_secret.as_deref()
             && !is_dns1123_subdomain(sec)
@@ -738,13 +763,19 @@ pub fn validate_fweserving_spec(spec: &FweServingSpec) -> Result<(), ServingRend
                 "`spec.clients.apiKeySecret` `{sec}` must be a valid DNS-1123 Secret name"
             )));
         }
-        if !clients.api_key_secret_key.is_empty()
-            && !is_valid_config_map_key(&clients.api_key_secret_key)
-        {
-            return Err(ServingRenderError::InvalidSpec(format!(
-                "`spec.clients.apiKeySecretKey` `{}` is not a valid Secret key",
-                clients.api_key_secret_key
-            )));
+        if !clients.api_key_secret_key.is_empty() {
+            if clients.api_key_secret.is_none() {
+                return Err(ServingRenderError::InvalidSpec(
+                    "`spec.clients.apiKeySecretKey` requires `spec.clients.apiKeySecret` to be set"
+                        .to_string(),
+                ));
+            }
+            if !is_valid_config_map_key(&clients.api_key_secret_key) {
+                return Err(ServingRenderError::InvalidSpec(format!(
+                    "`spec.clients.apiKeySecretKey` `{}` is not a valid Secret key",
+                    clients.api_key_secret_key
+                )));
+            }
         }
     }
 
@@ -776,15 +807,10 @@ pub fn validate_fweserving_spec(spec: &FweServingSpec) -> Result<(), ServingRend
             )));
         }
 
-        if backend.node.is_empty()
-            || backend.node != backend.node.trim()
-            || backend
-                .node
-                .bytes()
-                .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
-        {
+        if !is_dns1123_subdomain(&backend.node) {
             return Err(ServingRenderError::InvalidSpec(format!(
-                "backend `{b_name}` `node` must be a non-empty trimmed hostname"
+                "backend `{b_name}` `node` `{}` must be a valid DNS-1123 node name",
+                backend.node
             )));
         }
         if !seen_nodes.insert(backend.node.as_str()) {
@@ -889,6 +915,7 @@ pub fn validate_fweserving_spec(spec: &FweServingSpec) -> Result<(), ServingRend
             }
         }
 
+        let mut bank_host_total_mib = 0_u64;
         if let Some(bank) = backend.bank.as_ref() {
             if bank.host_mib == 0 {
                 return Err(ServingRenderError::InvalidSpec(format!(
@@ -901,7 +928,7 @@ pub fn validate_fweserving_spec(spec: &FweServingSpec) -> Result<(), ServingRend
                     bank.hbm_mib
                 )));
             }
-            let total_host_mib = bank
+            bank_host_total_mib = bank
                 .host_mib
                 .checked_add(bank.reserve_mib.unwrap_or(0))
                 .ok_or_else(|| {
@@ -909,7 +936,7 @@ pub fn validate_fweserving_spec(spec: &FweServingSpec) -> Result<(), ServingRend
                         "backend `{b_name}` `bank.hostMiB + bank.reserveMiB` overflows u64"
                     ))
                 })?;
-            if total_host_mib.checked_mul(MIB).is_none() {
+            if bank_host_total_mib.checked_mul(MIB).is_none() {
                 return Err(ServingRenderError::InvalidSpec(format!(
                     "backend `{b_name}` `bank` host byte capacity overflows u64"
                 )));
@@ -925,6 +952,24 @@ pub fn validate_fweserving_spec(spec: &FweServingSpec) -> Result<(), ServingRend
                 )));
             }
         }
+        let cache_ram_mib = backend.prompt_cache_ram_mib.unwrap_or(0);
+        if cache_ram_mib.checked_mul(MIB).is_none() {
+            return Err(ServingRenderError::InvalidSpec(format!(
+                "backend `{b_name}` `promptCacheRamMiB` byte capacity overflows u64"
+            )));
+        }
+        let combined_host_mib = bank_host_total_mib
+            .checked_add(cache_ram_mib)
+            .ok_or_else(|| {
+                ServingRenderError::InvalidSpec(format!(
+                    "backend `{b_name}` combined host RAM MiB (`bank` + `promptCacheRamMiB`) overflows u64"
+                ))
+            })?;
+        if combined_host_mib.checked_mul(MIB).is_none() {
+            return Err(ServingRenderError::InvalidSpec(format!(
+                "backend `{b_name}` combined host RAM byte capacity (`bank` + `promptCacheRamMiB`) overflows u64"
+            )));
+        }
 
         if let Some(disk) = backend.prompt_cache_disk.as_ref() {
             validate_absolute_host_path(
@@ -934,6 +979,11 @@ pub fn validate_fweserving_spec(spec: &FweServingSpec) -> Result<(), ServingRend
             if disk.max_mib == 0 {
                 return Err(ServingRenderError::InvalidSpec(format!(
                     "backend `{b_name}` `promptCacheDisk.maxMiB` must be >= 1"
+                )));
+            }
+            if disk.max_mib.checked_mul(MIB).is_none() {
+                return Err(ServingRenderError::InvalidSpec(format!(
+                    "backend `{b_name}` `promptCacheDisk.maxMiB` byte capacity overflows u64"
                 )));
             }
             if disk.min_free_pct >= 100 {
@@ -1010,15 +1060,13 @@ pub fn validate_fweserving_spec(spec: &FweServingSpec) -> Result<(), ServingRend
                     gpu.resource
                 )));
             }
-            let res = gpu.resource.trim();
-            if res.is_empty()
-                || res != gpu.resource
-                || res
-                    .bytes()
-                    .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
+            if gpu.resource != gpu.resource.trim()
+                || !device_resource_matches_compute_kind(&gpu.resource, backend.compute.kind)
             {
                 return Err(ServingRenderError::InvalidSpec(format!(
-                    "backend `{b_name}` `resources.gpu.resource` must be a non-empty device resource name"
+                    "backend `{b_name}` `resources.gpu.resource` `{}` must be a valid `{}` extended device resource",
+                    gpu.resource,
+                    compute_kind_cli_flag(backend.compute.kind)
                 )));
             }
             if gpu.count == 0 {
@@ -1151,7 +1199,7 @@ fn build_backend_annotations(serving_name: &str, backend_name: &str) -> BTreeMap
     annotations
 }
 
-#[allow(clippy::too_many_lines)]
+#[allow(clippy::too_many_lines, clippy::too_many_arguments)]
 fn render_one_backend(
     namespace: &str,
     serving: &FweServing,
@@ -1160,6 +1208,7 @@ fn render_one_backend(
     root: &ModelNodeRootSpec,
     placement: Option<&FweExpertPlacement>,
     node: Option<&FweNode>,
+    gold_config_map: Option<&ConfigMap>,
 ) -> Result<RenderedBackendResources, ServingRenderError> {
     let serving_name = serving.name_any();
     let b_name = backend.name.as_str();
@@ -1202,7 +1251,91 @@ fn render_one_backend(
         }
     }
 
-    // Cross-validate against optional `FweNode` capabilities (`vendor`, `deviceResource`, `device.orderId`, `systemBytes`).
+    // Cross-validate `canary.orderId` against `FweModel.status.goldOrderIds` when populated.
+    if let Some(model_st) = model.status.as_ref()
+        && !model_st.gold_order_ids.is_empty()
+        && !model_st
+            .gold_order_ids
+            .iter()
+            .any(|id| id.trim() == backend.canary.order_id)
+    {
+        let observed = model_st.gold_order_ids.join(", ");
+        return Err(ServingRenderError::OrderMismatch {
+            backend: b_name.to_string(),
+            node: backend.node.clone(),
+            canary_order_id: backend.canary.order_id.clone(),
+            node_order_id: observed.clone(),
+            detail: format!(
+                "FweModel `{model_name}` status.goldOrderIds [{observed}] does not include `{}`",
+                backend.canary.order_id
+            ),
+        });
+    }
+
+    // Cross-validate against co-located gold `ConfigMap` (`canary.golds`) when present in `--from`.
+    if let Some(gold_cm) = gold_config_map {
+        let golds_name = backend.canary.golds.as_str();
+        let component_key = format!("{API_GROUP}/component");
+        let is_labeled_gold_table = gold_cm
+            .metadata
+            .labels
+            .as_ref()
+            .and_then(|l| l.get(&component_key))
+            .is_some_and(|v| v == "gold-table");
+        let data = gold_cm.data.as_ref();
+        let cm_order_opt = data.and_then(|d| d.get("order_id").or_else(|| d.get("orderId")));
+        let cm_sha_opt = data.and_then(|d| d.get("model_sha256").or_else(|| d.get("modelSha256")));
+
+        if is_labeled_gold_table && (cm_order_opt.is_none() || cm_sha_opt.is_none()) {
+            return Err(ServingRenderError::GoldConfigMapMismatch {
+                backend: b_name.to_string(),
+                golds: golds_name.to_string(),
+                detail: "gold-table ConfigMap must declare both `order_id` and `model_sha256`"
+                    .to_string(),
+            });
+        }
+        if let Some(cm_order_raw) = cm_order_opt {
+            let cm_order = cm_order_raw.trim();
+            if cm_order != backend.canary.order_id {
+                return Err(ServingRenderError::OrderMismatch {
+                    backend: b_name.to_string(),
+                    node: backend.node.clone(),
+                    canary_order_id: backend.canary.order_id.clone(),
+                    node_order_id: cm_order.to_string(),
+                    detail: format!("gold ConfigMap `{golds_name}` declares order_id `{cm_order}`"),
+                });
+            }
+        }
+        if let Some(cm_sha_raw) = cm_sha_opt {
+            let primary_sha = normalize_sha256(&model.spec.files[0].sha256).map_err(|err| {
+                ServingRenderError::InvalidModel {
+                    model: model_name.clone(),
+                    detail: err.to_string(),
+                }
+            })?;
+            let cm_sha = normalize_sha256(cm_sha_raw.trim()).map_err(|_| {
+                ServingRenderError::GoldConfigMapMismatch {
+                    backend: b_name.to_string(),
+                    golds: golds_name.to_string(),
+                    detail: format!(
+                        "invalid 64-hex `model_sha256` `{}` in gold ConfigMap",
+                        cm_sha_raw.trim()
+                    ),
+                }
+            })?;
+            if cm_sha != primary_sha {
+                return Err(ServingRenderError::GoldConfigMapMismatch {
+                    backend: b_name.to_string(),
+                    golds: golds_name.to_string(),
+                    detail: format!(
+                        "gold ConfigMap `model_sha256` `{cm_sha}` does not match FweModel `{model_name}` primary shard sha256 `{primary_sha}`"
+                    ),
+                });
+            }
+        }
+    }
+
+    // Cross-validate against optional `FweNode` capabilities (`vendor`, `deviceResource`, `device.orderId`, `memory`).
     let mut node_adopted_device_resource: Option<String> = None;
     if let Some(fwe_node) = node
         && let Some(node_st) = fwe_node.status.as_ref()
@@ -1275,6 +1408,7 @@ fn render_one_backend(
                     node: backend.node.clone(),
                     canary_order_id: backend.canary.order_id.clone(),
                     node_order_id: node_order.to_string(),
+                    detail: format!("FweNode `{}` reports device.orderId", backend.node),
                 });
             }
         }
@@ -1293,21 +1427,81 @@ fn render_one_backend(
                     detail: format!("resources.memory `{}`", backend.resources.memory),
                 });
             }
-            if let Some(bank) = backend.bank.as_ref() {
-                let bank_total_mib = bank.host_mib.saturating_add(bank.reserve_mib.unwrap_or(0));
-                let bank_total_bytes = bank_total_mib.saturating_mul(MIB);
-                if bank_total_bytes > mem.system_bytes {
-                    return Err(ServingRenderError::NodeMemoryExceeded {
-                        backend: b_name.to_string(),
-                        node: backend.node.clone(),
-                        requested_bytes: bank_total_bytes,
-                        system_bytes: mem.system_bytes,
-                        detail: format!(
-                            "bank.hostMiB ({}) + bank.reserveMiB ({})",
-                            bank.host_mib,
-                            bank.reserve_mib.unwrap_or(0)
-                        ),
-                    });
+            let bank_host_mib = backend.bank.as_ref().map_or(0, |b| b.host_mib);
+            let bank_reserve_mib = backend
+                .bank
+                .as_ref()
+                .and_then(|b| b.reserve_mib)
+                .unwrap_or(0);
+            let cache_ram_mib = backend.prompt_cache_ram_mib.unwrap_or(0);
+            let host_alloc_mib = bank_host_mib
+                .checked_add(bank_reserve_mib)
+                .and_then(|v| v.checked_add(cache_ram_mib))
+                .ok_or_else(|| {
+                    ServingRenderError::InvalidSpec(format!(
+                        "backend `{b_name}` combined host RAM MiB overflows u64"
+                    ))
+                })?;
+            let host_alloc_bytes = host_alloc_mib.checked_mul(MIB).ok_or_else(|| {
+                ServingRenderError::InvalidSpec(format!(
+                    "backend `{b_name}` combined host RAM byte capacity overflows u64"
+                ))
+            })?;
+            if host_alloc_bytes > mem.system_bytes {
+                return Err(ServingRenderError::NodeMemoryExceeded {
+                    backend: b_name.to_string(),
+                    node: backend.node.clone(),
+                    requested_bytes: host_alloc_bytes,
+                    system_bytes: mem.system_bytes,
+                    detail: format!(
+                        "bank.hostMiB ({bank_host_mib}) + bank.reserveMiB ({bank_reserve_mib}) + promptCacheRamMiB ({cache_ram_mib})"
+                    ),
+                });
+            }
+            if let Some(bank) = backend.bank.as_ref()
+                && bank.hbm_mib > 0
+            {
+                let hbm_bytes = bank.hbm_mib.checked_mul(MIB).ok_or_else(|| {
+                    ServingRenderError::InvalidSpec(format!(
+                        "backend `{b_name}` `bank.hbmMiB` byte capacity overflows u64"
+                    ))
+                })?;
+                match mem.vram_bytes {
+                    Some(vram) => {
+                        let device_pool_bytes = vram.saturating_add(mem.gtt_bytes.unwrap_or(0));
+                        if hbm_bytes > device_pool_bytes {
+                            return Err(ServingRenderError::NodeMemoryExceeded {
+                                backend: b_name.to_string(),
+                                node: backend.node.clone(),
+                                requested_bytes: hbm_bytes,
+                                system_bytes: device_pool_bytes,
+                                detail: format!(
+                                    "bank.hbmMiB ({}) exceeds device VRAM/GTT",
+                                    bank.hbm_mib
+                                ),
+                            });
+                        }
+                    }
+                    None => {
+                        let uma_total_bytes =
+                            host_alloc_bytes.checked_add(hbm_bytes).ok_or_else(|| {
+                                ServingRenderError::InvalidSpec(format!(
+                                    "backend `{b_name}` combined UMA host + hbm byte capacity overflows u64"
+                                ))
+                            })?;
+                        if uma_total_bytes > mem.system_bytes {
+                            return Err(ServingRenderError::NodeMemoryExceeded {
+                                backend: b_name.to_string(),
+                                node: backend.node.clone(),
+                                requested_bytes: uma_total_bytes,
+                                system_bytes: mem.system_bytes,
+                                detail: format!(
+                                    "UMA host ({host_alloc_mib} MiB) + bank.hbmMiB ({}) exceeds systemBytes",
+                                    bank.hbm_mib
+                                ),
+                            });
+                        }
+                    }
                 }
             }
         }
@@ -1879,6 +2073,34 @@ fn render_one_backend(
         ..Default::default()
     };
 
+    let (node_selector, affinity) = if is_valid_k8s_label_name_part(&backend.node) {
+        (
+            Some(BTreeMap::from([(
+                "kubernetes.io/hostname".to_string(),
+                backend.node.clone(),
+            )])),
+            None,
+        )
+    } else {
+        let aff = Affinity {
+            node_affinity: Some(NodeAffinity {
+                required_during_scheduling_ignored_during_execution: Some(NodeSelector {
+                    node_selector_terms: vec![NodeSelectorTerm {
+                        match_fields: Some(vec![NodeSelectorRequirement {
+                            key: "metadata.name".to_string(),
+                            operator: "In".to_string(),
+                            values: Some(vec![backend.node.clone()]),
+                        }]),
+                        ..Default::default()
+                    }],
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        (None, Some(aff))
+    };
+
     let deployment = Deployment {
         metadata: ObjectMeta {
             name: Some(base_name),
@@ -1911,10 +2133,8 @@ fn render_one_backend(
                 }),
                 spec: Some(PodSpec {
                     runtime_class_name,
-                    node_selector: Some(BTreeMap::from([(
-                        "kubernetes.io/hostname".to_string(),
-                        backend.node.clone(),
-                    )])),
+                    node_selector,
+                    affinity,
                     tolerations,
                     termination_grace_period_seconds: Some(
                         backend.termination_grace_period_seconds,
@@ -2005,8 +2225,11 @@ pub fn render_serving(
         };
 
         let node = bundle.nodes.get(&backend.node);
+        let gold_cm = bundle
+            .config_maps
+            .get(&(namespace.to_string(), backend.canary.golds.clone()));
         rendered.push(render_one_backend(
-            namespace, serving, backend, model, root, placement, node,
+            namespace, serving, backend, model, root, placement, node, gold_cm,
         )?);
     }
 
@@ -2231,6 +2454,47 @@ fn ingest_yaml_file(
         let is_fwe_group = api_version_opt
             .is_some_and(|av| av == API_GROUP || av.starts_with(&format!("{API_GROUP}/")));
 
+        if api_version_opt == Some("v1") && kind_opt == Some("ConfigMap") {
+            if let Some(meta_val) = doc.get("metadata") {
+                verify_schema_known_fields(
+                    meta_val,
+                    object_meta_schema,
+                    object_meta_schema,
+                    "metadata",
+                )
+                .map_err(|detail| ServingRenderError::YamlParse {
+                    path: file_path.to_path_buf(),
+                    detail,
+                })?;
+            }
+            let mut cm: ConfigMap =
+                serde_json::from_value(doc).map_err(|err| ServingRenderError::YamlParse {
+                    path: file_path.to_path_buf(),
+                    detail: err.to_string(),
+                })?;
+            let name = cm.name_any();
+            let ns = cm
+                .metadata
+                .namespace
+                .clone()
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "default".to_string());
+            validate_cr_identity(file_path, "ConfigMap", &name, Some(&ns))?;
+            cm.metadata.namespace = Some(ns.clone());
+            if bundle
+                .config_maps
+                .insert((ns.clone(), name.clone()), cm)
+                .is_some()
+            {
+                return Err(ServingRenderError::DuplicateManifest {
+                    kind: "ConfigMap".to_string(),
+                    namespace: ns,
+                    name,
+                });
+            }
+            continue;
+        }
+
         if api_version_opt != Some(target_api_version.as_str()) {
             if is_fwe_kind || is_fwe_group {
                 let found_av = top_map
@@ -2387,6 +2651,14 @@ fn ingest_yaml_file(
                     })?;
                 let name = obj.name_any();
                 validate_cr_identity(file_path, &kind, &name, None)?;
+                if let Some(ns) = obj.metadata.namespace.as_deref() {
+                    return Err(ServingRenderError::YamlParse {
+                        path: file_path.to_path_buf(),
+                        detail: format!(
+                            "cluster-scoped FweNode `{name}` must not set `metadata.namespace` (`{ns}`)"
+                        ),
+                    });
+                }
                 if bundle.nodes.insert(name.clone(), obj).is_some() {
                     return Err(ServingRenderError::DuplicateManifest {
                         kind,
@@ -2437,18 +2709,18 @@ pub fn load_render_bundle(from_path: &Path) -> Result<RenderBundle, ServingRende
         {
             continue;
         }
-        let target_meta = fs::metadata(&path).map_err(|err| ServingRenderError::Io {
-            path: path.clone(),
-            detail: err.to_string(),
-        })?;
-        if !target_meta.is_file() {
-            continue;
-        }
         let is_yaml = path
             .extension()
             .and_then(|ext| ext.to_str())
             .is_some_and(|ext| ext.eq_ignore_ascii_case("yaml") || ext.eq_ignore_ascii_case("yml"));
-        if is_yaml {
+        if !is_yaml {
+            continue;
+        }
+        let target_meta = fs::metadata(&path).map_err(|err| ServingRenderError::Io {
+            path: path.clone(),
+            detail: err.to_string(),
+        })?;
+        if target_meta.is_file() {
             yaml_files.push(path);
         }
     }
@@ -3094,6 +3366,265 @@ metadata:
         cpu_hbm.spec.backends[0].compute.kind = ComputeKind::Cpu;
         cpu_hbm.spec.backends[0].resources.gpu = None;
         assert!(validate_fweserving_spec(&cpu_hbm.spec).is_err());
+
+        Ok(())
+    }
+
+    #[test]
+    fn enforces_gold_order_ids_gold_configmaps_extended_gpu_resources_memory_pools_and_node_identity()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use fwe_operator_api::{FweModelStatus, ServingClientsSpec, ServingGpuResourceSpec};
+
+        use super::validate_fweserving_spec;
+
+        // 1. `FweModel.status.goldOrderIds` enforces `canary.orderId` even on `compute.kind: cpu`.
+        let mut cpu_bundle = load_render_bundle(&testdata_dir().join("render/cpu"))?;
+        let cpu_srv =
+            cpu_bundle.servings[&("inference".to_string(), "qwen4-cpu".to_string())].clone();
+        if let Some(m) = cpu_bundle
+            .models
+            .get_mut(&("inference".to_string(), "qwen4-q4".to_string()))
+        {
+            m.status = Some(FweModelStatus {
+                gold_order_ids: vec!["ieee-lane32@v1".to_string()],
+                ..Default::default()
+            });
+        }
+        assert!(matches!(
+            render_serving(&cpu_srv, &cpu_bundle),
+            Err(ServingRenderError::OrderMismatch { .. })
+        ));
+        if let Some(m) = cpu_bundle
+            .models
+            .get_mut(&("inference".to_string(), "qwen4-q4".to_string()))
+            && let Some(st) = m.status.as_mut()
+        {
+            st.gold_order_ids
+                .push("ggml-cpu-neon@028082ef8".to_string());
+        }
+        assert!(render_serving(&cpu_srv, &cpu_bundle).is_ok());
+
+        // 2. Co-located gold `v1/ConfigMap` (`canary.golds`) in `--from` validates `order_id` and `model_sha256`.
+        let tmp_gold = tempfile::tempdir()?;
+        fs::copy(
+            testdata_dir().join("render/cpu/manifests.yaml"),
+            tmp_gold.path().join("00-manifests.yaml"),
+        )?;
+        fs::write(
+            tmp_gold.path().join("10-golds.yaml"),
+            format!(
+                r#"apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: qwen4-cpu-golds
+  namespace: inference
+  labels:
+    {API_GROUP}/component: gold-table
+data:
+  order_id: ggml-cpu-neon@028082ef8
+  model_sha256: "444444444444444444444444444444444444444444444444444444444444444c"
+"#
+            ),
+        )?;
+        assert!(render_serving_from_path(tmp_gold.path(), "qwen4-cpu", None).is_ok());
+
+        fs::write(
+            tmp_gold.path().join("10-golds.yaml"),
+            format!(
+                r#"apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: qwen4-cpu-golds
+  namespace: inference
+  labels:
+    {API_GROUP}/component: gold-table
+data:
+  order_id: ieee-lane32@v1
+  model_sha256: "444444444444444444444444444444444444444444444444444444444444444c"
+"#
+            ),
+        )?;
+        assert!(matches!(
+            render_serving_from_path(tmp_gold.path(), "qwen4-cpu", None),
+            Err(ServingRenderError::OrderMismatch { .. })
+        ));
+
+        fs::write(
+            tmp_gold.path().join("10-golds.yaml"),
+            format!(
+                r#"apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: qwen4-cpu-golds
+  namespace: inference
+  labels:
+    {API_GROUP}/component: gold-table
+data:
+  order_id: ggml-cpu-neon@028082ef8
+  model_sha256: "deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef"
+"#
+            ),
+        )?;
+        assert!(matches!(
+            render_serving_from_path(tmp_gold.path(), "qwen4-cpu", None),
+            Err(ServingRenderError::GoldConfigMapMismatch { .. })
+        ));
+
+        // 3. `resources.gpu.resource` rejects `memory`, `cpu`, empty-suffix `nvidia.com/`, and cross-vendor resources.
+        let sm90_bundle = load_render_bundle(&testdata_dir().join("render/cuda-sm90"))?;
+        let sm90_srv =
+            sm90_bundle.servings[&("inference".to_string(), "glm-flash-sm90".to_string())].clone();
+        for bad_res in [
+            "memory",
+            "cpu",
+            "nvidia.com/",
+            "nvidia.com/bad$char",
+            "amd.com/gpu",
+            "gpu.intel.com/xe",
+        ] {
+            let mut s = sm90_srv.clone();
+            s.spec.backends[0].resources.gpu = Some(ServingGpuResourceSpec {
+                resource: bad_res.to_string(),
+                count: 1,
+            });
+            assert!(
+                validate_fweserving_spec(&s.spec).is_err(),
+                "expected GPU resource `{bad_res}` on CUDA backend to fail validation"
+            );
+        }
+
+        // 4. `promptCacheRamMiB`, `promptCacheDisk.maxMiB`, and `bank.hbmMiB` byte-overflow and capacity checks.
+        let mut overflow_cache_ram = sm90_srv.clone();
+        overflow_cache_ram.spec.backends[0].prompt_cache_ram_mib = Some(u64::MAX);
+        assert!(validate_fweserving_spec(&overflow_cache_ram.spec).is_err());
+
+        let mut overflow_cache_disk = sm90_srv.clone();
+        if let Some(d) = overflow_cache_disk.spec.backends[0]
+            .prompt_cache_disk
+            .as_mut()
+        {
+            d.max_mib = u64::MAX;
+        }
+        assert!(validate_fweserving_spec(&overflow_cache_disk.spec).is_err());
+
+        // `bank.hostMiB` + `promptCacheRamMiB` exceeding `systemBytes` (`~451584 MiB` on `node-sm90`).
+        let mut huge_cache_ram = sm90_srv.clone();
+        huge_cache_ram.spec.backends[0].prompt_cache_ram_mib = Some(300_000);
+        assert!(matches!(
+            render_serving(&huge_cache_ram, &sm90_bundle),
+            Err(ServingRenderError::NodeMemoryExceeded { .. })
+        ));
+
+        // `bank.hbmMiB` exceeding discrete `vramBytes` (`98304 MiB` on `node-sm90`).
+        let mut huge_hbm = sm90_srv.clone();
+        if let Some(b) = huge_hbm.spec.backends[0].bank.as_mut() {
+            b.hbm_mib = 120_000;
+        }
+        assert!(matches!(
+            render_serving(&huge_hbm, &sm90_bundle),
+            Err(ServingRenderError::NodeMemoryExceeded { .. })
+        ));
+
+        // Unified-memory node (`vramBytes: None` on `node-sm121`, `131072 MiB` `systemBytes`) sums host + hbm against `systemBytes`.
+        let sm121_bundle = load_render_bundle(&testdata_dir().join("render/cuda-sm121"))?;
+        let mut uma_hbm =
+            sm121_bundle.servings[&("inference".to_string(), "glm-flash".to_string())].clone();
+        if let Some(b) = uma_hbm.spec.backends[0].bank.as_mut() {
+            b.hbm_mib = 80_000;
+        }
+        assert!(matches!(
+            render_serving(&uma_hbm, &sm121_bundle),
+            Err(ServingRenderError::NodeMemoryExceeded { .. })
+        ));
+
+        // 5. Node identity, `> 63`-char FQDN nodeAffinity fallback, namespaced `FweNode`, orphan secret keys, and dangling non-YAML symlinks.
+        let mut bad_node = sm90_srv.clone();
+        bad_node.spec.backends[0].node = "bad/node$name".to_string();
+        assert!(validate_fweserving_spec(&bad_node.spec).is_err());
+
+        let long_fqdn = "worker-node-alpha-01.compute-pool-west.cluster.example.invalid.local";
+        assert!(long_fqdn.len() > 63);
+        let mut fqdn_bundle = load_render_bundle(&testdata_dir().join("render/cpu"))?;
+        if let Some(m) = fqdn_bundle
+            .models
+            .get_mut(&("inference".to_string(), "qwen4-q4".to_string()))
+        {
+            m.spec.roots[0].node = long_fqdn.to_string();
+        }
+        let mut fqdn_srv =
+            fqdn_bundle.servings[&("inference".to_string(), "qwen4-cpu".to_string())].clone();
+        fqdn_srv.spec.backends[0].node = long_fqdn.to_string();
+        let fqdn_rendered = render_serving(&fqdn_srv, &fqdn_bundle)?;
+        let fqdn_pod = fqdn_rendered[0]
+            .deployment
+            .spec
+            .as_ref()
+            .and_then(|s| s.template.spec.as_ref())
+            .ok_or("missing pod spec")?;
+        assert!(fqdn_pod.node_selector.is_none());
+        assert!(fqdn_pod.affinity.is_some());
+
+        let mut orphan_api_key = sm90_srv.clone();
+        orphan_api_key.spec.clients = Some(ServingClientsSpec {
+            classes_secret: None,
+            classes_secret_key: String::new(),
+            api_key_secret: None,
+            api_key_secret_key: "LLAMA_API_KEY".to_string(),
+        });
+        assert!(validate_fweserving_spec(&orphan_api_key.spec).is_err());
+
+        let mut orphan_classes_key = sm90_srv;
+        orphan_classes_key.spec.clients = Some(ServingClientsSpec {
+            classes_secret: None,
+            classes_secret_key: "classes.txt".to_string(),
+            api_key_secret: None,
+            api_key_secret_key: String::new(),
+        });
+        assert!(validate_fweserving_spec(&orphan_classes_key.spec).is_err());
+
+        let tmp_ns_node = tempfile::tempdir()?;
+        fs::write(
+            tmp_ns_node.path().join("bad-fwenode.yaml"),
+            format!(
+                r#"apiVersion: {API_GROUP}/{API_VERSION}
+kind: FweNode
+metadata:
+  name: node-a
+  namespace: inference
+spec:
+  probe: true
+"#
+            ),
+        )?;
+        assert!(matches!(
+            load_render_bundle(tmp_ns_node.path()),
+            Err(ServingRenderError::YamlParse { .. })
+        ));
+
+        #[cfg(unix)]
+        {
+            let tmp_dangling = tempfile::tempdir()?;
+            fs::copy(
+                testdata_dir().join("render/cpu/manifests.yaml"),
+                tmp_dangling.path().join("manifests.yaml"),
+            )?;
+            // Dangling non-YAML symlink is ignored.
+            std::os::unix::fs::symlink(
+                tmp_dangling.path().join("missing-target.txt"),
+                tmp_dangling.path().join("dangling.txt"),
+            )?;
+            assert!(render_serving_from_path(tmp_dangling.path(), "qwen4-cpu", None).is_ok());
+
+            // Dangling `.yaml` symlink still surfaces an I/O error.
+            std::os::unix::fs::symlink(
+                tmp_dangling.path().join("missing-manifest.yaml"),
+                tmp_dangling.path().join("broken.yaml"),
+            )?;
+            assert!(matches!(
+                render_serving_from_path(tmp_dangling.path(), "qwen4-cpu", None),
+                Err(ServingRenderError::Io { .. })
+            ));
+        }
 
         Ok(())
     }
