@@ -1,0 +1,69 @@
+apiVersion: fwe.xerootg.github.io/v1alpha1
+kind: FweModel
+metadata:
+  name: qwen4-q4
+  namespace: inference
+spec:
+  family: qwen4
+  quant: Q4_K_M
+  files:
+    - path: Qwen4-27B-Q4_K_M.gguf
+      sha256: "444444444444444444444444444444444444444444444444444444444444444c"
+  roots:
+    - node: node-l0
+      hostPath: /srv/models/qwen4
+---
+apiVersion: fwe.xerootg.github.io/v1alpha1
+kind: FweNode
+metadata:
+  name: node-l0
+spec:
+  probe: true
+status:
+  arch: amd64
+  vendor: intel
+  driver: xe
+  device:
+    pciId: "8086:7d51"
+    name: xe-lpg
+    orderId: ieee-lane32@v1
+  memory:
+    systemBytes: 68719476736
+    pageSize: 4096
+  deviceResource: gpu.intel.com/i915
+---
+apiVersion: fwe.xerootg.github.io/v1alpha1
+kind: FweServing
+metadata:
+  name: qwen4-l0
+  namespace: inference
+  uid: serving-uid-l0
+spec:
+  phase: Canary
+  clients:
+    apiKeySecret: glm-api-key
+  backends:
+    - name: l0
+      node: node-l0
+      model: qwen4-q4
+      alias: qwen4-27b
+      image: ghcr.io/xerootg/fwe-engine@sha256:1111111111111111111111111111111111111111111111111111111111111111
+      compute:
+        kind: level-zero
+      threads: 8
+      slots:
+        count: 2
+        ctxPerSlot: 65536
+        reserve: 0
+      tolerations:
+        - key: inference.example.invalid/reserved
+          operator: Equal
+          value: "true"
+          effect: PreferNoSchedule
+      resources:
+        cpu: "4"
+        memory: 48Gi
+      canary:
+        orderId: ieee-lane32@v1
+        golds: qwen4-ieee-golds
+        soakHours: 24

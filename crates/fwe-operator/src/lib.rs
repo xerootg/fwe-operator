@@ -10,6 +10,7 @@ pub(crate) mod mock_k8s;
 pub mod model;
 pub mod node;
 pub mod placement;
+pub mod serving;
 
 /// Top-level error type for `fwe-operator` commands and reconciliation.
 #[derive(Debug, Error)]
@@ -21,6 +22,10 @@ pub enum OperatorError {
     /// Placement calculation or `.set` parsing failed.
     #[error(transparent)]
     Place(#[from] fwe_place::PlaceError),
+
+    /// `FweServing` template validation or offline `render` failure.
+    #[error(transparent)]
+    Serving(#[from] serving::ServingRenderError),
 
     /// Standard input/output or filesystem failure.
     #[error("I/O error: {0}")]

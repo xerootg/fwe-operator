@@ -157,6 +157,310 @@ pub enum ServingPhase {
     Serving,
 }
 
+/// Observed per-backend rollout state machine stage recorded in `ServingBackendStatus`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+pub enum BackendRolloutState {
+    /// Scaled to zero replicas and absent from the router.
+    #[default]
+    Parked,
+    /// Pod starting and loading model shards / expert store before `/health` is ready.
+    Loading,
+    /// Backend `/health` is ready and the canary digest Job is running.
+    Canarying,
+    /// Canary passed; backend appended last in the router for `soakHours` spill traffic.
+    Soaking,
+    /// Soak completed; backend promoted to its declared `router.backendOrder` slot.
+    Serving,
+    /// Canary failed or arithmetic `orderId` mismatched; excluded from the router.
+    Failed,
+}
+
+/// Terminal verdict of a backend canary digest verification run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+pub enum CanaryResult {
+    /// Every prompt digest matched the gold table for the declared `orderId`.
+    Pass,
+    /// At least one digest mismatched, `/props` `orderId` differed, or the canary Job failed.
+    Fail,
+}
+
+/// Router `ConfigMap` target and preferred backend ordering declared on `FweServingSpec`.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ServingRouterSpec {
+    /// Name of the `llm-router` `ConfigMap` in the same namespace.
+    pub config_map: String,
+    /// Ordered backend preference list applied once backends reach `Serving`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub backend_order: Vec<String>,
+}
+
+const fn default_classes_secret_key() -> String {
+    String::new()
+}
+
+fn is_empty_str(s: &str) -> bool {
+    s.is_empty()
+}
+
+/// Client priority-class and bearer API-key `Secret` references declared on `FweServingSpec`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ServingClientsSpec {
+    /// Optional `Secret` mounted read-only (`0400`) at `/client-classes/classes.txt`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub classes_secret: Option<String>,
+    /// Optional `.data` key inside `classesSecret` (defaults to `"classes.txt"` when empty or omitted).
+    #[serde(
+        default = "default_classes_secret_key",
+        skip_serializing_if = "is_empty_str"
+    )]
+    pub classes_secret_key: String,
+    /// Optional `Secret` providing the server bearer API key via `secretKeyRef`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_key_secret: Option<String>,
+    /// Optional `.data` key inside `apiKeySecret` (defaults to `"LLAMA_API_KEY"` when empty or omitted).
+    #[serde(
+        default = "default_classes_secret_key",
+        skip_serializing_if = "is_empty_str"
+    )]
+    pub api_key_secret_key: String,
+}
+
+/// Concurrent conversation slot count, per-slot context budgets, and priority reserve for one backend.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ServingSlotsSpec {
+    /// Total concurrent conversation slots (`--parallel <count>`, must be `>= 1`).
+    pub count: u32,
+    /// Uniform token context ceiling per slot; mutually exclusive with `perSlotCtx`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ctx_per_slot: Option<u32>,
+    /// Heterogeneous per-slot token context ceilings (length must equal `count`); mutually exclusive with `ctxPerSlot`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub per_slot_ctx: Vec<u32>,
+    /// Number of slots reserved exclusively for elevated priority classes (`must be < count`).
+    #[serde(default)]
+    pub reserve: u32,
+}
+
+/// Host and HBM expert bank sizing and eviction parameters for one backend.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ServingBankSpec {
+    /// Host RAM expert bank capacity in MiB (`--expert-bank-mib`).
+    #[serde(rename = "hostMiB", default)]
+    pub host_mib: u64,
+    /// Device HBM hot-tier bank capacity in MiB (`--expert-bank-hbm-mib`, `0` when disabled).
+    #[serde(rename = "hbmMiB", default)]
+    pub hbm_mib: u64,
+    /// Optional host free-memory floor in MiB preserved by the elastic KV memory valve (`--expert-reserve-mib`).
+    #[serde(
+        rename = "reserveMiB",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub reserve_mib: Option<u64>,
+    /// Optional decaying-LFU counter half-life in expert selections (`--expert-lfu-half-life`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lfu_half_life: Option<u64>,
+    /// Optional LFU eviction second-chance counter (`--expert-second-chance`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub second_chance: Option<u32>,
+}
+
+const fn default_min_free_pct() -> u32 {
+    20
+}
+
+const fn default_prompt_cache_queue() -> u32 {
+    1
+}
+
+/// Local NVMe disk prompt-cache tier configuration for one backend.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ServingPromptCacheDiskSpec {
+    /// Absolute host directory mounted at `/prompt-cache` (`DirectoryOrCreate`).
+    pub host_path: String,
+    /// Maximum on-disk prompt-cache size in MiB (`--prompt-cache-mib`).
+    #[serde(rename = "maxMiB")]
+    pub max_mib: u64,
+    /// Minimum filesystem free-space floor percentage (`--prompt-cache-min-free-pct`, default `20`).
+    #[serde(default = "default_min_free_pct")]
+    pub min_free_pct: u32,
+    /// Maximum concurrent background slot serialization writes (`--prompt-cache-queue`, default `1`).
+    #[serde(default = "default_prompt_cache_queue")]
+    pub queue: u32,
+}
+
+/// One remote expert box endpoint entry rendered into the backend's `remote.conf` `ConfigMap`.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ServingRemoteBoxEndpointSpec {
+    /// Box identifier matching `<box>.set` (and `FweExpertPlacement.spec.boxes[].name` when paired).
+    pub name: String,
+    /// `<ip-or-dns>:<port>` TCP endpoint of the remote expert server.
+    pub addr: String,
+    /// Optional per-box RPC deadline override in microseconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deadline_us: Option<u64>,
+    /// Optional per-box maximum late rows per layer override.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rows: Option<u32>,
+    /// Optional per-box scheduling weight override.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub weight: Option<u32>,
+}
+
+/// Remote expert tier configuration rendered into an operator-owned `remote.conf` `ConfigMap`.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ServingRemoteTierSpec {
+    /// Default per-layer remote response deadline in microseconds (`defaults deadline_us=...`).
+    pub deadline_us: u64,
+    /// Optional default maximum late rows per box per layer (`defaults ... rows=...`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rows: Option<u32>,
+    /// Optional read-only `hostPath` directory containing `<box>.set` files; when omitted, `/placement` projects `FweExpertPlacement` set `ConfigMap`s.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub set_host_path: Option<String>,
+    /// Ordered remote expert boxes written to `remote.conf`.
+    pub boxes: Vec<ServingRemoteBoxEndpointSpec>,
+}
+
+const fn default_gpu_count() -> u32 {
+    1
+}
+
+/// Extended Kubernetes device-plugin resource request/limit for an accelerator backend.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ServingGpuResourceSpec {
+    /// Extended device resource name (for example `nvidia.com/gpu`, `amd.com/gpu`, `gpu.intel.com/i915`).
+    pub resource: String,
+    /// Device count requested and limited on the container (default `1`).
+    #[serde(default = "default_gpu_count")]
+    pub count: u32,
+}
+
+/// Pod CPU, host memory reservation, and device resource sizing for one backend.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ServingResourcesSpec {
+    /// Kubernetes CPU request quantity (for example `"12"`).
+    pub cpu: String,
+    /// Kubernetes memory request quantity (for example `"48Gi"`); never emitted as a memcg limit.
+    pub memory: String,
+    /// Optional explicit GPU device resource; when omitted, derived from `compute.kind` (`None` for `cpu`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpu: Option<ServingGpuResourceSpec>,
+}
+
+/// Kubernetes pod scheduling toleration declared on `ServingBackendSpec`.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ServingTolerationSpec {
+    /// Taint key matched by this toleration.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<String>,
+    /// Operator (`Equal` or `Exists`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operator: Option<String>,
+    /// Taint value when `operator` is `Equal`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value: Option<String>,
+    /// Taint effect (`NoSchedule`, `PreferNoSchedule`, or `NoExecute`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effect: Option<String>,
+    /// Optional eviction timeout in seconds for `NoExecute` taints.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub toleration_seconds: Option<i64>,
+}
+
+const fn default_soak_hours() -> u32 {
+    24
+}
+
+/// Exactness canary gold table, arithmetic `orderId`, and spill-soak duration for one backend.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ServingCanarySpec {
+    /// Reference arithmetic order identifier expected from `/props` and matched against `golds` (for example `ieee-lane32@v1`).
+    pub order_id: String,
+    /// Name of the `ConfigMap` in the same namespace holding the prompt -> expected digest gold table.
+    pub golds: String,
+    /// Hours of zero-5xx, zero-restart spill traffic required in `Soaking` before promotion to `Serving` (default `24`).
+    #[serde(default = "default_soak_hours")]
+    pub soak_hours: u32,
+}
+
+const fn default_termination_grace_secs() -> i64 {
+    300
+}
+
+/// One hardware-pinned `fwe-engine` serving backend Deployment specification within `FweServingSpec`.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ServingBackendSpec {
+    /// Unique backend identifier within this `FweServing` (used in `Deployment`/`Service` names and `router.backendOrder`).
+    pub name: String,
+    /// Target Kubernetes `Node` hostname (`kubernetes.io/hostname` selector and `FweModel.spec.roots` lookup key).
+    pub node: String,
+    /// Name of the `FweModel` in the same namespace providing verified shards, store, and snapshot paths.
+    pub model: String,
+    /// Optional multimodal projector GGUF path (must match an entry in `FweModel.spec.files`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mmproj: Option<String>,
+    /// Optional OpenAI/Anthropic model alias (`--alias`; defaults to `model` when omitted).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alias: Option<String>,
+    /// Immutable container image reference (digest-pinned in production) running `fwe`.
+    pub image: String,
+    /// Hardware compute backend (`cuda`, `hip`, `level-zero`, or `cpu`) and target microarchitecture.
+    pub compute: ComputeSpec,
+    /// Optional CPU worker thread count (`--threads`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub threads: Option<u32>,
+    /// Concurrent conversation slot count, per-slot context budgets, and priority reserve.
+    pub slots: ServingSlotsSpec,
+    /// Optional host and HBM expert bank sizing and LFU parameters.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bank: Option<ServingBankSpec>,
+    /// Optional in-RAM prompt cache capacity in MiB (`--cache-ram-mib`).
+    #[serde(
+        rename = "promptCacheRamMiB",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub prompt_cache_ram_mib: Option<u64>,
+    /// Optional local NVMe disk prompt-cache tier configuration.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_cache_disk: Option<ServingPromptCacheDiskSpec>,
+    /// Optional `FweExpertPlacement` in the same namespace supplying `<box>.set` `ConfigMap`s.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expert_placement: Option<String>,
+    /// Optional remote expert box tier configuration (`remote.conf` `ConfigMap` + `/placement` mount).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_tier: Option<ServingRemoteTierSpec>,
+    /// CPU, memory request, and accelerator device resource sizing.
+    pub resources: ServingResourcesSpec,
+    /// Optional pod `runtimeClassName` override (defaults to `"nvidia"` for `cuda`, `None` otherwise).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime_class_name: Option<String>,
+    /// Optional pod scheduling tolerations (defaults to `nvidia.com/gpu=present:NoSchedule` for `cuda` when omitted).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tolerations: Option<Vec<ServingTolerationSpec>>,
+    /// Optional extra labels added to the Deployment's pod template metadata (for example existing `Service` selectors).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub pod_labels: BTreeMap<String, String>,
+    /// Pod graceful shutdown window in seconds allowing SIGINT cache flush and `.k3sn` snapshot write (default `300`).
+    #[serde(default = "default_termination_grace_secs")]
+    pub termination_grace_period_seconds: i64,
+    /// Canary gold table, arithmetic `orderId`, and soak requirement for this backend.
+    pub canary: ServingCanarySpec,
+}
+
 /// Packed expert store binary container format (`k3xs-v1`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
 pub enum StoreFormat {
@@ -459,11 +763,62 @@ pub struct FweModelStatus {
     pub conditions: Vec<Condition>,
 }
 
-/// Observed status subresource for [`FweServing`].
+/// Observed canary digest verification result for one backend in `ServingBackendStatus`.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ServingCanaryStatus {
+    /// Canary outcome (`Pass` or `Fail`).
+    pub result: CanaryResult,
+    /// Arithmetic `orderId` observed from `/props` and verified against `spec.backends[].canary.orderId`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub order_id: Option<String>,
+    /// Number of prompt digest chains verified against the gold table.
+    #[serde(default)]
+    pub digests_checked: u32,
+    /// RFC 3339 timestamp when this canary verdict was recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at: Option<String>,
+    /// Human-readable summary or first mismatch report from the canary harness.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub report: Option<String>,
+}
+
+/// Observed rollout, canary, and router membership status for one backend in `FweServingStatus`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ServingBackendStatus {
+    /// Backend identifier matching `spec.backends[].name`.
+    pub name: String,
+    /// Name of the operator-managed `Deployment` for this backend.
+    pub deployment: String,
+    /// Current state-machine stage (`Parked`, `Loading`, `Canarying`, `Soaking`, `Serving`, `Failed`).
+    #[serde(default)]
+    pub state: BackendRolloutState,
+    /// Whether the backend `Deployment` currently reports a ready replica answering `/health`.
+    #[serde(default)]
+    pub ready: bool,
+    /// Latest canary digest verification verdict when run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub canary: Option<ServingCanaryStatus>,
+    /// RFC 3339 timestamp when spill soak began after a passing canary.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub soak_started_at: Option<String>,
+    /// Whether this backend is currently registered in the router `ConfigMap`.
+    #[serde(default)]
+    pub in_router: bool,
+}
+
+/// Observed status subresource for `FweServing`.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct FweServingStatus {
-    /// Reconciled serving rollout conditions.
+    /// `.metadata.generation` observed by the serving controller.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observed_generation: Option<i64>,
+    /// Per-backend rollout, canary, and router status entries in `spec.backends` order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub backends: Vec<ServingBackendStatus>,
+    /// Reconciled serving rollout conditions (`Ready`, `Failed`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub conditions: Vec<Condition>,
 }
@@ -699,7 +1054,8 @@ mod crds {
     use super::{
         FweExpertPlacementStatus, FweModelStatus, FweNodeStatus, FweServingStatus, ModelFamily,
         ModelFileSpec, ModelNodeRootSpec, ModelSnapshotSpec, ModelStoreSpec, PlacementBankSpec,
-        PlacementBoxSpec, PlacementRoutingSpec, ServingPhase,
+        PlacementBoxSpec, PlacementRoutingSpec, ServingBackendSpec, ServingClientsSpec,
+        ServingPhase, ServingRouterSpec, default_true,
     };
 
     fwe_custom_resource! {
@@ -737,12 +1093,24 @@ mod crds {
             namespaced,
             status = "FweServingStatus"
         );
-        /// Declares a logical serving resource and its target rollout phase.
+        /// Declares one or more hardware-pinned `fwe-engine` serving backends, their exactness
+        /// canaries (`canary.orderId`), router membership order, and target rollout `phase`.
         #[serde(rename_all = "camelCase")]
         pub struct FweServingSpec {
             /// Desired rollout phase (`Parked`, `Canary`, or `Serving`).
             #[serde(default)]
             pub phase: ServingPhase,
+            /// Whether the operator automatically promotes `Soaking` backends to `Serving` once `soakHours` elapse (default `true`).
+            #[serde(default = "default_true")]
+            pub auto_promote: bool,
+            /// Optional `llm-router` `ConfigMap` target and preferred backend order.
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            pub router: Option<ServingRouterSpec>,
+            /// Optional client priority-class and bearer API-key `Secret` references shared across backends.
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            pub clients: Option<ServingClientsSpec>,
+            /// Hardware-pinned `fwe-engine` backends managed by this `FweServing` resource.
+            pub backends: Vec<ServingBackendSpec>,
         }
     }
 
@@ -1362,6 +1730,111 @@ spec:
         let encoded = serde_json::to_string(&placement)?;
         let decoded: FweExpertPlacement = serde_json::from_str(&encoded)?;
         assert_eq!(decoded, placement);
+        Ok(())
+    }
+
+    #[test]
+    fn fweserving_spec_and_status_round_trip_yaml_and_defaults()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use super::{
+            BackendRolloutState, CanaryResult, ComputeKind, ComputeSpec, FweServingStatus,
+            ServingBackendStatus, ServingCanaryStatus, ServingPhase,
+        };
+
+        let yaml = format!(
+            r#"apiVersion: {API_GROUP}/{API_VERSION}
+kind: FweServing
+metadata:
+  name: glm-flash
+  namespace: inference
+spec:
+  phase: Canary
+  router:
+    configMap: glm-router
+    backendOrder:
+      - backend-b
+      - backend-a
+  clients:
+    classesSecret: glm53-client-classes
+    apiKeySecret: glm-api-key
+  backends:
+    - name: backend-a
+      node: node-a
+      model: glm-5-3-flash-q2
+      image: ghcr.io/xerootg/fwe-engine@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+      compute:
+        kind: cuda
+        arch: sm_121
+      slots:
+        count: 5
+        ctxPerSlot: 204800
+        reserve: 1
+      bank:
+        hostMiB: 58000
+        hbmMiB: 0
+        lfuHalfLife: 262144
+        secondChance: 3
+      expertPlacement: glm-flash-boxes
+      resources:
+        cpu: "12"
+        memory: 48Gi
+        gpu:
+          resource: nvidia.com/gpu
+          count: 1
+      runtimeClassName: nvidia
+      canary:
+        orderId: cuda-mmvq-fourwarp-fastmath@028082ef8
+        golds: glm-flash-cuda-golds
+        soakHours: 24
+"#
+        );
+        let mut serving: FweServing = serde_saphyr::from_str(&yaml)?;
+        assert_eq!(serving.spec.phase, ServingPhase::Canary);
+        assert!(serving.spec.auto_promote);
+        assert_eq!(serving.spec.backends.len(), 1);
+        let b0 = &serving.spec.backends[0];
+        assert_eq!(
+            b0.compute,
+            ComputeSpec {
+                kind: ComputeKind::Cuda,
+                arch: Some("sm_121".to_string()),
+            }
+        );
+        assert_eq!(b0.canary.order_id, "cuda-mmvq-fourwarp-fastmath@028082ef8");
+        assert_eq!(b0.canary.golds, "glm-flash-cuda-golds");
+        assert_eq!(b0.canary.soak_hours, 24);
+        assert_eq!(b0.termination_grace_period_seconds, 300);
+
+        serving.status = Some(FweServingStatus {
+            observed_generation: Some(1),
+            backends: vec![ServingBackendStatus {
+                name: "backend-a".to_string(),
+                deployment: "fwe-glm-flash-backend-a".to_string(),
+                state: BackendRolloutState::Soaking,
+                ready: true,
+                canary: Some(ServingCanaryStatus {
+                    result: CanaryResult::Pass,
+                    order_id: Some("cuda-mmvq-fourwarp-fastmath@028082ef8".to_string()),
+                    digests_checked: 12,
+                    at: Some("2026-12-19T12:00:00Z".to_string()),
+                    report: Some("12/12 prompt digests matched".to_string()),
+                }),
+                soak_started_at: Some("2026-12-19T12:00:00Z".to_string()),
+                in_router: true,
+            }],
+            conditions: vec![Condition {
+                type_: "Ready".to_string(),
+                status: ConditionStatus::True,
+                reason: "CanaryPassed".to_string(),
+                message: "Backend soaking behind router".to_string(),
+                observed_generation: Some(1),
+                last_transition_time: Some("2026-12-19T12:00:00Z".to_string()),
+            }],
+        });
+
+        let encoded = serde_json::to_string(&serving)?;
+        let decoded: FweServing = serde_json::from_str(&encoded)?;
+        assert_eq!(decoded, serving);
         Ok(())
     }
 }

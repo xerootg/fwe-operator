@@ -1,0 +1,127 @@
+apiVersion: v1
+kind: Service
+metadata:
+  annotations:
+    fwe.xerootg.github.io/backend-name: cpu
+    fwe.xerootg.github.io/serving-name: qwen4-cpu
+  labels:
+    app.kubernetes.io/component: serving-backend
+    app.kubernetes.io/managed-by: fwe-operator
+    app.kubernetes.io/name: fwe-qwen4-cpu-cpu
+    fwe.xerootg.github.io/backend: cpu
+    fwe.xerootg.github.io/serving: qwen4-cpu
+  name: fwe-qwen4-cpu-cpu
+  namespace: inference
+spec:
+  ports:
+  - name: http
+    port: 8080
+    protocol: TCP
+    targetPort: http
+  selector:
+    app.kubernetes.io/name: fwe-qwen4-cpu-cpu
+    fwe.xerootg.github.io/backend: cpu
+    fwe.xerootg.github.io/serving: qwen4-cpu
+  type: ClusterIP
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  annotations:
+    fwe.xerootg.github.io/backend-name: cpu
+    fwe.xerootg.github.io/serving-name: qwen4-cpu
+  labels:
+    app.kubernetes.io/component: serving-backend
+    app.kubernetes.io/managed-by: fwe-operator
+    app.kubernetes.io/name: fwe-qwen4-cpu-cpu
+    fwe.xerootg.github.io/backend: cpu
+    fwe.xerootg.github.io/serving: qwen4-cpu
+  name: fwe-qwen4-cpu-cpu
+  namespace: inference
+spec:
+  replicas: 0
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: fwe-qwen4-cpu-cpu
+      fwe.xerootg.github.io/backend: cpu
+      fwe.xerootg.github.io/serving: qwen4-cpu
+  strategy:
+    type: Recreate
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/component: serving-backend
+        app.kubernetes.io/managed-by: fwe-operator
+        app.kubernetes.io/name: fwe-qwen4-cpu-cpu
+        fwe.xerootg.github.io/backend: cpu
+        fwe.xerootg.github.io/serving: qwen4-cpu
+    spec:
+      containers:
+      - args:
+        - serve
+        - /models/Qwen4-27B-Q4_K_M.gguf
+        - --alias
+        - qwen4-q4
+        - --host
+        - "0.0.0.0"
+        - --port
+        - "8080"
+        - --compute
+        - cpu
+        - --threads
+        - "16"
+        - --parallel
+        - "2"
+        - --ctx-per-slot
+        - "32768"
+        command:
+        - /bin/sh
+        - -c
+        - ulimit -c 0 && exec fwe "$@"
+        - fwe
+        image: >-
+          ghcr.io/xerootg/fwe-engine@sha256:1111111111111111111111111111111111111111111111111111111111111111
+        imagePullPolicy: IfNotPresent
+        lifecycle:
+          preStop:
+            exec:
+              command:
+              - /bin/sh
+              - -c
+              - kill -INT 1; while kill -0 1 2>/dev/null; do sleep 1; done
+        name: fwe-engine
+        ports:
+        - containerPort: 8080
+          name: http
+          protocol: TCP
+        readinessProbe:
+          httpGet:
+            path: /health
+            port: http
+          periodSeconds: 15
+        resources:
+          requests:
+            cpu: "16"
+            memory: 40Gi
+        securityContext:
+          capabilities:
+            add:
+            - IPC_LOCK
+        startupProbe:
+          failureThreshold: 120
+          httpGet:
+            path: /health
+            port: http
+          periodSeconds: 30
+        volumeMounts:
+        - mountPath: /models
+          name: models
+          readOnly: true
+      nodeSelector:
+        kubernetes.io/hostname: node-cpu
+      terminationGracePeriodSeconds: 300
+      volumes:
+      - hostPath:
+          path: /srv/models/qwen4
+          type: Directory
+        name: models
