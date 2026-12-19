@@ -12,7 +12,8 @@ use fwe_operator_api::{
 use jiff::{SignedDuration, Timestamp};
 use k8s_openapi::api::batch::v1::{Job, JobSpec};
 use k8s_openapi::api::core::v1::{
-    Container, EnvVar, HostPathVolumeSource, Node, Pod, PodSpec, PodTemplateSpec, SecurityContext,
+    Affinity, Container, EnvVar, HostPathVolumeSource, Node, NodeAffinity, NodeSelector,
+    NodeSelectorRequirement, NodeSelectorTerm, Pod, PodSpec, PodTemplateSpec, SecurityContext,
     Toleration, Volume, VolumeMount,
 };
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::{ObjectMeta, OwnerReference};
@@ -236,40 +237,94 @@ pub fn parse_proc_memtotal_bytes(meminfo: &str) -> Result<u64, NodeProbeError> {
     ))
 }
 
-/// Parses a Kubernetes integer/binary/decimal memory `Quantity` string into bytes.
+/// Parses a positive Kubernetes `Quantity` string (`Ki`..`Ei`, `m`, `k`..`E`, fractional, or scientific `e`/`E`) into bytes.
+///
+/// Rejects zero, negative values, malformed strings, and values overflowing `u64`.
 #[must_use]
 pub fn parse_k8s_memory_quantity(raw: &str) -> Option<u64> {
     let s = raw.trim();
-    if s.is_empty() {
+    if s.is_empty() || s.starts_with('-') || s.starts_with('+') {
         return None;
     }
-    let suffixes: &[(&str, u64)] = &[
+
+    let binary_suffixes: &[(&str, u128)] = &[
         ("Ki", 1024),
-        ("Mi", 1024_u64.pow(2)),
-        ("Gi", 1024_u64.pow(3)),
-        ("Ti", 1024_u64.pow(4)),
-        ("Pi", 1024_u64.pow(5)),
-        ("Ei", 1024_u64.pow(6)),
-        ("k", 1_000),
-        ("M", 1_000_000),
-        ("G", 1_000_000_000),
-        ("T", 1_000_000_000_000),
-        ("P", 1_000_000_000_000_000),
-        ("E", 1_000_000_000_000_000_000),
+        ("Mi", 1024_u128.pow(2)),
+        ("Gi", 1024_u128.pow(3)),
+        ("Ti", 1024_u128.pow(4)),
+        ("Pi", 1024_u128.pow(5)),
+        ("Ei", 1024_u128.pow(6)),
     ];
-    for &(suf, mult) in suffixes {
-        if let Some(num) = s.strip_suffix(suf) {
-            if num.is_empty() || !num.bytes().all(|b| b.is_ascii_digit()) {
-                return None;
-            }
-            let val = num.parse::<u64>().ok()?;
-            return val.checked_mul(mult);
+    for &(suf, mult) in binary_suffixes {
+        if let Some(num_part) = s.strip_suffix(suf) {
+            return eval_decimal_significand(num_part, mult, 0);
         }
     }
-    if !s.bytes().all(|b| b.is_ascii_digit()) {
+
+    let decimal_suffixes: &[(&str, i32)] = &[
+        ("m", -3),
+        ("k", 3),
+        ("M", 6),
+        ("G", 9),
+        ("T", 12),
+        ("P", 15),
+        ("E", 18),
+    ];
+    for &(suf, exp10) in decimal_suffixes {
+        if let Some(num_part) = s.strip_suffix(suf)
+            && !num_part.contains(['e', 'E'])
+        {
+            return eval_decimal_significand(num_part, 1, exp10);
+        }
+    }
+
+    if let Some((num_part, exp_part)) = s.split_once(['e', 'E']) {
+        let exp10 = exp_part.parse::<i32>().ok()?;
+        return eval_decimal_significand(num_part, 1, exp10);
+    }
+
+    eval_decimal_significand(s, 1, 0)
+}
+
+fn eval_decimal_significand(num_part: &str, binary_mult: u128, exp10: i32) -> Option<u64> {
+    if num_part.is_empty() {
         return None;
     }
-    s.parse::<u64>().ok()
+    let (int_str, frac_str) = match num_part.split_once('.') {
+        Some((i, f)) => (i, f),
+        None => (num_part, ""),
+    };
+    if int_str.is_empty() && frac_str.is_empty() {
+        return None;
+    }
+    if !int_str.bytes().all(|b| b.is_ascii_digit()) || !frac_str.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    let frac_trimmed = frac_str.trim_end_matches('0');
+    let frac_len = i32::try_from(frac_trimmed.len()).ok()?;
+    let combined_digits = format!("{int_str}{frac_trimmed}");
+    let trimmed_digits = combined_digits.trim_start_matches('0');
+    if trimmed_digits.is_empty() {
+        return None;
+    }
+    let significand = trimmed_digits.parse::<u128>().ok()?;
+    let net_exp10 = exp10.checked_sub(frac_len)?;
+
+    let scaled = significand.checked_mul(binary_mult)?;
+    let bytes_u128 = if net_exp10 >= 0 {
+        let pow = u32::try_from(net_exp10).ok()?;
+        let factor = 10_u128.checked_pow(pow)?;
+        scaled.checked_mul(factor)?
+    } else {
+        let pow = u32::try_from(net_exp10.checked_neg()?).ok()?;
+        let divisor = 10_u128.checked_pow(pow)?;
+        scaled / divisor
+    };
+    if bytes_u128 == 0 {
+        return None;
+    }
+    u64::try_from(bytes_u128).ok()
 }
 
 /// Structured one-line JSON payload emitted by `fwe probe-node` (carrying `DeviceCapabilities` and `order_id`).
@@ -324,7 +379,7 @@ fn validate_page_size(page_size: u64) -> Result<(), NodeProbeError> {
 fn validate_bandwidth(field: &'static str, val: Option<f64>) -> Result<f64, NodeProbeError> {
     match val {
         None => Ok(0.0),
-        Some(v) if v.is_finite() && v >= 0.0 => Ok(v),
+        Some(v) if v.is_finite() && v >= 0.0 => Ok(if v == 0.0 { 0.0 } else { v }),
         Some(v) => Err(NodeProbeError::InvalidBandwidth {
             field,
             detail: format!("must be finite and non-negative, got {v}"),
@@ -341,10 +396,9 @@ fn validate_optional_rfc3339(ts: Option<&str>) -> Result<(), NodeProbeError> {
     Ok(())
 }
 
-/// Parses and validates a JSON report emitted by `fwe probe-node`.
-pub fn parse_probe_report_json(json_text: &str) -> Result<NodeProbeReport, NodeProbeError> {
-    let mut report: NodeProbeReport = serde_json::from_str(json_text.trim())
-        .map_err(|err| NodeProbeError::InvalidJson(err.to_string()))?;
+fn validate_and_normalize_probe_report(
+    mut report: NodeProbeReport,
+) -> Result<NodeProbeReport, NodeProbeError> {
     validate_page_size(report.page_size_bytes)?;
     if report.system_memory_bytes == 0 {
         return Err(NodeProbeError::InvalidMeminfo(
@@ -363,18 +417,23 @@ pub fn parse_probe_report_json(json_text: &str) -> Result<NodeProbeReport, NodeP
     }
     report.pci_id = normalized_pci;
 
-    if report.device_name.trim().is_empty() {
+    let trimmed_name = report.device_name.trim().to_string();
+    if trimmed_name.is_empty() {
         return Err(NodeProbeError::InvalidDriverPayload {
             driver: report.driver,
             detail: "device_name must be non-empty".to_string(),
         });
     }
-    if report.order_id.trim().is_empty() {
+    report.device_name = trimmed_name;
+
+    let trimmed_order = report.order_id.trim().to_string();
+    if trimmed_order.is_empty() {
         return Err(NodeProbeError::InvalidDriverPayload {
             driver: report.driver,
             detail: "order_id must be non-empty".to_string(),
         });
     }
+    report.order_id = trimmed_order;
 
     match (report.vendor, report.driver) {
         (GpuVendor::Amd, GpuDriver::Amdgpu) => {
@@ -410,10 +469,23 @@ pub fn parse_probe_report_json(json_text: &str) -> Result<NodeProbeReport, NodeP
         }
     }
 
-    let _ = validate_bandwidth("gpu_bandwidth_gbps", report.gpu_bandwidth_gbps)?;
-    let _ = validate_bandwidth("cpu_bandwidth_gbps", report.cpu_bandwidth_gbps)?;
+    let gpu_bw = validate_bandwidth("gpu_bandwidth_gbps", report.gpu_bandwidth_gbps)?;
+    let cpu_bw = validate_bandwidth("cpu_bandwidth_gbps", report.cpu_bandwidth_gbps)?;
+    if report.gpu_bandwidth_gbps.is_some() {
+        report.gpu_bandwidth_gbps = Some(gpu_bw);
+    }
+    if report.cpu_bandwidth_gbps.is_some() {
+        report.cpu_bandwidth_gbps = Some(cpu_bw);
+    }
     validate_optional_rfc3339(report.measured_at.as_deref())?;
     Ok(report)
+}
+
+/// Parses and validates a JSON report emitted by `fwe probe-node`.
+pub fn parse_probe_report_json(json_text: &str) -> Result<NodeProbeReport, NodeProbeError> {
+    let report: NodeProbeReport = serde_json::from_str(json_text.trim())
+        .map_err(|err| NodeProbeError::InvalidJson(err.to_string()))?;
+    validate_and_normalize_probe_report(report)
 }
 
 /// Raw NVML device query fields captured from an NVIDIA node.
@@ -765,29 +837,32 @@ pub fn should_track_node(node: &Node, referenced_nodes: &BTreeSet<String>) -> bo
 }
 
 fn node_has_positive_resource(node: &Node, resource: &str) -> bool {
-    let check_map = |map: Option<
-        &BTreeMap<String, k8s_openapi::apimachinery::pkg::api::resource::Quantity>,
-    >| {
-        map.and_then(|m| m.get(resource))
-            .is_some_and(|q| q.0.trim().parse::<u64>().is_ok_and(|n| n > 0))
-    };
     let st = node.status.as_ref();
-    check_map(st.and_then(|s| s.allocatable.as_ref()))
-        || check_map(st.and_then(|s| s.capacity.as_ref()))
+    let map = st
+        .and_then(|s| s.allocatable.as_ref())
+        .or_else(|| st.and_then(|s| s.capacity.as_ref()));
+    map.and_then(|m| m.get(resource))
+        .is_some_and(|q| q.0.trim().parse::<u64>().is_ok_and(|n| n > 0))
 }
 
 fn detect_advertised_device_resource(node: &Node, vendor: Option<GpuVendor>) -> Option<String> {
-    for candidate in [
-        "nvidia.com/gpu",
-        "amd.com/gpu",
-        "gpu.intel.com/i915",
-        "gpu.intel.com/xe",
-    ] {
+    let candidates: &[&str] = match vendor {
+        Some(GpuVendor::Nvidia) => &["nvidia.com/gpu"],
+        Some(GpuVendor::Amd) => &["amd.com/gpu"],
+        Some(GpuVendor::Intel) => &["gpu.intel.com/i915", "gpu.intel.com/xe"],
+        None => &[
+            "nvidia.com/gpu",
+            "amd.com/gpu",
+            "gpu.intel.com/i915",
+            "gpu.intel.com/xe",
+        ],
+    };
+    for &candidate in candidates {
         if node_has_positive_resource(node, candidate) {
             return Some(candidate.to_string());
         }
     }
-    vendor.map(|v| default_device_resource(v).to_string())
+    None
 }
 
 fn detect_vendor_from_node(node: &Node) -> Option<GpuVendor> {
@@ -884,53 +959,104 @@ pub fn status_from_node_labels(
     }
 }
 
-/// Converts a validated [`NodeProbeReport`] (from `fwe probe-node`) into a `Probed=True` [`FweNodeStatus`].
+/// Converts a [`NodeProbeReport`] (from `fwe probe-node`) into a validated `Probed=True` [`FweNodeStatus`].
 pub fn status_from_probe_report(
     report: &NodeProbeReport,
     generation: Option<i64>,
     fallback_now: Option<Timestamp>,
 ) -> Result<FweNodeStatus, NodeProbeError> {
-    let gpu_gbps = validate_bandwidth("gpu_bandwidth_gbps", report.gpu_bandwidth_gbps)?;
-    let cpu_gbps = validate_bandwidth("cpu_bandwidth_gbps", report.cpu_bandwidth_gbps)?;
-    validate_optional_rfc3339(report.measured_at.as_deref())?;
-    let transition_time = report
+    let normalized = validate_and_normalize_probe_report(report.clone())?;
+    let gpu_gbps = validate_bandwidth("gpu_bandwidth_gbps", normalized.gpu_bandwidth_gbps)?;
+    let cpu_gbps = validate_bandwidth("cpu_bandwidth_gbps", normalized.cpu_bandwidth_gbps)?;
+    let transition_time = normalized
         .measured_at
         .clone()
         .or_else(|| fallback_now.map(|t| t.to_string()));
     Ok(FweNodeStatus {
-        arch: Some(report.arch),
-        vendor: Some(report.vendor),
-        driver: Some(report.driver),
+        arch: Some(normalized.arch),
+        vendor: Some(normalized.vendor),
+        driver: Some(normalized.driver),
         device: Some(NodeDeviceInfo {
-            pci_id: Some(report.pci_id.clone()),
-            name: Some(report.device_name.clone()),
-            order_id: Some(report.order_id.clone()),
+            pci_id: Some(normalized.pci_id.clone()),
+            name: Some(normalized.device_name.clone()),
+            order_id: Some(normalized.order_id.clone()),
         }),
         memory: Some(NodeMemoryInfo {
-            system_bytes: report.system_memory_bytes,
-            vram_bytes: report.vram_bytes,
-            gtt_bytes: report.gtt_bytes,
-            page_size: Some(report.page_size_bytes),
+            system_bytes: normalized.system_memory_bytes,
+            vram_bytes: normalized.vram_bytes,
+            gtt_bytes: normalized.gtt_bytes,
+            page_size: Some(normalized.page_size_bytes),
         }),
         bandwidth: Some(NodeBandwidthInfo {
             gpu_gbps,
             cpu_gbps,
-            measured_at: report.measured_at.clone(),
+            measured_at: normalized.measured_at,
         }),
-        device_resource: Some(default_device_resource(report.vendor).to_string()),
-        runtime_class_name: default_runtime_class(report.vendor),
+        device_resource: Some(default_device_resource(normalized.vendor).to_string()),
+        runtime_class_name: default_runtime_class(normalized.vendor),
         conditions: vec![Condition {
             type_: CONDITION_PROBED.to_string(),
             status: ConditionStatus::True,
             reason: "ProbeSucceeded".to_string(),
             message: format!(
                 "Probed {} ({}) order `{}`",
-                report.device_name, report.pci_id, report.order_id
+                normalized.device_name, normalized.pci_id, normalized.order_id
             ),
             observed_generation: generation,
             last_transition_time: transition_time,
         }],
     })
+}
+
+fn fnv1a_u64(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in bytes {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    hash
+}
+
+fn is_valid_k8s_label_value(val: &str) -> bool {
+    let bytes = val.as_bytes();
+    if bytes.is_empty() || bytes.len() > 63 {
+        return false;
+    }
+    let first_ok = bytes[0].is_ascii_alphanumeric();
+    let last_ok = bytes[bytes.len() - 1].is_ascii_alphanumeric();
+    first_ok
+        && last_ok
+        && bytes
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
+fn sanitize_node_label_value(node_name: &str) -> String {
+    if is_valid_k8s_label_value(node_name) {
+        return node_name.to_string();
+    }
+    let sanitized: String = node_name
+        .bytes()
+        .map(|b| match b {
+            b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'-' | b'_' | b'.' => b as char,
+            _ => '-',
+        })
+        .collect();
+    let trimmed = sanitized.trim_matches(|c: char| !c.is_ascii_alphanumeric());
+    let hash = fnv1a_u64(node_name.as_bytes());
+    if trimmed.is_empty() {
+        return format!("node-{hash:016x}");
+    }
+    if trimmed.len() <= 63 && is_valid_k8s_label_value(trimmed) {
+        return trimmed.to_string();
+    }
+    let prefix =
+        trimmed[..45.min(trimmed.len())].trim_end_matches(|c: char| !c.is_ascii_alphanumeric());
+    if prefix.is_empty() {
+        format!("node-{hash:016x}")
+    } else {
+        format!("{prefix}-{hash:016x}")
+    }
 }
 
 /// Computes the deterministic Kubernetes `Job` name (`<= 63` DNS-1123 label chars) for a node probe.
@@ -945,17 +1071,20 @@ pub fn probe_job_name(node_name: &str) -> String {
         })
         .collect();
     let trimmed = sanitized.trim_matches('-');
+    let hash = fnv1a_u64(node_name.as_bytes());
+    if trimmed.is_empty() {
+        return format!("fwe-probe-{hash:016x}");
+    }
     let candidate = format!("fwe-probe-{trimmed}");
     if candidate.len() <= 63 {
         return candidate;
     }
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    for &b in node_name.as_bytes() {
-        hash ^= u64::from(b);
-        hash = hash.wrapping_mul(0x0100_0000_01b3);
-    }
     let prefix = trimmed[..35.min(trimmed.len())].trim_end_matches('-');
-    format!("fwe-probe-{prefix}-{hash:016x}")
+    if prefix.is_empty() {
+        format!("fwe-probe-{hash:016x}")
+    } else {
+        format!("fwe-probe-{prefix}-{hash:016x}")
+    }
 }
 
 /// Builds the opt-in node probe `Job` template (`fwe probe-node`) pinned to `fwe_node` with read-only `/sys`.
@@ -968,8 +1097,32 @@ pub fn build_node_probe_job(
 ) -> Job {
     let node_name = fwe_node.metadata.name.clone().unwrap_or_default();
     let job_name = probe_job_name(&node_name);
-    let mut node_selector = BTreeMap::new();
-    node_selector.insert("kubernetes.io/hostname".to_string(), node_name.clone());
+
+    let (node_selector, affinity, annotations) = if is_valid_k8s_label_value(&node_name) {
+        let mut sel = BTreeMap::new();
+        sel.insert("kubernetes.io/hostname".to_string(), node_name.clone());
+        (Some(sel), None, None)
+    } else {
+        let mut ann = BTreeMap::new();
+        ann.insert(format!("{API_GROUP}/node-name"), node_name.clone());
+        let aff = Affinity {
+            node_affinity: Some(NodeAffinity {
+                required_during_scheduling_ignored_during_execution: Some(NodeSelector {
+                    node_selector_terms: vec![NodeSelectorTerm {
+                        match_fields: Some(vec![NodeSelectorRequirement {
+                            key: "metadata.name".to_string(),
+                            operator: "In".to_string(),
+                            values: Some(vec![node_name.clone()]),
+                        }]),
+                        ..Default::default()
+                    }],
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        (None, Some(aff), Some(ann))
+    };
 
     let mut labels = BTreeMap::new();
     labels.insert(
@@ -980,7 +1133,10 @@ pub fn build_node_probe_job(
         "app.kubernetes.io/component".to_string(),
         "node-probe".to_string(),
     );
-    labels.insert(format!("{API_GROUP}/node"), node_name.clone());
+    labels.insert(
+        format!("{API_GROUP}/node"),
+        sanitize_node_label_value(&node_name),
+    );
 
     let owner_references = fwe_node
         .metadata
@@ -1014,6 +1170,7 @@ pub fn build_node_probe_job(
             name: Some(job_name),
             namespace: Some(namespace.to_string()),
             labels: Some(labels.clone()),
+            annotations: annotations.clone(),
             owner_references,
             ..Default::default()
         },
@@ -1022,12 +1179,14 @@ pub fn build_node_probe_job(
             template: PodTemplateSpec {
                 metadata: Some(ObjectMeta {
                     labels: Some(labels),
+                    annotations,
                     ..Default::default()
                 }),
                 spec: Some(PodSpec {
                     restart_policy: Some("Never".to_string()),
                     automount_service_account_token: Some(false),
-                    node_selector: Some(node_selector),
+                    node_selector,
+                    affinity,
                     runtime_class_name: vendor.and_then(default_runtime_class),
                     tolerations: if tolerations.is_empty() {
                         None
@@ -1072,7 +1231,8 @@ pub fn build_node_probe_job(
     }
 }
 
-/// Pure probe-scheduling decision enforcing `spec.probe`, idle-node safety, and the daily cooldown.
+/// Pure probe-scheduling decision enforcing `spec.probe`, idle-node safety, and the daily cooldown
+/// across both successful and failed probe attempts.
 #[must_use]
 pub fn should_schedule_probe_job(
     fwe_node: &FweNode,
@@ -1086,6 +1246,9 @@ pub fn should_schedule_probe_job(
     let Some(status) = fwe_node.status.as_ref() else {
         return true;
     };
+    if failure_cooldown_active(status, now, min_interval_secs) {
+        return false;
+    }
     let probed_cond = status
         .conditions
         .iter()
@@ -1139,6 +1302,10 @@ fn new_fwe_node_for_cluster_node(node: &Node, node_name: &str) -> FweNode {
     obj
 }
 
+fn has_probed_measurements(status: &FweNodeStatus) -> bool {
+    status.device.is_some() || status.memory.as_ref().and_then(|m| m.page_size).is_some()
+}
+
 fn merge_node_labels_into_status(
     existing: Option<&FweNodeStatus>,
     node: Option<&Node>,
@@ -1149,7 +1316,8 @@ fn merge_node_labels_into_status(
         existing.and_then(|st| st.conditions.iter().find(|c| c.type_ == CONDITION_PROBED));
 
     if let Some(prev) = existing
-        && prev_cond.is_some_and(|c| c.status == ConditionStatus::True)
+        && (prev_cond.is_some_and(|c| c.status == ConditionStatus::True)
+            || has_probed_measurements(prev))
     {
         let mut merged = prev.clone();
         if let Some(n) = node {
@@ -1157,12 +1325,8 @@ fn merge_node_labels_into_status(
             if merged.arch.is_none() {
                 merged.arch = snap.arch;
             }
-            if snap.device_resource.is_some() {
-                merged.device_resource = snap.device_resource;
-            }
-            if snap.runtime_class_name.is_some() {
-                merged.runtime_class_name = snap.runtime_class_name;
-            }
+            merged.device_resource = detect_advertised_device_resource(n, merged.vendor);
+            merged.runtime_class_name = merged.vendor.and_then(default_runtime_class);
         }
         for cond in &mut merged.conditions {
             if cond.type_ == CONDITION_PROBED {
@@ -1188,7 +1352,7 @@ fn merge_node_labels_into_status(
     };
 
     if let Some(old_cond) = prev_cond {
-        if old_cond.reason == "ProbeFailed" {
+        if matches!(old_cond.reason.as_str(), "ProbeFailed" | "ProbeInProgress") {
             let mut preserved = old_cond.clone();
             preserved.observed_generation = generation;
             fresh.conditions = vec![preserved];
@@ -1203,20 +1367,15 @@ fn merge_node_labels_into_status(
     fresh
 }
 
-fn with_probe_failure(
+fn with_probe_in_progress(
     base: &FweNodeStatus,
     generation: Option<i64>,
-    message: String,
+    job_name: &str,
     now: Timestamp,
 ) -> FweNodeStatus {
     let prev_cond = base.conditions.iter().find(|c| c.type_ == CONDITION_PROBED);
     let transition = match prev_cond {
-        Some(old)
-            if old.status == ConditionStatus::False
-                && old.reason == "ProbeFailed"
-                && old.message == message
-                && old.last_transition_time.is_some() =>
-        {
+        Some(old) if old.status == ConditionStatus::False && old.last_transition_time.is_some() => {
             old.last_transition_time.clone()
         }
         _ => Some(now.to_string()),
@@ -1225,12 +1384,38 @@ fn with_probe_failure(
     next.conditions = vec![Condition {
         type_: CONDITION_PROBED.to_string(),
         status: ConditionStatus::False,
-        reason: "ProbeFailed".to_string(),
-        message,
+        reason: "ProbeInProgress".to_string(),
+        message: format!("Running node hardware probe Job `{job_name}`"),
         observed_generation: generation,
         last_transition_time: transition,
     }];
     next
+}
+
+fn with_probe_failure(
+    base: &FweNodeStatus,
+    generation: Option<i64>,
+    message: String,
+    now: Timestamp,
+) -> FweNodeStatus {
+    let mut next = base.clone();
+    next.conditions = vec![Condition {
+        type_: CONDITION_PROBED.to_string(),
+        status: ConditionStatus::False,
+        reason: "ProbeFailed".to_string(),
+        message,
+        observed_generation: generation,
+        last_transition_time: Some(now.to_string()),
+    }];
+    next
+}
+
+fn has_recorded_probe_failure(status: &FweNodeStatus) -> bool {
+    status.conditions.iter().any(|c| {
+        c.type_ == CONDITION_PROBED
+            && c.status == ConditionStatus::False
+            && c.reason == "ProbeFailed"
+    })
 }
 
 async fn patch_fwenode_status_if_changed(
@@ -1242,9 +1427,15 @@ async fn patch_fwenode_status_if_changed(
     if current == Some(desired) {
         return Ok(());
     }
-    let body = json!({ "status": desired });
+    let body = json!({
+        "apiVersion": FweNode::api_version(&()),
+        "kind": FweNode::kind(&()),
+        "metadata": { "name": node_name },
+        "status": desired,
+    });
+    let params = PatchParams::apply("fwe-operator").force();
     let _ = api
-        .patch_status(node_name, &PatchParams::default(), &Patch::Merge(&body))
+        .patch_status(node_name, &params, &Patch::Apply(&body))
         .await?;
     Ok(())
 }
@@ -1346,7 +1537,17 @@ async fn fetch_job_pod_log(
         let fallback_lp = ListParams::default().labels(&format!("job-name={job_name}"));
         pods = pods_api.list(&fallback_lp).await?.items;
     }
-    pods.sort_by(|a, b| a.metadata.name.cmp(&b.metadata.name));
+    let is_succeeded = |pod: &Pod| {
+        pod.status
+            .as_ref()
+            .and_then(|s| s.phase.as_deref())
+            .is_some_and(|phase| phase == "Succeeded")
+    };
+    pods.sort_by(|a, b| {
+        (!is_succeeded(a))
+            .cmp(&(!is_succeeded(b)))
+            .then_with(|| a.metadata.name.cmp(&b.metadata.name))
+    });
     let Some(pod_name) = pods.first().and_then(|p| p.metadata.name.as_deref()) else {
         return Ok(None);
     };
@@ -1396,7 +1597,7 @@ pub async fn reconcile_fwenode(
     let cluster_node = nodes_api.get_opt(node_name).await?;
     let generation = fwe_node.metadata.generation;
 
-    let baseline = merge_node_labels_into_status(
+    let mut baseline = merge_node_labels_into_status(
         fwe_node.status.as_ref(),
         cluster_node.as_ref(),
         generation,
@@ -1405,19 +1606,35 @@ pub async fn reconcile_fwenode(
 
     let job_name = probe_job_name(node_name);
     if let Some(job) = jobs_api.get_opt(&job_name).await? {
+        if job.metadata.deletion_timestamp.is_some() {
+            patch_fwenode_status_if_changed(
+                &fwenodes_api,
+                node_name,
+                fwe_node.status.as_ref(),
+                &baseline,
+            )
+            .await?;
+            return Ok(NodeReconcileOutcome::ProbeRunning { job_name });
+        }
+
+        let already_failed = has_recorded_probe_failure(&baseline);
         match classify_job(&job) {
             JobPhase::Running => {
+                let running_status = with_probe_in_progress(&baseline, generation, &job_name, now);
                 patch_fwenode_status_if_changed(
                     &fwenodes_api,
                     node_name,
                     fwe_node.status.as_ref(),
-                    &baseline,
+                    &running_status,
                 )
                 .await?;
                 return Ok(NodeReconcileOutcome::ProbeRunning { job_name });
             }
-            JobPhase::Succeeded => {
-                if failure_cooldown_active(&baseline, now, config.probe_min_interval_secs) {
+            JobPhase::Succeeded if already_failed => {
+                if failure_cooldown_active(&baseline, now, config.probe_min_interval_secs)
+                    || !fwe_node.spec.probe
+                    || node_is_serving
+                {
                     patch_fwenode_status_if_changed(
                         &fwenodes_api,
                         node_name,
@@ -1427,6 +1644,14 @@ pub async fn reconcile_fwenode(
                     .await?;
                     return Ok(NodeReconcileOutcome::Idle);
                 }
+                let _ = jobs_api
+                    .delete(&job_name, &DeleteParams::background())
+                    .await?;
+                if jobs_api.get_opt(&job_name).await?.is_some() {
+                    return Ok(NodeReconcileOutcome::ProbeRunning { job_name });
+                }
+            }
+            JobPhase::Succeeded => {
                 let maybe_log =
                     fetch_job_pod_log(client, &config.probe_namespace, &job_name).await?;
                 let Some(log_text) = maybe_log else {
@@ -1457,11 +1682,9 @@ pub async fn reconcile_fwenode(
 
                 match parsed_status {
                     Ok(mut probed_status) => {
-                        if let Some(n) = cluster_node.as_ref()
-                            && let Some(res) =
-                                detect_advertised_device_resource(n, probed_status.vendor)
-                        {
-                            probed_status.device_resource = Some(res);
+                        if let Some(n) = cluster_node.as_ref() {
+                            probed_status.device_resource =
+                                detect_advertised_device_resource(n, probed_status.vendor);
                         }
                         patch_fwenode_status_if_changed(
                             &fwenodes_api,
@@ -1494,22 +1717,7 @@ pub async fn reconcile_fwenode(
                 }
             }
             JobPhase::Failed(reason) => {
-                if failure_cooldown_active(&baseline, now, config.probe_min_interval_secs) {
-                    patch_fwenode_status_if_changed(
-                        &fwenodes_api,
-                        node_name,
-                        fwe_node.status.as_ref(),
-                        &baseline,
-                    )
-                    .await?;
-                    return Ok(NodeReconcileOutcome::Idle);
-                }
-                let already_recorded = baseline.conditions.iter().any(|c| {
-                    c.type_ == CONDITION_PROBED
-                        && c.status == ConditionStatus::False
-                        && c.reason == "ProbeFailed"
-                });
-                if !already_recorded {
+                if !already_failed {
                     let msg = format!("probe Job `{job_name}` failed: {reason}");
                     let failed_status = with_probe_failure(&baseline, generation, msg.clone(), now);
                     patch_fwenode_status_if_changed(
@@ -1524,7 +1732,10 @@ pub async fn reconcile_fwenode(
                         message: msg,
                     });
                 }
-                if !fwe_node.spec.probe || node_is_serving {
+                if failure_cooldown_active(&baseline, now, config.probe_min_interval_secs)
+                    || !fwe_node.spec.probe
+                    || node_is_serving
+                {
                     patch_fwenode_status_if_changed(
                         &fwenodes_api,
                         node_name,
@@ -1537,6 +1748,9 @@ pub async fn reconcile_fwenode(
                 let _ = jobs_api
                     .delete(&job_name, &DeleteParams::background())
                     .await?;
+                if jobs_api.get_opt(&job_name).await?.is_some() {
+                    return Ok(NodeReconcileOutcome::ProbeRunning { job_name });
+                }
             }
         }
     }
@@ -1549,6 +1763,7 @@ pub async fn reconcile_fwenode(
         now,
         config.probe_min_interval_secs,
     ) {
+        baseline = with_probe_in_progress(&baseline, generation, &job_name, now);
         patch_fwenode_status_if_changed(
             &fwenodes_api,
             node_name,
@@ -2164,6 +2379,287 @@ mod tests {
             server
                 .get_stored::<Job>(jobs_col, "fwe-probe-node-b")
                 .is_some()
+        );
+
+        // Even if the failed Job is externally removed during cooldown, should_schedule_probe_job holds off.
+        let failed_fn_b: FweNode = server
+            .get_stored(&fwenodes_col, "node-b")
+            .ok_or("missing FweNode node-b")?;
+        assert!(!should_schedule_probe_job(
+            &failed_fn_b,
+            false,
+            t_fail + jiff::SignedDuration::from_secs(120),
+            86_400
+        ));
+
+        // After 24h cooldown expires, node-b cleans up the stale failed Job and launches J2.
+        let t_retry1 = t_fail + jiff::SignedDuration::from_secs(86_401);
+        let out_b_retry = reconcile_fwenode(&client, &cfg, "node-b", false, t_retry1).await?;
+        assert_eq!(
+            out_b_retry,
+            NodeReconcileOutcome::ProbeScheduled {
+                job_name: "fwe-probe-node-b".to_string()
+            }
+        );
+
+        // When J2 also fails 15s later, it records a fresh ProbeFailed timestamp and starts a new 24h cooldown
+        // (zero spin-loop on subsequent ticks!).
+        server.fail_job("fwe-system", "fwe-probe-node-b", "NVML init failed", None)?;
+        let t_fail2 = t_retry1 + jiff::SignedDuration::from_secs(15);
+        let out_b_fail2 = reconcile_fwenode(&client, &cfg, "node-b", false, t_fail2).await?;
+        assert!(matches!(
+            out_b_fail2,
+            NodeReconcileOutcome::ProbeFailed { .. }
+        ));
+        server.clear_writes();
+        let out_b_hold2 = reconcile_fwenode(
+            &client,
+            &cfg,
+            "node-b",
+            false,
+            t_fail2 + jiff::SignedDuration::from_secs(10),
+        )
+        .await?;
+        assert_eq!(out_b_hold2, NodeReconcileOutcome::Idle);
+        assert!(
+            server.writes().is_empty(),
+            "consecutive daily probe failures must not spin-loop"
+        );
+
+        // Re-probe failure on previously Probed=True node-a (where pod exits 0 with invalid JSON):
+        // must preserve previously measured hardware capability fields across subsequent ticks AND
+        // recover cleanly after 24h without wedging on the stale Succeeded Job!
+        server.complete_job_with_log("fwe-system", "fwe-probe-node-a", "{not-json}")?;
+        let t_bad_json = t_next_day + jiff::SignedDuration::from_secs(20);
+        let out_a_bad = reconcile_fwenode(&client, &cfg, "node-a", false, t_bad_json).await?;
+        assert!(matches!(
+            out_a_bad,
+            NodeReconcileOutcome::ProbeFailed { .. }
+        ));
+
+        // Next idle tick 10s later: zero writes, and previously measured `order_id`, `vram_bytes`, `page_size` remain intact!
+        server.clear_writes();
+        let out_a_hold = reconcile_fwenode(
+            &client,
+            &cfg,
+            "node-a",
+            false,
+            t_bad_json + jiff::SignedDuration::from_secs(10),
+        )
+        .await?;
+        assert_eq!(out_a_hold, NodeReconcileOutcome::Idle);
+        assert!(server.writes().is_empty());
+        let preserved_a: FweNode = server
+            .get_stored(&fwenodes_col, "node-a")
+            .ok_or("missing FweNode node-a")?;
+        let preserved_st = preserved_a.status.as_ref().ok_or("missing status")?;
+        assert_eq!(
+            preserved_st
+                .device
+                .as_ref()
+                .and_then(|d| d.order_id.as_deref()),
+            Some("ieee-lane32@v1")
+        );
+        assert_eq!(
+            preserved_st.memory.as_ref().and_then(|m| m.vram_bytes),
+            Some(137_438_953_472)
+        );
+        assert_eq!(
+            preserved_st.memory.as_ref().and_then(|m| m.page_size),
+            Some(4096)
+        );
+
+        // 24h after bad-JSON Succeeded Job: stale Succeeded Job is deleted and a fresh Job is scheduled!
+        let t_recover = t_bad_json + jiff::SignedDuration::from_secs(86_401);
+        let out_a_recover = reconcile_fwenode(&client, &cfg, "node-a", false, t_recover).await?;
+        assert_eq!(
+            out_a_recover,
+            NodeReconcileOutcome::ProbeScheduled {
+                job_name: "fwe-probe-node-a".to_string()
+            }
+        );
+
+        // If `node-a` loses its allocatable `amd.com/gpu` (`allocatable = 0`, `capacity = 1`),
+        // SSA status patching removes `deviceResource` (`Some -> None`) cleanly with zero subsequent churn.
+        let mut unhealthy_node_a = node_a.clone();
+        if let Some(st) = unhealthy_node_a.status.as_mut()
+            && let Some(alloc) = st.allocatable.as_mut()
+        {
+            alloc.insert("amd.com/gpu".to_string(), Quantity("0".to_string()));
+        }
+        server.seed("/api/v1/nodes", &unhealthy_node_a)?;
+        let _ = sync_cluster_nodes(
+            &client,
+            &serving_refs,
+            t_recover + jiff::SignedDuration::from_secs(5),
+        )
+        .await?;
+        let updated_a: FweNode = server
+            .get_stored(&fwenodes_col, "node-a")
+            .ok_or("missing FweNode node-a")?;
+        assert_eq!(
+            updated_a
+                .status
+                .as_ref()
+                .and_then(|s| s.device_resource.as_deref()),
+            None,
+            "unhealthy allocatable=0 GPU must clear deviceResource via SSA"
+        );
+        server.clear_writes();
+        let _ = sync_cluster_nodes(
+            &client,
+            &serving_refs,
+            t_recover + jiff::SignedDuration::from_secs(10),
+        )
+        .await?;
+        assert!(
+            server.writes().is_empty(),
+            "Some -> None status removal must be idempotent on repeat sync"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn handles_long_node_names_evicted_pods_quantities_and_struct_validation()
+    -> Result<(), Box<dyn std::error::Error>> {
+        // Quantity edge cases: reject zero, support fractional binary & scientific decimal.
+        assert_eq!(parse_k8s_memory_quantity("0"), None);
+        assert_eq!(parse_k8s_memory_quantity("0Ki"), None);
+        assert_eq!(parse_k8s_memory_quantity("0.0Gi"), None);
+        assert_eq!(parse_k8s_memory_quantity("1.5Gi"), Some(1_610_612_736));
+        assert_eq!(parse_k8s_memory_quantity("64e9"), Some(64_000_000_000));
+        assert_eq!(
+            parse_k8s_memory_quantity("128974848e3"),
+            Some(128_974_848_000)
+        );
+
+        // NFD-labelled GPU node without device-plugin resource must report `device_resource: None`.
+        let nfd_only = make_k8s_node(
+            "node-nfd-only",
+            "amd64",
+            &[("feature.node.kubernetes.io/pci-1002.present", "true")],
+            "64Gi",
+            None,
+        );
+        let nfd_st = status_from_node_labels(&nfd_only, Some(1), None);
+        assert_eq!(nfd_st.vendor, Some(GpuVendor::Amd));
+        assert_eq!(nfd_st.device_resource, None);
+
+        // Direct struct validation in `status_from_probe_report` + `-0.0` canonicalization.
+        let mut report =
+            parse_probe_report_json(&fs::read_to_string(fixture_path("amdgpu_probe.json"))?)?;
+        report.gpu_bandwidth_gbps = Some(-0.0);
+        let st_neg_zero = status_from_probe_report(&report, Some(1), None)?;
+        let bw = st_neg_zero.bandwidth.as_ref().ok_or("missing bw")?;
+        assert!(!bw.gpu_gbps.is_sign_negative());
+
+        let mut invalid_struct = report;
+        invalid_struct.system_memory_bytes = 0;
+        assert!(status_from_probe_report(&invalid_struct, Some(1), None).is_err());
+
+        // >63-char node name and empty/hyphen job names produce valid Kubernetes labels and nodeAffinity.
+        let empty_job = probe_job_name("---");
+        assert!(!empty_job.ends_with('-'));
+        assert!(empty_job.len() <= 63);
+
+        let long_node_name = format!("{}.cluster.example.invalid", "a".repeat(55));
+        let long_fwe_node = super::new_fwe_node(&long_node_name);
+        let long_job = super::build_node_probe_job(
+            "fwe-system",
+            &long_fwe_node,
+            Some(GpuVendor::Amd),
+            "ghcr.io/xerootg/fwe-engine:test",
+        );
+        let label_key = format!("{API_GROUP}/node");
+        let label_val = long_job
+            .metadata
+            .labels
+            .as_ref()
+            .and_then(|l| l.get(&label_key))
+            .ok_or("missing node label")?;
+        assert!(super::is_valid_k8s_label_value(label_val));
+        let pod_spec = long_job
+            .spec
+            .as_ref()
+            .and_then(|s| s.template.spec.as_ref())
+            .ok_or("missing pod spec")?;
+        assert!(pod_spec.node_selector.is_none());
+        assert!(pod_spec.affinity.is_some());
+
+        // Terminating Job (`deletion_timestamp.is_some()`) short-circuits, and `fetch_job_pod_log`
+        // prefers a `Succeeded` pod over an earlier evicted/failed pod.
+        let server = MockApiserver::new();
+        let client = server.client();
+        let fwenodes_col = format!("/apis/{API_GROUP}/{API_VERSION}/fwenodes");
+        let jobs_col = "/apis/batch/v1/namespaces/fwe-system/jobs";
+        let pods_col = "/api/v1/namespaces/fwe-system/pods";
+
+        let mut fn_d = super::new_fwe_node("node-d");
+        fn_d.spec = FweNodeSpec { probe: true };
+        server.seed(&fwenodes_col, &fn_d)?;
+
+        let mut deleting_job = super::build_node_probe_job(
+            "fwe-system",
+            &fn_d,
+            Some(GpuVendor::Intel),
+            "ghcr.io/xerootg/fwe-engine:test",
+        );
+        deleting_job.metadata.deletion_timestamp =
+            Some(k8s_openapi::apimachinery::pkg::apis::meta::v1::Time(
+                k8s_openapi::jiff::Timestamp::UNIX_EPOCH,
+            ));
+        server.seed(jobs_col, &deleting_job)?;
+
+        let cfg = NodeReconcileConfig::new("fwe-system", "ghcr.io/xerootg/fwe-engine:test");
+        let t0: Timestamp = "2026-12-19T00:00:00Z".parse()?;
+        let out_del = reconcile_fwenode(&client, &cfg, "node-d", false, t0).await?;
+        assert_eq!(
+            out_del,
+            NodeReconcileOutcome::ProbeRunning {
+                job_name: "fwe-probe-node-d".to_string()
+            }
+        );
+
+        // Replace with completed Job that had an evicted pod sorting first (`a-evicted`) and a
+        // Succeeded pod sorting second (`fwe-probe-node-d-pod-0`).
+        deleting_job.metadata.deletion_timestamp = None;
+        server.seed(jobs_col, &deleting_job)?;
+        let xe_stdout = fs::read_to_string(fixture_path("xe_probe.json"))?;
+        server.complete_job_with_log("fwe-system", "fwe-probe-node-d", &xe_stdout)?;
+
+        let mut evicted_labels = BTreeMap::new();
+        evicted_labels.insert(
+            "batch.kubernetes.io/job-name".to_string(),
+            "fwe-probe-node-d".to_string(),
+        );
+        let evicted_pod = k8s_openapi::api::core::v1::Pod {
+            metadata: ObjectMeta {
+                name: Some("a-evicted-pod".to_string()),
+                namespace: Some("fwe-system".to_string()),
+                labels: Some(evicted_labels),
+                ..Default::default()
+            },
+            status: Some(k8s_openapi::api::core::v1::PodStatus {
+                phase: Some("Failed".to_string()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        server.seed(pods_col, &evicted_pod)?;
+
+        let out_xe = reconcile_fwenode(&client, &cfg, "node-d", false, t0).await?;
+        assert_eq!(
+            out_xe,
+            NodeReconcileOutcome::ProbeCompleted {
+                job_name: "fwe-probe-node-d".to_string()
+            }
+        );
+        let done_d: FweNode = server
+            .get_stored(&fwenodes_col, "node-d")
+            .ok_or("missing FweNode node-d")?;
+        assert_eq!(
+            done_d.status.as_ref().and_then(|s| s.driver),
+            Some(GpuDriver::Xe)
         );
         Ok(())
     }
