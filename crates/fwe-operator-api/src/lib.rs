@@ -281,6 +281,15 @@ pub struct ModelNodeVerificationStatus {
     pub node: String,
     /// Whether all declared files, store, and required snapshot passed verification on this node.
     pub verified: bool,
+    /// Verified model `hostPath` directory corresponding to [`ModelNodeRootSpec::host_path`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_path: Option<String>,
+    /// Verified store `storeHostPath` directory corresponding to [`ModelNodeRootSpec::store_host_path`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub store_host_path: Option<String>,
+    /// Verified snapshot `snapshotHostPath` directory corresponding to [`ModelNodeRootSpec::snapshot_host_path`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot_host_path: Option<String>,
     /// Controller-stamped RFC 3339 timestamp when this node most recently passed verification.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub verified_at: Option<String>,
@@ -305,6 +314,9 @@ pub struct ModelNodeVerificationStatus {
     /// Controller-stamped RFC 3339 timestamp of the last terminal verification attempt (pass or fail).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_checked_at: Option<String>,
+    /// FNV-1a digest of the observed node file `(size, mtime)` snapshot evaluated by the last check.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_checked_stats_digest: Option<String>,
     /// Kubernetes `metadata.uid` of the last terminal verify `Job` ingested for this node.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_verify_job_uid: Option<String>,
@@ -914,6 +926,9 @@ spec:
             nodes: vec![ModelNodeVerificationStatus {
                 node: "node-a".to_string(),
                 verified: true,
+                host_path: Some("/srv/models/glm-q2".to_string()),
+                store_host_path: Some("/srv/models/store".to_string()),
+                snapshot_host_path: None,
                 verified_at: Some("2026-12-19T12:00:00Z".to_string()),
                 store_verify: Some(
                     "verify-store OK: layout equals the GGUF plan; 10752 records in 42 layers byte-equal (90000000000 bytes)".to_string(),
@@ -944,6 +959,7 @@ spec:
                 }),
                 observed_generation: Some(1),
                 last_checked_at: Some("2026-12-19T12:00:00Z".to_string()),
+                last_checked_stats_digest: None,
                 last_verify_job_uid: Some("uid-1".to_string()),
                 message: None,
             }],

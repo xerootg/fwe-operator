@@ -72,6 +72,12 @@ pub fn annotation_spec_digest_key() -> String {
     format!("{API_GROUP}/spec-digest")
 }
 
+/// Annotation key recording the observed `NodeStatSnapshot` FNV-1a digest when a verification `Job` was scheduled.
+#[must_use]
+pub fn annotation_stats_digest_key() -> String {
+    format!("{API_GROUP}/stats-digest")
+}
+
 /// Errors produced when validating `FweModel` specs, building verify `Job`s, or parsing pod output.
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum ModelVerifyError {
@@ -633,9 +639,39 @@ pub fn parse_verify_job_report_from_logs(raw: &str) -> Result<VerifyJobReport, M
     }
 }
 
-/// Checks whether `existing_status` for `root.node` is verified, matches every declared file, store,
-/// and required snapshot in `model.spec`, and (when `current_stats` is supplied) matches every
-/// recorded `(size_bytes, mtime_unix)` memo.
+/// Computes a deterministic 16-hex FNV-1a digest of an observed [`NodeStatSnapshot`].
+#[must_use]
+pub fn stat_snapshot_digest(stats: &NodeStatSnapshot) -> String {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    fnv1a_feed_len_prefixed(&mut hash, &stats.files.len().to_string());
+    for (path, &(sz, mt)) in &stats.files {
+        fnv1a_feed_len_prefixed(&mut hash, path);
+        fnv1a_feed_len_prefixed(&mut hash, &sz.to_string());
+        fnv1a_feed_len_prefixed(&mut hash, &mt.to_string());
+    }
+    match stats.store {
+        Some((sz, mt)) => {
+            fnv1a_feed_len_prefixed(&mut hash, "store:some");
+            fnv1a_feed_len_prefixed(&mut hash, &sz.to_string());
+            fnv1a_feed_len_prefixed(&mut hash, &mt.to_string());
+        }
+        None => fnv1a_feed_len_prefixed(&mut hash, "store:none"),
+    }
+    match stats.snapshot {
+        None => fnv1a_feed_len_prefixed(&mut hash, "snap:unobserved"),
+        Some(None) => fnv1a_feed_len_prefixed(&mut hash, "snap:absent"),
+        Some(Some((sz, mt))) => {
+            fnv1a_feed_len_prefixed(&mut hash, "snap:present");
+            fnv1a_feed_len_prefixed(&mut hash, &sz.to_string());
+            fnv1a_feed_len_prefixed(&mut hash, &mt.to_string());
+        }
+    }
+    format!("{hash:016x}")
+}
+
+/// Checks whether `existing_status` for `root.node` is verified, matches the root's host directory
+/// paths, matches every declared file (in exact order), store, and required snapshot in `model.spec`,
+/// and (when `current_stats` is supplied) matches every recorded `(size_bytes, mtime_unix)` memo.
 #[must_use]
 pub fn node_verification_is_fresh(
     model: &FweModel,
@@ -648,6 +684,27 @@ pub fn node_verification_is_fresh(
     };
     if !node_st.verified || node_st.node != root.node {
         return false;
+    }
+    if node_st.host_path.as_deref() != Some(root.host_path.as_str()) {
+        return false;
+    }
+    if model.spec.store.is_some() && node_st.store_host_path != root.store_host_path {
+        return false;
+    }
+    if model.spec.snapshot.is_some() {
+        let want_snap_dir = root
+            .snapshot_host_path
+            .as_deref()
+            .or(root.store_host_path.as_deref())
+            .unwrap_or(&root.host_path);
+        let got_snap_dir = node_st
+            .snapshot_host_path
+            .as_deref()
+            .or(node_st.store_host_path.as_deref())
+            .or(node_st.host_path.as_deref());
+        if got_snap_dir != Some(want_snap_dir) {
+            return false;
+        }
     }
     if node_st
         .gguf_types
@@ -662,11 +719,11 @@ pub fn node_verification_is_fresh(
         return false;
     }
 
-    for spec_file in &model.spec.files {
-        let Ok(want_sha) = normalize_sha256(&spec_file.sha256) else {
+    for (spec_file, memo) in model.spec.files.iter().zip(&node_st.files) {
+        if memo.path != spec_file.path {
             return false;
-        };
-        let Some(memo) = node_st.files.iter().find(|m| m.path == spec_file.path) else {
+        }
+        let Ok(want_sha) = normalize_sha256(&spec_file.sha256) else {
             return false;
         };
         let Ok(got_sha) = normalize_sha256(&memo.sha256) else {
@@ -923,9 +980,17 @@ fn sh_single_quote(s: &str) -> String {
 
 fn build_verify_shell_script(
     model: &FweModel,
-    existing_verified_status: Option<&ModelNodeVerificationStatus>,
+    root: &ModelNodeRootSpec,
+    existing_status: Option<&ModelNodeVerificationStatus>,
 ) -> Result<String, ModelVerifyError> {
-    let verified_prior = existing_verified_status.filter(|st| st.verified);
+    let files_prior = existing_status.filter(|st| {
+        st.node == root.node && st.host_path.as_deref() == Some(root.host_path.as_str())
+    });
+    let store_prior = existing_status.filter(|st| {
+        st.node == root.node
+            && root.store_host_path.is_some()
+            && st.store_host_path == root.store_host_path
+    });
     let first_shard = &model.spec.files[0].path;
 
     let mut script = String::new();
@@ -945,7 +1010,7 @@ fn build_verify_shell_script(
 
     let has_store = if let Some(store) = &model.spec.store {
         let want_sha = normalize_sha256(&store.sha256)?;
-        let (m_sz, m_mt, m_sha) = verified_prior
+        let (m_sz, m_mt, m_sha) = store_prior
             .and_then(|st| st.store.as_ref())
             .filter(|m| m.path == store.path)
             .and_then(|m| {
@@ -981,7 +1046,7 @@ fn build_verify_shell_script(
     script.push_str("files_json=\"\"\n");
     for file in &model.spec.files {
         let want_sha = normalize_sha256(&file.sha256)?;
-        let (m_sz, m_mt, m_sha) = verified_prior
+        let (m_sz, m_mt, m_sha) = files_prior
             .and_then(|st| st.files.iter().find(|m| m.path == file.path))
             .and_then(|m| {
                 let norm = normalize_sha256(&m.sha256).ok()?;
@@ -1224,7 +1289,7 @@ pub fn build_model_verify_job(
         });
     }
 
-    let script = build_verify_shell_script(model, existing_node_status)?;
+    let script = build_verify_shell_script(model, root, existing_node_status)?;
     let tolerations = build_verify_tolerations(cluster_node);
 
     let owner_references = model
@@ -1485,6 +1550,9 @@ pub fn apply_verify_job_report(
         ModelNodeVerificationStatus {
             node: root.node.clone(),
             verified: true,
+            host_path: Some(root.host_path.clone()),
+            store_host_path: root.store_host_path.clone(),
+            snapshot_host_path: root.snapshot_host_path.clone(),
             verified_at: Some(now_str.clone()),
             store_verify: store_verify_line,
             gguf_types: Some(parsed_gguf.summary_line),
@@ -1493,6 +1561,7 @@ pub fn apply_verify_job_report(
             snapshot: snapshot_status,
             observed_generation: generation,
             last_checked_at: Some(now_str),
+            last_checked_stats_digest: None,
             last_verify_job_uid: job_uid.filter(|u| !u.is_empty()).map(ToString::to_string),
             message: None,
         },
@@ -1570,6 +1639,15 @@ fn job_spec_digest(job: &Job) -> Option<&str> {
         .map(String::as_str)
 }
 
+fn job_stats_digest(job: &Job) -> Option<&str> {
+    let key = annotation_stats_digest_key();
+    job.metadata
+        .annotations
+        .as_ref()
+        .and_then(|a| a.get(&key))
+        .map(String::as_str)
+}
+
 fn job_is_owned_by_fwemodel(job: &Job, model: &FweModel, expected_node: Option<&str>) -> bool {
     let model_name = model.name_any();
     let model_uid = model.metadata.uid.as_deref().unwrap_or("");
@@ -1629,12 +1707,14 @@ fn pod_belongs_to_job(pod: &Pod, job_uid: Option<&str>) -> bool {
     let Some(uid) = job_uid.filter(|u| !u.is_empty()) else {
         return true;
     };
-    if let Some(owners) = pod.metadata.owner_references.as_ref()
-        && owners
+    if let Some(owners) = pod.metadata.owner_references.as_ref() {
+        let job_owners: Vec<&OwnerReference> = owners
             .iter()
-            .any(|o| o.kind == "Job" && o.api_version == "batch/v1" && o.uid == uid)
-    {
-        return true;
+            .filter(|o| o.kind == "Job" && o.api_version == "batch/v1")
+            .collect();
+        if !job_owners.is_empty() {
+            return job_owners.iter().any(|o| o.uid == uid);
+        }
     }
     if let Some(labels) = pod.metadata.labels.as_ref()
         && let Some(l_uid) = labels
@@ -1644,6 +1724,14 @@ fn pod_belongs_to_job(pod: &Pod, job_uid: Option<&str>) -> bool {
         return l_uid == uid;
     }
     false
+}
+
+fn pod_phase_rank(pod: &Pod) -> u8 {
+    match pod.status.as_ref().and_then(|s| s.phase.as_deref()) {
+        Some("Succeeded") => 0,
+        Some("Failed") => 1,
+        _ => 2,
+    }
 }
 
 async fn fetch_verify_job_pod_log(
@@ -1663,25 +1751,22 @@ async fn fetch_verify_job_pod_log(
     };
     let mut pods = pods_api
         .list(&ListParams::default().labels(&selector))
-        .await?;
-    if pods.items.is_empty() {
+        .await?
+        .items;
+    if pods.is_empty() {
         pods = pods_api
             .list(&ListParams::default().labels(&format!("job-name={job_name}")))
-            .await?;
+            .await?
+            .items;
     }
-    let matching_pod = pods
-        .items
-        .iter()
-        .filter(|p| pod_belongs_to_job(p, job_uid))
-        .find(|p| {
-            p.status
-                .as_ref()
-                .and_then(|s| s.phase.as_deref())
-                .is_some_and(|ph| ph == "Succeeded" || ph == "Failed")
-        })
-        .or_else(|| pods.items.iter().find(|p| pod_belongs_to_job(p, job_uid)));
+    pods.retain(|p| p.metadata.deletion_timestamp.is_none() && pod_belongs_to_job(p, job_uid));
+    pods.sort_by(|a, b| {
+        pod_phase_rank(a)
+            .cmp(&pod_phase_rank(b))
+            .then_with(|| a.metadata.name.cmp(&b.metadata.name))
+    });
 
-    let Some(pod_name) = matching_pod.and_then(|p| p.metadata.name.as_deref()) else {
+    let Some(pod_name) = pods.first().and_then(|p| p.metadata.name.as_deref()) else {
         return Ok(None);
     };
     match pods_api
@@ -1742,6 +1827,7 @@ fn stats_differ_from_recorded_memos(
 
 fn verify_retry_cooldown_active(
     prev_node_st: Option<&ModelNodeVerificationStatus>,
+    root: &ModelNodeRootSpec,
     current_generation: Option<i64>,
     current_stats: Option<&NodeStatSnapshot>,
     now: Timestamp,
@@ -1756,10 +1842,28 @@ fn verify_retry_cooldown_active(
     if st.observed_generation != current_generation {
         return false;
     }
-    if let Some(stats) = current_stats
-        && stats_differ_from_recorded_memos(st, stats)
+    if let Some(prev_host) = st.host_path.as_deref()
+        && prev_host != root.host_path
     {
         return false;
+    }
+    if st.store_host_path.is_some() && st.store_host_path != root.store_host_path {
+        return false;
+    }
+    if st.snapshot_host_path.is_some() && st.snapshot_host_path != root.snapshot_host_path {
+        return false;
+    }
+    if let Some(stats) = current_stats {
+        let cur_digest = stat_snapshot_digest(stats);
+        match st.last_checked_stats_digest.as_deref() {
+            Some(prev_digest) if prev_digest == cur_digest => {}
+            Some(_) => return false,
+            None => {
+                if st.files.is_empty() || stats_differ_from_recorded_memos(st, stats) {
+                    return false;
+                }
+            }
+        }
     }
     let Some(ts_str) = st.last_checked_at.as_deref() else {
         return false;
@@ -1770,27 +1874,88 @@ fn verify_retry_cooldown_active(
     now.duration_since(checked_at) < SignedDuration::from_secs(retry_interval_secs)
 }
 
+struct PreservedRootMemos {
+    host_path: Option<String>,
+    store_host_path: Option<String>,
+    snapshot_host_path: Option<String>,
+    files: Vec<ModelFileMemo>,
+    store: Option<ModelFileMemo>,
+}
+
+fn preserved_memos_for_root(
+    prev: Option<&ModelNodeVerificationStatus>,
+    root: &ModelNodeRootSpec,
+) -> PreservedRootMemos {
+    let same_host = prev
+        .and_then(|p| p.host_path.as_deref())
+        .is_some_and(|h| h == root.host_path);
+    let same_store = root.store_host_path.is_some()
+        && prev.is_some_and(|p| p.store_host_path == root.store_host_path);
+    let same_snap = prev.is_some_and(|p| p.snapshot_host_path == root.snapshot_host_path);
+
+    let host_path = if same_host {
+        Some(root.host_path.clone())
+    } else {
+        None
+    };
+    let files = if same_host {
+        prev.map_or_else(Vec::new, |p| p.files.clone())
+    } else {
+        Vec::new()
+    };
+    let store_host_path = if same_store {
+        root.store_host_path.clone()
+    } else {
+        None
+    };
+    let store = if same_store {
+        prev.and_then(|p| p.store.clone())
+    } else {
+        None
+    };
+    let snapshot_host_path = if same_snap {
+        root.snapshot_host_path.clone()
+    } else {
+        None
+    };
+    PreservedRootMemos {
+        host_path,
+        store_host_path,
+        snapshot_host_path,
+        files,
+        store,
+    }
+}
+
 fn failed_node_status(
     prev: Option<&ModelNodeVerificationStatus>,
-    node_name: &str,
+    root: &ModelNodeRootSpec,
     generation: Option<i64>,
     job_uid: Option<&str>,
+    stats_digest: Option<String>,
     message: String,
     now: Timestamp,
 ) -> ModelNodeVerificationStatus {
+    let preserved = preserved_memos_for_root(prev, root);
     ModelNodeVerificationStatus {
-        node: node_name.to_string(),
+        node: root.node.clone(),
         verified: false,
+        host_path: preserved.host_path.or_else(|| Some(root.host_path.clone())),
+        store_host_path: preserved
+            .store_host_path
+            .or_else(|| root.store_host_path.clone()),
+        snapshot_host_path: preserved
+            .snapshot_host_path
+            .or_else(|| root.snapshot_host_path.clone()),
         verified_at: None,
         store_verify: None,
         gguf_types: None,
-        files: prev
-            .filter(|p| p.verified)
-            .map_or_else(Vec::new, |p| p.files.clone()),
-        store: prev.filter(|p| p.verified).and_then(|p| p.store.clone()),
-        snapshot: prev.filter(|p| p.verified).and_then(|p| p.snapshot.clone()),
+        files: preserved.files,
+        store: preserved.store,
+        snapshot: None,
         observed_generation: generation,
         last_checked_at: Some(now.to_string()),
+        last_checked_stats_digest: stats_digest,
         last_verify_job_uid: job_uid
             .filter(|u| !u.is_empty())
             .map(ToString::to_string)
@@ -1801,26 +1966,25 @@ fn failed_node_status(
 
 fn pending_node_status(
     prev: Option<&ModelNodeVerificationStatus>,
-    node_name: &str,
+    root: &ModelNodeRootSpec,
     message: String,
 ) -> ModelNodeVerificationStatus {
+    let preserved = preserved_memos_for_root(prev, root);
     ModelNodeVerificationStatus {
-        node: node_name.to_string(),
+        node: root.node.clone(),
         verified: false,
+        host_path: preserved.host_path,
+        store_host_path: preserved.store_host_path,
+        snapshot_host_path: preserved.snapshot_host_path,
         verified_at: None,
-        store_verify: prev
-            .filter(|p| p.verified)
-            .and_then(|p| p.store_verify.clone()),
-        gguf_types: prev
-            .filter(|p| p.verified)
-            .and_then(|p| p.gguf_types.clone()),
-        files: prev
-            .filter(|p| p.verified)
-            .map_or_else(Vec::new, |p| p.files.clone()),
-        store: prev.filter(|p| p.verified).and_then(|p| p.store.clone()),
-        snapshot: prev.filter(|p| p.verified).and_then(|p| p.snapshot.clone()),
+        store_verify: None,
+        gguf_types: None,
+        files: preserved.files,
+        store: preserved.store,
+        snapshot: None,
         observed_generation: prev.and_then(|p| p.observed_generation),
         last_checked_at: prev.and_then(|p| p.last_checked_at.clone()),
+        last_checked_stats_digest: prev.and_then(|p| p.last_checked_stats_digest.clone()),
         last_verify_job_uid: prev.and_then(|p| p.last_verify_job_uid.clone()),
         message: Some(message),
     }
@@ -2090,9 +2254,21 @@ pub async fn reconcile_fwemodel(
     let mut outcome = ModelReconcileOutcome::default();
     let mut next_nodes: Vec<ModelNodeVerificationStatus> =
         Vec::with_capacity(model.spec.roots.len());
-    let mut latest_routed_layers: Option<Vec<ModelRoutedLayerLayout>> = None;
+    let any_root_already_fresh = model.spec.roots.iter().any(|r| {
+        let prev_st = prev_status.and_then(|s| s.nodes.iter().find(|n| n.node == r.node));
+        let st_snap = observed_stats.and_then(|m| m.get(&r.node));
+        node_verification_is_fresh(&model, r, prev_st, st_snap)
+    });
+    let mut latest_routed_layers: Option<Vec<ModelRoutedLayerLayout>> = if any_root_already_fresh {
+        prev_status
+            .map(|s| s.routed_layers.clone())
+            .filter(|v| !v.is_empty())
+    } else {
+        None
+    };
     let mut any_failed_on_current_gen = false;
     let mut any_node_unschedulable = false;
+    let mut terminal_jobs_to_delete: Vec<String> = Vec::new();
 
     for root in &model.spec.roots {
         let prev_node_st = prev_status.and_then(|s| s.nodes.iter().find(|n| n.node == root.node));
@@ -2113,7 +2289,7 @@ pub async fn reconcile_fwemodel(
                 outcome.running_jobs.push(job_name.clone());
                 next_nodes.push(pending_node_status(
                     prev_node_st,
-                    &root.node,
+                    root,
                     format!("Waiting for terminating verification Job `{job_name}`"),
                 ));
                 continue;
@@ -2126,13 +2302,16 @@ pub async fn reconcile_fwemodel(
                     outcome.running_jobs.push(job_name.clone());
                     next_nodes.push(pending_node_status(
                         prev_node_st,
-                        &root.node,
+                        root,
                         format!("Replacing outdated verification Job `{job_name}`"),
                     ));
                     continue;
                 }
             } else {
                 let job_uid = job.metadata.uid.as_deref().filter(|u| !u.is_empty());
+                let checked_stats_digest = job_stats_digest(&job)
+                    .map(ToString::to_string)
+                    .or_else(|| node_stats.map(stat_snapshot_digest));
                 let same_uid = match (
                     job_uid,
                     prev_node_st.and_then(|s| s.last_verify_job_uid.as_deref()),
@@ -2147,7 +2326,7 @@ pub async fn reconcile_fwemodel(
                         outcome.running_jobs.push(job_name.clone());
                         next_nodes.push(pending_node_status(
                             prev_node_st,
-                            &root.node,
+                            root,
                             format!("Running verification Job `{job_name}`"),
                         ));
                         continue;
@@ -2155,10 +2334,38 @@ pub async fn reconcile_fwemodel(
                     JobPhase::Succeeded if same_uid => {
                         delete_job_if_exists(&jobs_api, &job_name).await?;
                         if let Some(prev) = prev_node_st {
-                            if !prev.verified && prev.observed_generation == generation {
-                                any_failed_on_current_gen = true;
+                            if prev.verified
+                                && node_verification_is_fresh(&model, root, Some(prev), node_stats)
+                            {
+                                let mut clean = prev.clone();
+                                clean.message = None;
+                                next_nodes.push(clean);
+                                continue;
                             }
-                            next_nodes.push(prev.clone());
+                            if !prev.verified
+                                && verify_retry_cooldown_active(
+                                    Some(prev),
+                                    root,
+                                    generation,
+                                    node_stats,
+                                    now,
+                                    config.verify_retry_interval_secs,
+                                )
+                            {
+                                any_failed_on_current_gen = true;
+                                outcome.deferred_nodes.push(root.node.clone());
+                                next_nodes.push(prev.clone());
+                                continue;
+                            }
+                        }
+                        if jobs_api.get_opt(&job_name).await?.is_some() {
+                            busy_nodes.insert(root.node.clone());
+                            outcome.running_jobs.push(job_name.clone());
+                            next_nodes.push(pending_node_status(
+                                prev_node_st,
+                                root,
+                                format!("Cleaning up completed verification Job `{job_name}`"),
+                            ));
                             continue;
                         }
                     }
@@ -2174,13 +2381,14 @@ pub async fn reconcile_fwemodel(
                                 outcome.failed_jobs.push((job_name.clone(), msg.clone()));
                                 next_nodes.push(failed_node_status(
                                     prev_node_st,
-                                    &root.node,
+                                    root,
                                     generation,
                                     job_uid,
+                                    checked_stats_digest,
                                     msg,
                                     now,
                                 ));
-                                delete_job_if_exists(&jobs_api, &job_name).await?;
+                                terminal_jobs_to_delete.push(job_name);
                                 continue;
                             }
                             Some(log_text) => {
@@ -2191,7 +2399,9 @@ pub async fn reconcile_fwemodel(
                                         )
                                     });
                                 match parsed_res {
-                                    Ok((verified_st, layers)) => {
+                                    Ok((mut verified_st, layers)) => {
+                                        verified_st.last_checked_stats_digest =
+                                            checked_stats_digest.clone();
                                         if !layers.is_empty() {
                                             if let Some(existing_layers) = &latest_routed_layers
                                                 && existing_layers != &layers
@@ -2206,20 +2416,21 @@ pub async fn reconcile_fwemodel(
                                                     .push((job_name.clone(), msg.clone()));
                                                 next_nodes.push(failed_node_status(
                                                     prev_node_st,
-                                                    &root.node,
+                                                    root,
                                                     generation,
                                                     job_uid,
+                                                    checked_stats_digest,
                                                     msg,
                                                     now,
                                                 ));
-                                                delete_job_if_exists(&jobs_api, &job_name).await?;
+                                                terminal_jobs_to_delete.push(job_name);
                                                 continue;
                                             }
                                             latest_routed_layers = Some(layers);
                                         }
                                         outcome.completed_jobs.push(job_name.clone());
                                         next_nodes.push(verified_st);
-                                        delete_job_if_exists(&jobs_api, &job_name).await?;
+                                        terminal_jobs_to_delete.push(job_name);
                                         continue;
                                     }
                                     Err(err) => {
@@ -2228,13 +2439,14 @@ pub async fn reconcile_fwemodel(
                                         outcome.failed_jobs.push((job_name.clone(), msg.clone()));
                                         next_nodes.push(failed_node_status(
                                             prev_node_st,
-                                            &root.node,
+                                            root,
                                             generation,
                                             job_uid,
+                                            checked_stats_digest,
                                             msg,
                                             now,
                                         ));
-                                        delete_job_if_exists(&jobs_api, &job_name).await?;
+                                        terminal_jobs_to_delete.push(job_name);
                                         continue;
                                     }
                                 }
@@ -2243,11 +2455,30 @@ pub async fn reconcile_fwemodel(
                     }
                     JobPhase::Failed(_) if same_uid => {
                         delete_job_if_exists(&jobs_api, &job_name).await?;
-                        if let Some(prev) = prev_node_st {
-                            if !prev.verified && prev.observed_generation == generation {
-                                any_failed_on_current_gen = true;
-                            }
+                        if let Some(prev) = prev_node_st
+                            && !prev.verified
+                            && verify_retry_cooldown_active(
+                                Some(prev),
+                                root,
+                                generation,
+                                node_stats,
+                                now,
+                                config.verify_retry_interval_secs,
+                            )
+                        {
+                            any_failed_on_current_gen = true;
+                            outcome.deferred_nodes.push(root.node.clone());
                             next_nodes.push(prev.clone());
+                            continue;
+                        }
+                        if jobs_api.get_opt(&job_name).await?.is_some() {
+                            busy_nodes.insert(root.node.clone());
+                            outcome.running_jobs.push(job_name.clone());
+                            next_nodes.push(pending_node_status(
+                                prev_node_st,
+                                root,
+                                format!("Cleaning up failed verification Job `{job_name}`"),
+                            ));
                             continue;
                         }
                     }
@@ -2270,13 +2501,14 @@ pub async fn reconcile_fwemodel(
                         outcome.failed_jobs.push((job_name.clone(), msg.clone()));
                         next_nodes.push(failed_node_status(
                             prev_node_st,
-                            &root.node,
+                            root,
                             generation,
                             job_uid,
+                            checked_stats_digest,
                             msg,
                             now,
                         ));
-                        delete_job_if_exists(&jobs_api, &job_name).await?;
+                        terminal_jobs_to_delete.push(job_name);
                         continue;
                     }
                 }
@@ -2295,6 +2527,7 @@ pub async fn reconcile_fwemodel(
 
         if verify_retry_cooldown_active(
             prev_node_st,
+            root,
             generation,
             node_stats,
             now,
@@ -2316,7 +2549,7 @@ pub async fn reconcile_fwemodel(
             } else {
                 format!("Cluster Node `{}` is cordoned or not ready", root.node)
             };
-            next_nodes.push(pending_node_status(prev_node_st, &root.node, reason_msg));
+            next_nodes.push(pending_node_status(prev_node_st, root, reason_msg));
             continue;
         }
 
@@ -2324,7 +2557,7 @@ pub async fn reconcile_fwemodel(
             outcome.deferred_nodes.push(root.node.clone());
             next_nodes.push(pending_node_status(
                 prev_node_st,
-                &root.node,
+                root,
                 format!(
                     "Waiting for active model verification Job on node `{}`",
                     root.node
@@ -2333,15 +2566,31 @@ pub async fn reconcile_fwemodel(
             continue;
         }
 
-        let job = build_model_verify_job(
+        let mut job = build_model_verify_job(
             &model,
             root,
-            prev_node_st.filter(|s| s.verified),
+            prev_node_st,
             cluster_node.as_ref(),
             Some(config.verify_active_deadline_secs),
             &config.verify_image,
         )
         .map_err(|e| OperatorError::Reconcile(e.to_string()))?;
+        if let Some(stats) = node_stats {
+            let sd = stat_snapshot_digest(stats);
+            let sd_key = annotation_stats_digest_key();
+            job.metadata
+                .annotations
+                .get_or_insert_with(BTreeMap::new)
+                .insert(sd_key.clone(), sd.clone());
+            if let Some(spec) = job.spec.as_mut()
+                && let Some(tmpl_meta) = spec.template.metadata.as_mut()
+            {
+                tmpl_meta
+                    .annotations
+                    .get_or_insert_with(BTreeMap::new)
+                    .insert(sd_key, sd);
+            }
+        }
 
         match jobs_api.create(&PostParams::default(), &job).await {
             Ok(_) => {
@@ -2349,7 +2598,7 @@ pub async fn reconcile_fwemodel(
                 outcome.scheduled_jobs.push(job_name.clone());
                 next_nodes.push(pending_node_status(
                     prev_node_st,
-                    &root.node,
+                    root,
                     format!("Scheduled verification Job `{job_name}`"),
                 ));
             }
@@ -2358,7 +2607,7 @@ pub async fn reconcile_fwemodel(
                 outcome.running_jobs.push(job_name.clone());
                 next_nodes.push(pending_node_status(
                     prev_node_st,
-                    &root.node,
+                    root,
                     format!("Verification Job `{job_name}` already running"),
                 ));
             }
@@ -2458,6 +2707,10 @@ pub async fn reconcile_fwemodel(
         &desired_status,
     )
     .await?;
+
+    for job_name in &terminal_jobs_to_delete {
+        delete_job_if_exists(&jobs_api, job_name).await?;
+    }
 
     Ok(outcome)
 }
@@ -2932,7 +3185,7 @@ mod tests {
 
         server.seed("/api/v1/nodes", &sample_cluster_node("node-a"))?;
 
-        // Seed a gold-table ConfigMap matching shard 1's sha256 (`06` §4.5 `goldOrderIds`).
+        // Seed a gold-table ConfigMap keyed by primary shard sha256 to populate status.goldOrderIds.
         let mut gold_labels = BTreeMap::new();
         gold_labels.insert(format!("{API_GROUP}/component"), "gold-table".to_string());
         let mut gold_data = BTreeMap::new();
@@ -3300,6 +3553,286 @@ mod tests {
             reconcile_fwemodel(&client, &cfg, "inference", "glm-foreign", None, t0)
                 .await
                 .is_err()
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn preserves_memos_across_pending_ticks_orders_status_before_delete_and_guards_paths()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use fwe_operator_api::ModelRoutedLayerLayout;
+        use k8s_openapi::api::core::v1::{Pod, PodStatus};
+        use k8s_openapi::apimachinery::pkg::apis::meta::v1::OwnerReference;
+
+        let server = MockApiserver::new();
+        let client = server.client();
+        let cfg = ModelReconcileConfig::new("ghcr.io/xerootg/fwe-engine:test");
+        let t0: Timestamp = "2026-12-19T12:00:00Z".parse()?;
+
+        let models_col = format!(
+            "/apis/{}/namespaces/inference/{}",
+            FweModel::api_version(&()),
+            FweModel::plural(&())
+        );
+        let jobs_col = "/apis/batch/v1/namespaces/inference/jobs";
+        let pods_col = "/api/v1/namespaces/inference/pods";
+
+        server.seed("/api/v1/nodes", &sample_cluster_node("node-a"))?;
+        server.seed("/api/v1/nodes", &sample_cluster_node("node-b"))?;
+
+        // 1. Verify `node-a` with an earlier evicted `Failed` pod (`aa-evicted`) alongside the
+        // replacement `Succeeded` pod (`zz-succeeded`), and assert `/status` PATCH precedes Job DELETE:
+        let model = sample_fwemodel("glm-inv", "inference", &["node-a", "node-b"]);
+        server.seed(&models_col, &model)?;
+        let job_a = verify_job_name("glm-inv", "node-a");
+        let job_b = verify_job_name("glm-inv", "node-b");
+        let out1 = reconcile_fwemodel(&client, &cfg, "inference", "glm-inv", None, t0).await?;
+        assert_eq!(out1.scheduled_jobs, vec![job_a.clone(), job_b.clone()]);
+
+        let stored_job_a: Job = server
+            .get_stored(jobs_col, &job_a)
+            .ok_or("missing scheduled Job A")?;
+        let job_a_uid = stored_job_a.metadata.uid.clone().unwrap_or_default();
+        let mut pod_labels = BTreeMap::new();
+        pod_labels.insert("batch.kubernetes.io/job-name".to_string(), job_a.clone());
+        pod_labels.insert(
+            "batch.kubernetes.io/controller-uid".to_string(),
+            job_a_uid.clone(),
+        );
+        let evicted_pod = Pod {
+            metadata: ObjectMeta {
+                name: Some(format!("aa-evicted-{job_a}")),
+                namespace: Some("inference".to_string()),
+                labels: Some(pod_labels),
+                owner_references: Some(vec![OwnerReference {
+                    api_version: "batch/v1".to_string(),
+                    kind: "Job".to_string(),
+                    name: job_a.clone(),
+                    uid: job_a_uid,
+                    controller: Some(true),
+                    block_owner_deletion: Some(true),
+                }]),
+                ..Default::default()
+            },
+            status: Some(PodStatus {
+                phase: Some("Failed".to_string()),
+                reason: Some("Evicted".to_string()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        server.seed(pods_col, &evicted_pod)?;
+
+        let mut report_a: VerifyJobReport =
+            serde_json::from_str(&sample_report_json("node-a", 1_766_140_000, 1_766_140_000))?;
+        report_a.verify_store_stdout = Some(
+            "verify-store OK: layout equals the GGUF plan; 256 records in 1 layers byte-equal (8060928 bytes)"
+                .to_string(),
+        );
+        report_a.routed_layers = vec![ModelRoutedLayerLayout {
+            layer: 3,
+            n_experts: 256,
+            gate_type: 17,
+            up_type: 17,
+            down_type: 18,
+            gate_bytes: 2_424_832,
+            up_bytes: 2_424_832,
+            down_bytes: 3_211_264,
+        }];
+        server.complete_job_with_log("inference", &job_a, &serde_json::to_string(&report_a)?)?;
+        server.clear_writes();
+
+        let out2 = reconcile_fwemodel(&client, &cfg, "inference", "glm-inv", None, t0).await?;
+        assert_eq!(out2.completed_jobs, vec![job_a.clone()]);
+        let writes = server.writes();
+        let status_idx = writes
+            .iter()
+            .position(|w| w.is_status && w.method == "PATCH")
+            .ok_or("missing status PATCH")?;
+        let delete_idx = writes
+            .iter()
+            .position(|w| w.method == "DELETE" && w.path.ends_with(&job_a))
+            .ok_or("missing Job DELETE")?;
+        assert!(
+            status_idx < delete_idx,
+            "status PATCH ({status_idx}) must commit before terminal Job DELETE ({delete_idx})"
+        );
+
+        // 2. Sibling root `node-b` completing on a later tick with conflicting `routed_layers` is rejected:
+        let mut report_b = report_a.clone();
+        report_b.node = "node-b".to_string();
+        report_b.routed_layers[0].n_experts = 128;
+        server.complete_job_with_log("inference", &job_b, &serde_json::to_string(&report_b)?)?;
+        let out3 = reconcile_fwemodel(&client, &cfg, "inference", "glm-inv", None, t0).await?;
+        assert_eq!(out3.failed_jobs.len(), 1);
+        assert!(!out3.all_verified);
+
+        // 3. Failure cooldown holds when `observed_stats` is `Some(...)` with unchanged stats,
+        // and releases immediately when `observed_stats` changes:
+        let mut b_files = BTreeMap::new();
+        b_files.insert(
+            "GLM-5.3-Flash-UD-Q2_K_XL-00001-of-00002.gguf".to_string(),
+            (53_687_091_200, 1_766_140_000),
+        );
+        b_files.insert(
+            "GLM-5.3-Flash-UD-Q2_K_XL-00002-of-00002.gguf".to_string(),
+            (52_613_349_376, 1_766_140_000),
+        );
+        let mut stats_b = BTreeMap::new();
+        stats_b.insert(
+            "node-b".to_string(),
+            NodeStatSnapshot {
+                files: b_files.clone(),
+                store: Some((89_128_960_000, 1_766_140_000)),
+                snapshot: Some(None),
+            },
+        );
+        // Advance past first cooldown so a Job runs with `Some(&stats_b)` and fails:
+        let t1 = t0 + SignedDuration::from_secs(400);
+        let out4 =
+            reconcile_fwemodel(&client, &cfg, "inference", "glm-inv", Some(&stats_b), t1).await?;
+        assert_eq!(out4.scheduled_jobs, vec![job_b.clone()]);
+        server.fail_job("inference", &job_b, "BackoffLimitExceeded", Some("corrupt"))?;
+        let _ =
+            reconcile_fwemodel(&client, &cfg, "inference", "glm-inv", Some(&stats_b), t1).await?;
+
+        // Next tick 10s later with the SAME `Some(&stats_b)` MUST hold cooldown (zero scheduled Jobs):
+        let out5 = reconcile_fwemodel(
+            &client,
+            &cfg,
+            "inference",
+            "glm-inv",
+            Some(&stats_b),
+            t1 + SignedDuration::from_secs(10),
+        )
+        .await?;
+        assert!(
+            out5.scheduled_jobs.is_empty(),
+            "cooldown must hold when observed_stats is unchanged"
+        );
+        assert_eq!(out5.deferred_nodes, vec!["node-b".to_string()]);
+
+        // Changing `mtime` in `stats_b` releases cooldown immediately:
+        b_files.insert(
+            "GLM-5.3-Flash-UD-Q2_K_XL-00001-of-00002.gguf".to_string(),
+            (53_687_091_200, 1_766_150_000),
+        );
+        stats_b.insert(
+            "node-b".to_string(),
+            NodeStatSnapshot {
+                files: b_files,
+                store: Some((89_128_960_000, 1_766_140_000)),
+                snapshot: Some(None),
+            },
+        );
+        let out6 = reconcile_fwemodel(
+            &client,
+            &cfg,
+            "inference",
+            "glm-inv",
+            Some(&stats_b),
+            t1 + SignedDuration::from_secs(15),
+        )
+        .await?;
+        assert_eq!(out6.scheduled_jobs, vec![job_b.clone()]);
+
+        // 4. Multi-tick deferred/pending state preserves verified shard memos on `node-a`, while
+        // changing `hostPath` on an already-verified root invalidates freshness and drops old-dir memos:
+        let mut blocker = sample_fwemodel("blocker", "inference", &["node-a"]);
+        blocker.metadata.uid = Some("00000000-0000-0000-0000-000000000099".to_string());
+        server.seed(&models_col, &blocker)?;
+        let out_blk = reconcile_fwemodel(&client, &cfg, "inference", "blocker", None, t1).await?;
+        let job_blk = verify_job_name("blocker", "node-a");
+        assert_eq!(out_blk.scheduled_jobs, vec![job_blk.clone()]);
+
+        // Add an auxiliary `mmproj.gguf` file to `glm-inv` while `blocker` holds `node-a` busy for 2 ticks:
+        let mut with_mmproj: FweModel = server
+            .get_stored(&models_col, "glm-inv")
+            .ok_or("missing glm-inv")?;
+        with_mmproj.spec.roots.truncate(1);
+        with_mmproj.spec.files.push(ModelFileSpec {
+            path: "mmproj-f16.gguf".to_string(),
+            sha256: "4444444444444444444444444444444444444444444444444444444444444444".to_string(),
+        });
+        with_mmproj.metadata.generation = Some(5);
+        server.seed(&models_col, &with_mmproj)?;
+
+        let _ = reconcile_fwemodel(&client, &cfg, "inference", "glm-inv", None, t1).await?;
+        let _ = reconcile_fwemodel(&client, &cfg, "inference", "glm-inv", None, t1).await?;
+
+        // Finish `blocker` on `node-a`, then reconcile `glm-inv`: shard 1 & 2 memos MUST still be embedded!
+        server.complete_job_with_log(
+            "inference",
+            &job_blk,
+            &sample_report_json("node-a", 1_766_140_000, 1_766_140_000),
+        )?;
+        let _ = reconcile_fwemodel(&client, &cfg, "inference", "blocker", None, t1).await?;
+
+        let out_mm = reconcile_fwemodel(&client, &cfg, "inference", "glm-inv", None, t1).await?;
+        assert_eq!(out_mm.scheduled_jobs, vec![job_a.clone()]);
+        let mm_job: Job = server.get_stored(jobs_col, &job_a).ok_or("missing job_a")?;
+        let mm_script = mm_job
+            .spec
+            .as_ref()
+            .and_then(|s| s.template.spec.as_ref())
+            .and_then(|ps| ps.containers.first())
+            .and_then(|c| c.command.as_ref())
+            .and_then(|cmd| cmd.get(2))
+            .cloned()
+            .unwrap_or_default();
+        assert!(
+            mm_script.contains("'53687091200' '1766140000'"),
+            "verified shard 1 memo must survive multi-tick deferred states"
+        );
+        // Complete `job_a` so `node-a` is free again before testing `blocker`'s hostPath change:
+        let mut report_mm = report_a.clone();
+        report_mm.files.push(ModelFileMemo {
+            path: "mmproj-f16.gguf".to_string(),
+            sha256: "4444444444444444444444444444444444444444444444444444444444444444".to_string(),
+            size_bytes: 1_048_576,
+            mtime_unix: 1_766_140_000,
+        });
+        server.complete_job_with_log("inference", &job_a, &serde_json::to_string(&report_mm)?)?;
+        let out_mm_done =
+            reconcile_fwemodel(&client, &cfg, "inference", "glm-inv", None, t1).await?;
+        assert!(out_mm_done.all_verified);
+
+        // Changing `hostPath` on an already-verified model invalidates freshness and does NOT reuse memos:
+        let mut blocker_done: FweModel = server
+            .get_stored(&models_col, "blocker")
+            .ok_or("missing blocker")?;
+        assert!(
+            blocker_done
+                .status
+                .as_ref()
+                .is_some_and(|s| s.nodes[0].verified)
+        );
+        blocker_done.spec.roots[0].host_path = "/srv/models/glm-5-3-flash/new-dir".to_string();
+        blocker_done.metadata.generation = Some(2);
+        server.seed(&models_col, &blocker_done)?;
+
+        let out_new_dir =
+            reconcile_fwemodel(&client, &cfg, "inference", "blocker", None, t1).await?;
+        assert_eq!(
+            out_new_dir.scheduled_jobs,
+            vec![job_blk.clone()],
+            "changing hostPath on verified root must schedule a new verify Job"
+        );
+        let new_dir_job: Job = server
+            .get_stored(jobs_col, &job_blk)
+            .ok_or("missing job_blk")?;
+        let new_dir_script = new_dir_job
+            .spec
+            .as_ref()
+            .and_then(|s| s.template.spec.as_ref())
+            .and_then(|ps| ps.containers.first())
+            .and_then(|c| c.command.as_ref())
+            .and_then(|cmd| cmd.get(2))
+            .cloned()
+            .unwrap_or_default();
+        assert!(
+            !new_dir_script.contains("'53687091200' '1766140000'"),
+            "verify Job for a changed hostPath must not reuse SHA-256 memos from the old directory"
         );
         Ok(())
     }

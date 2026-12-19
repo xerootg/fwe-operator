@@ -213,10 +213,22 @@ spec:
                       description: Parsed `fwe inspect-gguf` summary / tensor-type line.
                       nullable: true
                       type: string
+                    hostPath:
+                      description: >-
+                        Verified model `hostPath` directory corresponding to
+                        [`ModelNodeRootSpec::host_path`].
+                      nullable: true
+                      type: string
                     lastCheckedAt:
                       description: >-
                         Controller-stamped RFC 3339 timestamp of the last terminal verification attempt
                         (pass or fail).
+                      nullable: true
+                      type: string
+                    lastCheckedStatsDigest:
+                      description: >-
+                        FNV-1a digest of the observed node file `(size, mtime)` snapshot evaluated by
+                        the last check.
                       nullable: true
                       type: string
                     lastVerifyJobUid:
@@ -270,6 +282,12 @@ spec:
                       - path
                       - present
                       type: object
+                    snapshotHostPath:
+                      description: >-
+                        Verified snapshot `snapshotHostPath` directory corresponding to
+                        [`ModelNodeRootSpec::snapshot_host_path`].
+                      nullable: true
+                      type: string
                     store:
                       description: >-
                         Packed expert store `(sha256, sizeBytes, mtimeUnix)` memo when `spec.store` is
@@ -299,6 +317,12 @@ spec:
                       - sha256
                       - sizeBytes
                       type: object
+                    storeHostPath:
+                      description: >-
+                        Verified store `storeHostPath` directory corresponding to
+                        [`ModelNodeRootSpec::store_host_path`].
+                      nullable: true
+                      type: string
                     storeVerify:
                       description: Parsed `fwe verify-store` summary line when `spec.store` is configured.
                       nullable: true
