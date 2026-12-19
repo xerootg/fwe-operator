@@ -27,6 +27,37 @@ spec:
             description: Observed status subresource for [`FweNode`].
             nullable: true
             properties:
+              arch:
+                description: >-
+                  Node CPU instruction-set architecture reported by Kubernetes
+                  (`kubernetes.io/arch`).
+                enum:
+                - amd64
+                - arm64
+                nullable: true
+                type: string
+              bandwidth:
+                description: "Measured GPU and CPU memory bandwidth (`0.0` / `measuredAt: null` until probed)."
+                nullable: true
+                properties:
+                  cpuGBps:
+                    description: Sustained host CPU streaming read bandwidth in GB/s (`0.0` before measurement).
+                    format: double
+                    type: number
+                  gpuGBps:
+                    description: >-
+                      Sustained accelerator streaming read bandwidth in GB/s (`0.0` before
+                      measurement).
+                    format: double
+                    type: number
+                  measuredAt:
+                    description: RFC 3339 timestamp of the bandwidth measurement (`None` when unmeasured).
+                    nullable: true
+                    type: string
+                required:
+                - cpuGBps
+                - gpuGBps
+                type: object
               conditions:
                 description: Reconciled node capability probe conditions (`Probed`).
                 items:
@@ -64,6 +95,91 @@ spec:
                   - type
                   type: object
                 type: array
+              device:
+                description: Probed accelerator PCI id, device name, and `fwe-engine` arithmetic order id.
+                nullable: true
+                properties:
+                  name:
+                    description: Hardware architecture or model name (for example `gfx1151`).
+                    nullable: true
+                    type: string
+                  orderId:
+                    description: >-
+                      Backend arithmetic order identifier reported by `fwe probe-node` (for example
+                      `ieee-lane32@v1`).
+                    nullable: true
+                    type: string
+                  pciId:
+                    description: >-
+                      Normalized `<vendor>:<device>` lowercase hex PCI identifier (for example
+                      `1002:1586`).
+                    nullable: true
+                    type: string
+                type: object
+              deviceResource:
+                description: >-
+                  Kubernetes extended device resource advertised on the node (for example
+                  `amd.com/gpu`).
+                nullable: true
+                type: string
+              driver:
+                description: Kernel GPU driver probed on a cluster node (`amdgpu`, `xe`, or `nvidia`).
+                enum:
+                - amdgpu
+                - xe
+                - nvidia
+                nullable: true
+                type: string
+              memory:
+                description: Host RAM, VRAM/GTT pools, and OS page size in bytes.
+                nullable: true
+                properties:
+                  gttBytes:
+                    description: AMD `mem_info_gtt_total` GTT aperture in bytes; absent on `xe` and `nvidia`.
+                    format: uint64
+                    minimum: 0.0
+                    nullable: true
+                    type: integer
+                  pageSize:
+                    description: >-
+                      Kernel virtual memory page size in bytes (for example `4096` or `65536`), set
+                      once probed.
+                    format: uint64
+                    minimum: 0.0
+                    nullable: true
+                    type: integer
+                  systemBytes:
+                    description: >-
+                      Total OS-visible host RAM in bytes (`/proc/meminfo` `MemTotal` or Node
+                      capacity).
+                    format: uint64
+                    minimum: 0.0
+                    type: integer
+                  vramBytes:
+                    description: >-
+                      Device VRAM pool (or BIOS GPU carve-out on unified APUs) in bytes; absent on
+                      shared-memory Intel `xe` iGPUs.
+                    format: uint64
+                    minimum: 0.0
+                    nullable: true
+                    type: integer
+                required:
+                - systemBytes
+                type: object
+              runtimeClassName:
+                description: >-
+                  Required pod `runtimeClassName` when applicable (`nvidia` for NVIDIA, `None`
+                  otherwise).
+                nullable: true
+                type: string
+              vendor:
+                description: GPU hardware vendor discovered from NFD labels or a node probe.
+                enum:
+                - amd
+                - intel
+                - nvidia
+                nullable: true
+                type: string
             type: object
         required:
         - spec

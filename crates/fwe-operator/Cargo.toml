@@ -13,10 +13,16 @@ workspace = true
 clap.workspace = true
 fwe-operator-api.workspace = true
 fwe-place.workspace = true
+jiff.workspace = true
+k8s-openapi.workspace = true
 kube = { workspace = true, features = ["client", "runtime", "rustls-tls", "ring"] }
+serde.workspace = true
+serde_json.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 
 [dev-dependencies]
-k8s-openapi.workspace = true
+http.workspace = true
 serde-saphyr.workspace = true
+tempfile.workspace = true
+tower.workspace = true

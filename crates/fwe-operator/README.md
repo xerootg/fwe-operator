@@ -1,6 +1,6 @@
 # fwe-operator (binary)
 
-CLI binary and Kubernetes operator runtime wiring for `fwe-operator` (`fwe-operator crds`).
+CLI binary (`fwe-operator crds`) and Kubernetes operator runtime boundary for `fwe-operator`, including `FweNode` NFD label snapshotting, DRM sysfs / NVML / `fwe probe-node` capability report parsing (`amdgpu`, `xe`, `nvidia`), and opt-in daily node probe `Job` scheduling.
 
 ## Firewall and Licence
 

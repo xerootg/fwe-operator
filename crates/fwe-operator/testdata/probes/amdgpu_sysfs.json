@@ -1,0 +1,18 @@
+{
+  "arch": "amd64",
+  "page_size_bytes": 4096,
+  "proc_meminfo": "MemTotal:       64172032 kB\nMemFree:        59820144 kB\nMemAvailable:   61240320 kB\n",
+  "drm_uevent": "DRIVER=amdgpu\nPCI_CLASS=38000\nPCI_ID=1002:1586\nPCI_SUBSYS_ID=1002:0123\nPCI_SLOT_NAME=0000:c4:00.0\n",
+  "drm_vendor": "0x1002\n",
+  "drm_device": "0x1586\n",
+  "mem_info_vram_total": "137438953472\n",
+  "mem_info_gtt_total": "33285996544\n",
+  "drm_entries": [
+    "vendor",
+    "device",
+    "uevent",
+    "mem_info_vram_total",
+    "mem_info_gtt_total",
+    "numa_node"
+  ]
+}

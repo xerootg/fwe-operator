@@ -5,6 +5,10 @@ use std::io;
 use fwe_operator_api::{ApiError, render_crd_stream};
 use thiserror::Error;
 
+#[cfg(test)]
+pub(crate) mod mock_k8s;
+pub mod node;
+
 /// Top-level error type for `fwe-operator` commands and reconciliation.
 #[derive(Debug, Error)]
 pub enum OperatorError {

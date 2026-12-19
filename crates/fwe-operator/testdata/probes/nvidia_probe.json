@@ -1,0 +1,27 @@
+{
+  "arch": "arm64",
+  "vendor": "nvidia",
+  "driver": "nvidia",
+  "pci_id": "10de:2342",
+  "device_name": "NVIDIA Hopper HBM3",
+  "order_id": "cuda-mmvq-fourwarp-fastmath@028082ef8",
+  "system_memory_bytes": 473520144384,
+  "vram_bytes": 103079215104,
+  "gtt_bytes": null,
+  "page_size_bytes": 65536,
+  "gpu_bandwidth_gbps": 3620.0,
+  "cpu_bandwidth_gbps": 410.0,
+  "on_chip_sram_bytes": 233472,
+  "supported_formats": [
+    "Q8_0",
+    "Q4_K",
+    "Q5_K",
+    "Q6_K",
+    "Q2_K",
+    "Q3_K",
+    "IQ2_XS",
+    "IQ3_XXS",
+    "IQ4_XS"
+  ],
+  "measured_at": "2026-12-19T00:00:00Z"
+}
