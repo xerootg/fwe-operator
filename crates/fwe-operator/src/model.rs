@@ -1982,9 +1982,9 @@ fn pending_node_status(
         files: preserved.files,
         store: preserved.store,
         snapshot: None,
-        observed_generation: prev.and_then(|p| p.observed_generation),
-        last_checked_at: prev.and_then(|p| p.last_checked_at.clone()),
-        last_checked_stats_digest: prev.and_then(|p| p.last_checked_stats_digest.clone()),
+        observed_generation: None,
+        last_checked_at: None,
+        last_checked_stats_digest: None,
         last_verify_job_uid: prev.and_then(|p| p.last_verify_job_uid.clone()),
         message: Some(message),
     }
@@ -2267,7 +2267,8 @@ pub async fn reconcile_fwemodel(
         None
     };
     let mut any_failed_on_current_gen = false;
-    let mut any_node_unschedulable = false;
+    let mut any_busy_deferred = false;
+    let mut first_unschedulable_msg: Option<String> = None;
     let mut terminal_jobs_to_delete: Vec<String> = Vec::new();
 
     for root in &model.spec.roots {
@@ -2284,8 +2285,45 @@ pub async fn reconcile_fwemodel(
                 )));
             }
 
+            let job_uid = job.metadata.uid.as_deref().filter(|u| !u.is_empty());
+            let same_uid = match (
+                job_uid,
+                prev_node_st.and_then(|s| s.last_verify_job_uid.as_deref()),
+            ) {
+                (Some(j_uid), Some(last_uid)) => j_uid == last_uid,
+                _ => false,
+            };
+
             if job.metadata.deletion_timestamp.is_some() {
                 busy_nodes.insert(root.node.clone());
+                if same_uid
+                    && job_spec_digest(&job) == Some(expected_digest.as_str())
+                    && let Some(prev) = prev_node_st
+                {
+                    if prev.verified
+                        && node_verification_is_fresh(&model, root, Some(prev), node_stats)
+                    {
+                        let mut clean = prev.clone();
+                        clean.message = None;
+                        next_nodes.push(clean);
+                        continue;
+                    }
+                    if !prev.verified
+                        && verify_retry_cooldown_active(
+                            Some(prev),
+                            root,
+                            generation,
+                            node_stats,
+                            now,
+                            config.verify_retry_interval_secs,
+                        )
+                    {
+                        any_failed_on_current_gen = true;
+                        outcome.deferred_nodes.push(root.node.clone());
+                        next_nodes.push(prev.clone());
+                        continue;
+                    }
+                }
                 outcome.running_jobs.push(job_name.clone());
                 next_nodes.push(pending_node_status(
                     prev_node_st,
@@ -2308,17 +2346,9 @@ pub async fn reconcile_fwemodel(
                     continue;
                 }
             } else {
-                let job_uid = job.metadata.uid.as_deref().filter(|u| !u.is_empty());
                 let checked_stats_digest = job_stats_digest(&job)
                     .map(ToString::to_string)
                     .or_else(|| node_stats.map(stat_snapshot_digest));
-                let same_uid = match (
-                    job_uid,
-                    prev_node_st.and_then(|s| s.last_verify_job_uid.as_deref()),
-                ) {
-                    (Some(j_uid), Some(last_uid)) => j_uid == last_uid,
-                    _ => false,
-                };
 
                 match classify_job(&job) {
                     JobPhase::Running => {
@@ -2542,18 +2572,21 @@ pub async fn reconcile_fwemodel(
 
         let cluster_node = nodes_api.get_opt(&root.node).await?;
         if !cluster_node_is_schedulable_for_verify(cluster_node.as_ref()) {
-            any_node_unschedulable = true;
             outcome.deferred_nodes.push(root.node.clone());
             let reason_msg = if cluster_node.is_none() {
                 format!("Cluster Node `{}` is not registered", root.node)
             } else {
                 format!("Cluster Node `{}` is cordoned or not ready", root.node)
             };
+            if first_unschedulable_msg.is_none() {
+                first_unschedulable_msg = Some(reason_msg.clone());
+            }
             next_nodes.push(pending_node_status(prev_node_st, root, reason_msg));
             continue;
         }
 
         if busy_nodes.contains(&root.node) {
+            any_busy_deferred = true;
             outcome.deferred_nodes.push(root.node.clone());
             next_nodes.push(pending_node_status(
                 prev_node_st,
@@ -2652,7 +2685,7 @@ pub async fn reconcile_fwemodel(
         )
     } else if !outcome.scheduled_jobs.is_empty()
         || !outcome.running_jobs.is_empty()
-        || (!outcome.deferred_nodes.is_empty() && !any_node_unschedulable)
+        || any_busy_deferred
     {
         let verified_count = next_nodes.iter().filter(|n| n.verified).count();
         build_verified_condition(
@@ -2666,17 +2699,12 @@ pub async fn reconcile_fwemodel(
             generation,
             now,
         )
-    } else if any_node_unschedulable {
-        let first_msg = next_nodes
-            .iter()
-            .filter(|n| !n.verified)
-            .find_map(|n| n.message.as_deref())
-            .unwrap_or("Target node is not ready for model verification");
+    } else if let Some(unready_msg) = first_unschedulable_msg {
         build_verified_condition(
             prev_conditions,
             ConditionStatus::False,
             "NodeNotReady",
-            first_msg.to_string(),
+            unready_msg,
             generation,
             now,
         )
@@ -3834,6 +3862,226 @@ mod tests {
             !new_dir_script.contains("'53687091200' '1766140000'"),
             "verify Job for a changed hostPath must not reuse SHA-256 memos from the old directory"
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn foreground_terminating_jobs_preserve_ingested_status_and_mixed_deferrals_report_accurately()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use k8s_openapi::apimachinery::pkg::apis::meta::v1::Time;
+
+        let server = MockApiserver::new();
+        let client = server.client();
+        let cfg = ModelReconcileConfig::new("ghcr.io/xerootg/fwe-engine:test");
+        let t0: Timestamp = "2026-12-19T12:00:00Z".parse()?;
+
+        let models_col = format!(
+            "/apis/{}/namespaces/inference/{}",
+            FweModel::api_version(&()),
+            FweModel::plural(&())
+        );
+        let jobs_col = "/apis/batch/v1/namespaces/inference/jobs";
+
+        server.seed("/api/v1/nodes", &sample_cluster_node("node-a"))?;
+
+        // 1. Succeeded Job lingers with `metadata.deletion_timestamp = Some(...)` during foreground GC:
+        //    `Verified = True` MUST be preserved without flipping back to `VerificationInProgress`!
+        let model = sample_fwemodel("glm-fg", "inference", &["node-a"]);
+        server.seed(&models_col, &model)?;
+        let job_name = verify_job_name("glm-fg", "node-a");
+        let _ = reconcile_fwemodel(&client, &cfg, "inference", "glm-fg", None, t0).await?;
+        server.complete_job_with_log(
+            "inference",
+            &job_name,
+            &sample_report_json("node-a", 1_766_140_000, 1_766_140_000),
+        )?;
+        let mut lingering_ok_job: Job = server
+            .get_stored(jobs_col, &job_name)
+            .ok_or("missing Job")?;
+        let _ = reconcile_fwemodel(&client, &cfg, "inference", "glm-fg", None, t0).await?;
+
+        // Re-seed the already-ingested Job with `deletion_timestamp = Some(...)` simulating K8s foreground GC:
+        lingering_ok_job.metadata.deletion_timestamp = Some(Time(t0));
+        server.seed(jobs_col, &lingering_ok_job)?;
+        server.clear_writes();
+        let out_fg_ok = reconcile_fwemodel(
+            &client,
+            &cfg,
+            "inference",
+            "glm-fg",
+            None,
+            t0 + SignedDuration::from_secs(5),
+        )
+        .await?;
+        assert!(
+            out_fg_ok.all_verified,
+            "foreground-terminating ingested Succeeded Job must not clobber Verified=True"
+        );
+        assert!(
+            server.writes().is_empty(),
+            "foreground-terminating ingested Succeeded Job must cause zero status patch churn"
+        );
+        let _ = server.get_stored::<FweModel>(&models_col, "glm-fg");
+
+        // 2. Non-failed pending state (`pending_node_status` after external Job deletion) must NOT
+        //    trigger `verify_retry_cooldown_active`:
+        let jobs_api: kube::Api<Job> = kube::Api::namespaced(client.clone(), "inference");
+        let _ = jobs_api
+            .delete(&job_name, &kube::api::DeleteParams::default())
+            .await;
+        // Trigger re-verification via changed `observed_stats` within 300s, then externally delete the new Job:
+        let mut changed_files = BTreeMap::new();
+        changed_files.insert(
+            "GLM-5.3-Flash-UD-Q2_K_XL-00001-of-00002.gguf".to_string(),
+            (53_687_091_200, 1_766_199_999),
+        );
+        changed_files.insert(
+            "GLM-5.3-Flash-UD-Q2_K_XL-00002-of-00002.gguf".to_string(),
+            (52_613_349_376, 1_766_140_000),
+        );
+        let mut stats_map = BTreeMap::new();
+        stats_map.insert(
+            "node-a".to_string(),
+            NodeStatSnapshot {
+                files: changed_files,
+                store: Some((89_128_960_000, 1_766_140_000)),
+                snapshot: Some(None),
+            },
+        );
+        let out_resched = reconcile_fwemodel(
+            &client,
+            &cfg,
+            "inference",
+            "glm-fg",
+            Some(&stats_map),
+            t0 + SignedDuration::from_secs(10),
+        )
+        .await?;
+        assert_eq!(out_resched.scheduled_jobs, vec![job_name.clone()]);
+        let _ = jobs_api
+            .delete(&job_name, &kube::api::DeleteParams::default())
+            .await?;
+        // Subsequent reconcile with `observed_stats = None` inside 300s must reschedule immediately, NOT cooldown!
+        let out_after_evict = reconcile_fwemodel(
+            &client,
+            &cfg,
+            "inference",
+            "glm-fg",
+            None,
+            t0 + SignedDuration::from_secs(20),
+        )
+        .await?;
+        assert_eq!(
+            out_after_evict.scheduled_jobs,
+            vec![job_name.clone()],
+            "non-failed pending state must not impose failure retry cooldown"
+        );
+
+        // 3. Failed Job lingering with `deletion_timestamp = Some(...)` preserves `VerificationFailed` diagnostic:
+        server.fail_job(
+            "inference",
+            &job_name,
+            "BackoffLimitExceeded",
+            Some("sha256 mismatch for shard 1"),
+        )?;
+        let mut lingering_fail_job: Job = server
+            .get_stored(jobs_col, &job_name)
+            .ok_or("missing Job")?;
+        let _ = reconcile_fwemodel(
+            &client,
+            &cfg,
+            "inference",
+            "glm-fg",
+            None,
+            t0 + SignedDuration::from_secs(25),
+        )
+        .await?;
+        lingering_fail_job.metadata.deletion_timestamp = Some(Time(t0));
+        server.seed(jobs_col, &lingering_fail_job)?;
+        let _ = reconcile_fwemodel(
+            &client,
+            &cfg,
+            "inference",
+            "glm-fg",
+            None,
+            t0 + SignedDuration::from_secs(30),
+        )
+        .await?;
+        let stored_fail: FweModel = server
+            .get_stored(&models_col, "glm-fg")
+            .ok_or("missing FweModel")?;
+        let fail_cond = stored_fail
+            .status
+            .as_ref()
+            .and_then(|s| s.conditions.first())
+            .ok_or("missing condition")?;
+        assert_eq!(fail_cond.reason, "VerificationFailed");
+        assert!(fail_cond.message.contains("sha256 mismatch"));
+
+        // 4. Multi-root model with busy `node-a` (occupied by `lingering_fail_job` terminating) and
+        //    unregistered `node-missing` reports `VerificationInProgress` while queued, and once `node-a`
+        //    is verified reports `NodeNotReady` naming `node-missing`:
+        let mut mixed = sample_fwemodel("glm-mixed", "inference", &["node-a", "node-missing"]);
+        mixed.metadata.uid = Some("00000000-0000-0000-0000-000000000077".to_string());
+        server.seed(&models_col, &mixed)?;
+        let _ = reconcile_fwemodel(
+            &client,
+            &cfg,
+            "inference",
+            "glm-mixed",
+            None,
+            t0 + SignedDuration::from_secs(30),
+        )
+        .await?;
+        let stored_mixed_queued: FweModel = server
+            .get_stored(&models_col, "glm-mixed")
+            .ok_or("missing glm-mixed")?;
+        assert_eq!(
+            stored_mixed_queued
+                .status
+                .as_ref()
+                .and_then(|s| s.conditions.first())
+                .map(|c| c.reason.as_str()),
+            Some("VerificationInProgress")
+        );
+
+        let _ = jobs_api
+            .delete(&job_name, &kube::api::DeleteParams::default())
+            .await?;
+        let job_mixed_a = verify_job_name("glm-mixed", "node-a");
+        let _ = reconcile_fwemodel(
+            &client,
+            &cfg,
+            "inference",
+            "glm-mixed",
+            None,
+            t0 + SignedDuration::from_secs(35),
+        )
+        .await?;
+        server.complete_job_with_log(
+            "inference",
+            &job_mixed_a,
+            &sample_report_json("node-a", 1_766_140_000, 1_766_140_000),
+        )?;
+        let _ = reconcile_fwemodel(
+            &client,
+            &cfg,
+            "inference",
+            "glm-mixed",
+            None,
+            t0 + SignedDuration::from_secs(40),
+        )
+        .await?;
+        let stored_mixed_unready: FweModel = server
+            .get_stored(&models_col, "glm-mixed")
+            .ok_or("missing glm-mixed")?;
+        let unready_cond = stored_mixed_unready
+            .status
+            .as_ref()
+            .and_then(|s| s.conditions.first())
+            .ok_or("missing condition")?;
+        assert_eq!(unready_cond.reason, "NodeNotReady");
+        assert!(unready_cond.message.contains("node-missing"));
         Ok(())
     }
 }
