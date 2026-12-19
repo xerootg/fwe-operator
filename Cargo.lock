@@ -557,9 +557,7 @@ dependencies = [
  "fwe-place",
  "k8s-openapi",
  "kube",
- "serde",
  "serde-saphyr 3.1.0",
- "serde_json",
  "thiserror",
  "tokio",
 ]
@@ -568,7 +566,6 @@ dependencies = [
 name = "fwe-operator-api"
 version = "0.1.0"
 dependencies = [
- "clap",
  "k8s-openapi",
  "kube",
  "schemars",

@@ -1,4 +1,4 @@
-//! Kubernetes controllers, resource templates, and CLI wiring for `fwe-operator`.
+//! Kubernetes operator entry library and CLI wiring for `fwe-operator`.
 
 use std::io;
 
@@ -38,21 +38,21 @@ pub fn bundled_crds_yaml() -> Result<String, OperatorError> {
 
 #[cfg(test)]
 mod tests {
-    use fwe_operator_api::API_GROUP;
+    use fwe_operator_api::{API_GROUP, all_crds};
+    use k8s_openapi::apiextensions_apiserver::pkg::apis::apiextensions::v1::CustomResourceDefinition;
 
     use super::bundled_crds_yaml;
 
     #[test]
-    fn bundled_crd_stream_contains_all_four_kinds() {
-        let yaml = bundled_crds_yaml();
-        assert!(yaml.is_ok(), "bundled_crds_yaml failed: {yaml:?}");
-        let Ok(yaml) = yaml else {
-            return;
-        };
-        assert!(yaml.contains(&format!("group: {API_GROUP}")));
-        assert!(yaml.contains("kind: FweModel"));
-        assert!(yaml.contains("kind: FweServing"));
-        assert!(yaml.contains("kind: FweExpertPlacement"));
-        assert!(yaml.contains("kind: FweNode"));
+    fn bundled_crd_stream_round_trips_all_four_crds() -> Result<(), Box<dyn std::error::Error>> {
+        let yaml = bundled_crds_yaml()?;
+        let parsed: Vec<CustomResourceDefinition> = serde_saphyr::from_multiple(&yaml)?;
+        let expected: Vec<CustomResourceDefinition> = all_crds().into_values().collect();
+        assert_eq!(parsed.len(), 4);
+        assert_eq!(parsed, expected);
+        for crd in &parsed {
+            assert_eq!(crd.spec.group, API_GROUP);
+        }
+        Ok(())
     }
 }

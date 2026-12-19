@@ -17,8 +17,8 @@ spec:
         properties:
           spec:
             description: >-
-              Declares routed-expert placement inputs (model, routing histogram, bank and box
-              budgets).
+              Declares a routed-expert placement resource referencing an
+              [`FweModel`](super::FweModel).
             properties:
               model:
                 description: Name of the `FweModel` in the same namespace whose expert layout is planned.

@@ -15,13 +15,13 @@ The operator never writes back to Git and never edits user-authored `spec` field
 
 All crates forbid `unsafe` code at compile time (`unsafe_code = "forbid"`).
 
-- [`crates/fwe-place`](crates/fwe-place): Pure routed-expert placement planner and `.set` parser/formatter. Carries zero Kubernetes or network I/O dependencies.
+- [`crates/fwe-place`](crates/fwe-place): Pure routed-expert `.set` coordinate parser and formatter (`ExpertKey`, `format_set`, `parse_set`). Carries zero Kubernetes or network I/O dependencies.
 - [`crates/fwe-operator-api`](crates/fwe-operator-api): Custom Resource Definition types (`FweModel`, `FweServing`, `FweExpertPlacement`, `FweNode`) under API group `fwe.xerootg.github.io/v1alpha1`, OpenAPI v3 schema emission, and the `crdgen` binary writing [`deploy/crds/`](deploy/crds). Depends only on `kube`'s `derive` surface with no HTTP client, TLS stack, or controller runtime.
-- [`crates/fwe-operator`](crates/fwe-operator): Reconcile controllers, child resource templates, and the `fwe-operator` CLI binary (including offline break-glass manifest rendering).
+- [`crates/fwe-operator`](crates/fwe-operator): The `fwe-operator` CLI binary (`fwe-operator crds`) and Kubernetes runtime boundary crate.
 
 ## Regenerating CRDs
 
-[`deploy/crds/`](deploy/crds) is committed and verified against the Rust types in `cargo test`. After changing any CRD schema or the single `API_GROUP` constant in `crates/fwe-operator-api/src/lib.rs`, regenerate the manifests with:
+[`deploy/crds/`](deploy/crds) is committed and verified against the Rust types in `cargo test`. After changing any CRD schema or the single `with_fwe_api_group!` domain rule in `crates/fwe-operator-api/src/lib.rs`, regenerate the manifests with:
 
 ```sh
 cargo run -p fwe-operator-api --bin crdgen

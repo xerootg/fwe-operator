@@ -68,19 +68,31 @@ pub fn format_set(keys: &[ExpertKey]) -> String {
     out
 }
 
+fn parse_ascii_u32(token: &str, field: &str, line_number: usize) -> Result<u32, PlaceError> {
+    if token.is_empty() || !token.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(PlaceError::InvalidSetLine {
+            line_number,
+            detail: format!("invalid {field} `{token}`: expected unsigned base-10 digits"),
+        });
+    }
+    token
+        .parse::<u32>()
+        .map_err(|err| PlaceError::InvalidSetLine {
+            line_number,
+            detail: format!("invalid {field} `{token}`: {err}"),
+        })
+}
+
 /// Parses `<layer> <expert>\n` text into [`ExpertKey`] entries in file order.
 ///
-/// Blank lines and `#`-prefixed comment lines are skipped; any other line must contain
-/// exactly two base-10 `u32` integers separated by ASCII whitespace.
+/// ASCII-blank lines are skipped; every non-blank line must contain strictly two unsigned
+/// base-10 `u32` integers separated by ASCII whitespace, matching the engine's remote-set
+/// reader (`while (f >> a >> b)`).
 pub fn parse_set(input: &str) -> Result<Vec<ExpertKey>, PlaceError> {
     let mut keys = Vec::new();
     for (idx, raw_line) in input.lines().enumerate() {
         let line_number = idx + 1;
-        let trimmed = raw_line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
-            continue;
-        }
-        let mut parts = trimmed.split_ascii_whitespace();
+        let mut parts = raw_line.split_ascii_whitespace();
         let Some(layer_str) = parts.next() else {
             continue;
         };
@@ -96,18 +108,8 @@ pub fn parse_set(input: &str) -> Result<Vec<ExpertKey>, PlaceError> {
                 detail: "expected exactly two tokens `<layer> <expert>`".to_string(),
             });
         }
-        let layer = layer_str
-            .parse::<u32>()
-            .map_err(|err| PlaceError::InvalidSetLine {
-                line_number,
-                detail: format!("invalid layer `{layer_str}`: {err}"),
-            })?;
-        let expert = expert_str
-            .parse::<u32>()
-            .map_err(|err| PlaceError::InvalidSetLine {
-                line_number,
-                detail: format!("invalid expert `{expert_str}`: {err}"),
-            })?;
+        let layer = parse_ascii_u32(layer_str, "layer", line_number)?;
+        let expert = parse_ascii_u32(expert_str, "expert", line_number)?;
         keys.push(ExpertKey::new(layer, expert));
     }
     Ok(keys)
@@ -131,23 +133,31 @@ mod tests {
     }
 
     #[test]
-    fn parse_set_skips_comments_and_rejects_bad_lines() {
-        let ok = parse_set("# header\n\n0 1\n  4 255 \n");
+    fn parse_set_skips_ascii_blank_lines_and_rejects_invalid_syntax() {
+        let ok = parse_set("\n   \t  \n0 1\n  4 255 \n");
         assert_eq!(ok, Ok(vec![ExpertKey::new(0, 1), ExpertKey::new(4, 255)]));
 
-        let extra = parse_set("0 1\n2 3 4\n");
-        assert_eq!(
-            extra,
-            Err(PlaceError::InvalidSetLine {
-                line_number: 2,
-                detail: "expected exactly two tokens `<layer> <expert>`".to_string(),
-            })
-        );
-
-        let bad_num = parse_set("0 -1\n");
-        assert!(matches!(
-            bad_num,
-            Err(PlaceError::InvalidSetLine { line_number: 1, .. })
-        ));
+        for (bad, expected_line) in [
+            ("# comment\n0 1\n", 1),
+            ("\u{00A0}\n", 1),
+            ("0\u{00A0}1\n", 1),
+            ("\u{00A0}0 1\n", 1),
+            ("+0 1\n", 1),
+            ("0 -1\n", 1),
+            ("0 1\n2 3 4\n", 2),
+            ("0 1\n42\n", 2),
+        ] {
+            let res = parse_set(bad);
+            assert!(
+                matches!(
+                    res,
+                    Err(PlaceError::InvalidSetLine {
+                        line_number,
+                        ..
+                    }) if line_number == expected_line
+                ),
+                "expected line {expected_line} error for {bad:?}, got {res:?}"
+            );
+        }
     }
 }

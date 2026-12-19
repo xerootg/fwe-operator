@@ -5,6 +5,7 @@
 //! or the async controller runtime.
 
 use std::collections::BTreeMap;
+use std::ffi::OsString;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -75,6 +76,10 @@ macro_rules! fwe_custom_resource {
 /// Errors produced when rendering or writing CRD YAML manifests.
 #[derive(Debug, Error)]
 pub enum ApiError {
+    /// Invalid command-line arguments passed to `crdgen`.
+    #[error("invalid crdgen arguments: {0} (usage: crdgen [--out-dir <PATH>])")]
+    CliUsage(String),
+
     /// Failed to serialize a [`CustomResourceDefinition`] into YAML.
     #[error("failed to serialize CRD `{name}` to YAML: {source}")]
     YamlSerialize {
@@ -140,20 +145,6 @@ pub enum ModelFamily {
     Qwen4,
 }
 
-/// Hardware backend execution kind for a serving pod or expert box.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
-#[serde(rename_all = "kebab-case")]
-pub enum ComputeKind {
-    /// NVIDIA CUDA driver backend (`nvidia.com/gpu` + `runtimeClassName: nvidia`).
-    Cuda,
-    /// AMD ROCm/HIP backend (`amd.com/gpu`).
-    Hip,
-    /// Intel oneAPI Level Zero backend (`gpu.intel.com/i915`).
-    LevelZero,
-    /// Host CPU backend without accelerator device resources.
-    Cpu,
-}
-
 /// Git-declared serving rollout phase (`Parked`, `Canary`, or `Serving`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
 pub enum ServingPhase {
@@ -166,7 +157,7 @@ pub enum ServingPhase {
     Serving,
 }
 
-///Observed status subresource for [`FweModel`].
+/// Observed status subresource for [`FweModel`].
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct FweModelStatus {
@@ -219,12 +210,12 @@ mod crds {
             namespaced,
             status = "FweModelStatus"
         );
-        /// Declares model weight shards, optional K3XS expert store, and per-node storage roots.
+        /// Declares a model architecture family and quantisation label tracked by `fwe-operator`.
         #[serde(rename_all = "camelCase")]
         pub struct FweModelSpec {
             /// Validated `fwe-engine` model architecture family.
             pub family: ModelFamily,
-            /// Quantisation label (for example `UD-Q2_K_XL`); tensor types are verified by Job.
+            /// Quantisation label (for example `UD-Q2_K_XL`).
             pub quant: String,
         }
     }
@@ -235,7 +226,7 @@ mod crds {
             namespaced,
             status = "FweServingStatus"
         );
-        /// Declares one logical serving deployment across one or more node-pinned backends.
+        /// Declares a logical serving resource and its target rollout phase.
         #[serde(rename_all = "camelCase")]
         pub struct FweServingSpec {
             /// Desired rollout phase (`Parked`, `Canary`, or `Serving`).
@@ -250,7 +241,7 @@ mod crds {
             namespaced,
             status = "FweExpertPlacementStatus"
         );
-        /// Declares routed-expert placement inputs (model, routing histogram, bank and box budgets).
+        /// Declares a routed-expert placement resource referencing an [`FweModel`](super::FweModel).
         #[serde(rename_all = "camelCase")]
         pub struct FweExpertPlacementSpec {
             /// Name of the `FweModel` in the same namespace whose expert layout is planned.
@@ -326,8 +317,38 @@ pub fn workspace_crd_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../deploy/crds")
 }
 
+/// Parses `crdgen` command-line arguments (`[--out-dir <PATH>]`), defaulting to [`workspace_crd_dir`].
+pub fn parse_crdgen_args<I>(args: I) -> Result<PathBuf, ApiError>
+where
+    I: IntoIterator<Item = OsString>,
+{
+    let mut iter = args.into_iter();
+    let mut out_dir: Option<PathBuf> = None;
+    while let Some(arg) = iter.next() {
+        if arg == "--out-dir" {
+            let Some(val) = iter.next() else {
+                return Err(ApiError::CliUsage(
+                    "missing path value after `--out-dir`".to_string(),
+                ));
+            };
+            if val.is_empty() {
+                return Err(ApiError::CliUsage(
+                    "`--out-dir` path must be non-empty".to_string(),
+                ));
+            }
+            out_dir = Some(PathBuf::from(val));
+        } else {
+            return Err(ApiError::CliUsage(format!(
+                "unexpected argument `{}`",
+                arg.to_string_lossy()
+            )));
+        }
+    }
+    Ok(out_dir.unwrap_or_else(workspace_crd_dir))
+}
+
 /// Synchronizes `dir` so its `.yaml` files match [`render_crds`] byte for byte,
-/// removing any stale `.yaml` files left over from prior schemas.
+/// removing any stale YAML regular files left over from prior schemas.
 pub fn sync_crd_dir(dir: &Path) -> Result<Vec<PathBuf>, ApiError> {
     let rendered = render_crds()?;
     fs::create_dir_all(dir).map_err(|source| ApiError::Io {
@@ -344,10 +365,17 @@ pub fn sync_crd_dir(dir: &Path) -> Result<Vec<PathBuf>, ApiError> {
             source,
         })?;
         let path = entry.path();
+        let file_type = entry.file_type().map_err(|source| ApiError::Io {
+            path: path.clone(),
+            source,
+        })?;
+        if !file_type.is_file() {
+            continue;
+        }
         let is_yaml = path
             .extension()
             .and_then(|ext| ext.to_str())
-            .is_some_and(|ext| ext == "yaml" || ext == "yml");
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("yaml") || ext.eq_ignore_ascii_case("yml"));
         if is_yaml {
             let keep = path
                 .file_name()
@@ -374,103 +402,138 @@ pub fn sync_crd_dir(dir: &Path) -> Result<Vec<PathBuf>, ApiError> {
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
+    use std::ffi::OsString;
     use std::fs;
+    use std::path::PathBuf;
 
-    use kube::{CustomResourceExt, Resource};
+    use kube::Resource;
 
     use super::{
-        API_GROUP, API_VERSION, FweExpertPlacement, FweModel, FweNode, FweServing, render_crds,
-        sync_crd_dir, workspace_crd_dir,
+        API_GROUP, API_VERSION, ApiError, FweExpertPlacement, FweModel, FweNode, FweServing,
+        all_crds, parse_crdgen_args, render_crds, sync_crd_dir, workspace_crd_dir,
     };
 
     #[test]
     fn all_crds_share_single_api_group_and_version_constants() {
-        assert_eq!(API_GROUP, "fwe.xerootg.github.io");
-        assert_eq!(API_VERSION, "v1alpha1");
+        assert!(
+            API_GROUP.contains('.')
+                && API_GROUP.bytes().all(|b| b.is_ascii_lowercase()
+                    || b.is_ascii_digit()
+                    || b == b'-'
+                    || b == b'.'),
+            "API_GROUP `{API_GROUP}` must be a valid lowercase DNS subdomain"
+        );
+        assert!(
+            API_VERSION.starts_with('v')
+                && API_VERSION.len() > 1
+                && API_VERSION
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit()),
+            "API_VERSION `{API_VERSION}` must be a Kubernetes API version identifier"
+        );
+        assert_ne!(API_GROUP, API_VERSION);
         let expected_api_version = format!("{API_GROUP}/{API_VERSION}");
 
         assert_eq!(FweModel::group(&()), API_GROUP);
         assert_eq!(FweModel::version(&()), API_VERSION);
         assert_eq!(FweModel::api_version(&()), expected_api_version);
-        assert_eq!(FweModel::crd().spec.group, API_GROUP);
 
         assert_eq!(FweServing::group(&()), API_GROUP);
         assert_eq!(FweServing::version(&()), API_VERSION);
         assert_eq!(FweServing::api_version(&()), expected_api_version);
-        assert_eq!(FweServing::crd().spec.group, API_GROUP);
 
         assert_eq!(FweExpertPlacement::group(&()), API_GROUP);
         assert_eq!(FweExpertPlacement::version(&()), API_VERSION);
         assert_eq!(FweExpertPlacement::api_version(&()), expected_api_version);
-        assert_eq!(FweExpertPlacement::crd().spec.group, API_GROUP);
 
         assert_eq!(FweNode::group(&()), API_GROUP);
         assert_eq!(FweNode::version(&()), API_VERSION);
         assert_eq!(FweNode::api_version(&()), expected_api_version);
-        assert_eq!(FweNode::crd().spec.group, API_GROUP);
-        assert_eq!(FweNode::crd().spec.scope, "Cluster");
-    }
 
-    #[test]
-    fn sync_crd_dir_removes_stale_files_and_writes_deterministic_yaml() {
-        let tmp = tempfile::tempdir();
-        assert!(tmp.is_ok(), "tempdir creation failed");
-        let Ok(tmp) = tmp else {
-            return;
-        };
-        let stale = tmp.path().join("obsolete.yaml");
-        assert!(fs::write(&stale, "stale: true\n").is_ok());
-
-        let written = sync_crd_dir(tmp.path());
-        assert!(written.is_ok(), "sync_crd_dir failed: {written:?}");
-        assert!(!stale.exists(), "stale YAML file should have been removed");
-
-        let rendered = render_crds();
-        assert!(rendered.is_ok());
-        let Ok(rendered) = rendered else {
-            return;
-        };
-        for (filename, expected) in rendered {
-            let actual = fs::read_to_string(tmp.path().join(&filename));
-            assert_eq!(actual.ok().as_deref(), Some(expected.as_str()));
+        let crds = all_crds();
+        assert_eq!(crds.len(), 4);
+        for (filename, crd) in &crds {
+            assert_eq!(crd.spec.group, API_GROUP, "group mismatch in {filename}");
+            assert_eq!(crd.spec.versions.len(), 1, "versions count in {filename}");
+            assert_eq!(
+                crd.spec.versions[0].name, API_VERSION,
+                "version mismatch in {filename}"
+            );
         }
+        assert_eq!(crds["fwenodes.yaml"].spec.scope, "Cluster");
+        assert_eq!(crds["fwemodels.yaml"].spec.scope, "Namespaced");
+        assert_eq!(crds["fweservings.yaml"].spec.scope, "Namespaced");
+        assert_eq!(crds["fweexpertplacements.yaml"].spec.scope, "Namespaced");
     }
 
     #[test]
-    fn committed_crds_equal_generated_output() {
-        let expected = render_crds();
-        assert!(expected.is_ok(), "render_crds failed: {expected:?}");
-        let Ok(expected) = expected else {
-            return;
-        };
+    fn parse_crdgen_args_validates_flags() {
+        let default_dir = parse_crdgen_args(std::iter::empty::<OsString>());
+        assert_eq!(default_dir.ok(), Some(workspace_crd_dir()));
 
-        let dir = workspace_crd_dir();
-        let entries = fs::read_dir(&dir);
+        let custom = parse_crdgen_args([OsString::from("--out-dir"), OsString::from("/tmp/crds")]);
+        assert_eq!(custom.ok(), Some(PathBuf::from("/tmp/crds")));
+
+        let missing = parse_crdgen_args([OsString::from("--out-dir")]);
+        assert!(matches!(missing, Err(ApiError::CliUsage(_))));
+
+        let unknown = parse_crdgen_args([OsString::from("--bogus")]);
+        assert!(matches!(unknown, Err(ApiError::CliUsage(_))));
+    }
+
+    #[test]
+    fn sync_crd_dir_removes_stale_files_and_writes_deterministic_yaml()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = tempfile::tempdir()?;
+        let stale_lower = tmp.path().join("obsolete.yaml");
+        let stale_upper = tmp.path().join("OBSOLETE.YML");
+        fs::write(&stale_lower, "stale: true\n")?;
+        fs::write(&stale_upper, "stale: true\n")?;
+
+        let _written = sync_crd_dir(tmp.path())?;
         assert!(
-            entries.is_ok(),
-            "missing committed CRD directory `{}` (run `cargo run -p fwe-operator-api --bin crdgen`)",
-            dir.display()
+            !stale_lower.exists(),
+            "stale lowercase YAML file should have been removed"
         );
-        let Ok(entries) = entries else {
-            return;
-        };
+        assert!(
+            !stale_upper.exists(),
+            "stale uppercase YML file should have been removed"
+        );
+
+        let rendered = render_crds()?;
+        for (filename, expected) in rendered {
+            let actual = fs::read_to_string(tmp.path().join(&filename))?;
+            assert_eq!(actual, expected);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn committed_crds_equal_generated_output() -> Result<(), Box<dyn std::error::Error>> {
+        let expected = render_crds()?;
+        let dir = workspace_crd_dir();
+        let entries = fs::read_dir(&dir)?;
 
         let mut committed = BTreeMap::new();
         for entry in entries {
-            assert!(entry.is_ok());
-            let Ok(entry) = entry else {
-                return;
-            };
+            let entry = entry?;
             let path = entry.path();
-            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-                continue;
-            };
-            let content = fs::read_to_string(&path);
-            assert!(content.is_ok(), "failed reading `{}`", path.display());
-            let Ok(content) = content else {
-                return;
-            };
-            committed.insert(name.to_string(), content);
+            let file_type = entry.file_type()?;
+            assert!(
+                file_type.is_file(),
+                "unexpected non-file entry `{}` in deploy/crds",
+                path.display()
+            );
+            let name = path.file_name().and_then(|n| n.to_str());
+            assert!(
+                name.is_some(),
+                "non-UTF-8 file name `{}` in deploy/crds",
+                path.display()
+            );
+            if let Some(name) = name {
+                let content = fs::read_to_string(&path)?;
+                committed.insert(name.to_string(), content);
+            }
         }
 
         let committed_names: Vec<&String> = committed.keys().collect();
@@ -488,5 +551,6 @@ mod tests {
                 "committed deploy/crds/{filename} is out of date; regenerate with `cargo run -p fwe-operator-api --bin crdgen`"
             );
         }
+        Ok(())
     }
 }

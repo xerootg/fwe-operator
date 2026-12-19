@@ -17,8 +17,8 @@ spec:
         properties:
           spec:
             description: >-
-              Declares model weight shards, optional K3XS expert store, and per-node storage
-              roots.
+              Declares a model architecture family and quantisation label tracked by
+              `fwe-operator`.
             properties:
               family:
                 description: Validated `fwe-engine` model architecture family.
@@ -28,7 +28,7 @@ spec:
                 - qwen4
                 type: string
               quant:
-                description: Quantisation label (for example `UD-Q2_K_XL`); tensor types are verified by Job.
+                description: Quantisation label (for example `UD-Q2_K_XL`).
                 type: string
             required:
             - family

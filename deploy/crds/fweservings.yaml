@@ -16,7 +16,7 @@ spec:
         description: Auto-generated derived type for FweServingSpec via `CustomResource`
         properties:
           spec:
-            description: Declares one logical serving deployment across one or more node-pinned backends.
+            description: Declares a logical serving resource and its target rollout phase.
             properties:
               phase:
                 default: Parked

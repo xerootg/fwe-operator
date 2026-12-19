@@ -1,6 +1,6 @@
-# fwe-operator (binary and controllers)
+# fwe-operator (binary)
 
-Kubernetes controller binary, child resource templates, and offline `render` / `crds` commands for `fwe-operator`.
+CLI binary and Kubernetes operator runtime wiring for `fwe-operator` (`fwe-operator crds`).
 
 ## Firewall and Licence
 
