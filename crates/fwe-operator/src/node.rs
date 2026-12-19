@@ -1156,8 +1156,11 @@ fn is_system_node_taint_key(key: &str) -> bool {
     key.starts_with("node.kubernetes.io/") || key.starts_with("node.cloudprovider.kubernetes.io/")
 }
 
-fn cluster_node_is_schedulable_for_probe(cluster_node: Option<&Node>) -> bool {
-    let Some(node) = cluster_node else {
+fn cluster_node_is_schedulable_for_probe(
+    cluster_node: Option<&Node>,
+    vendor: Option<GpuVendor>,
+) -> bool {
+    let (Some(node), Some(vendor)) = (cluster_node, vendor) else {
         return false;
     };
     if let Some(spec) = node.spec.as_ref() {
@@ -1173,18 +1176,7 @@ fn cluster_node_is_schedulable_for_probe(cluster_node: Option<&Node>) -> bool {
             return false;
         }
     }
-    let has_device_plugin_capacity = [
-        "nvidia.com/gpu",
-        "amd.com/gpu",
-        "gpu.intel.com/i915",
-        "gpu.intel.com/xe",
-    ]
-    .iter()
-    .any(|res| node_has_gpu_hardware_capacity(node, res));
-    if has_device_plugin_capacity && detect_advertised_device_resource(node, None).is_none() {
-        return false;
-    }
-    true
+    detect_advertised_device_resource(node, Some(vendor)).is_some()
 }
 
 fn build_probe_tolerations(
@@ -2024,7 +2016,10 @@ pub async fn reconcile_fwenode(
                 if failure_cooldown_active(&baseline, now, config.probe_min_interval_secs)
                     || !fwe_node.spec.probe
                     || node_is_serving
-                    || !cluster_node_is_schedulable_for_probe(cluster_node.as_ref())
+                    || !cluster_node_is_schedulable_for_probe(
+                        cluster_node.as_ref(),
+                        baseline.vendor,
+                    )
                 {
                     patch_fwenode_status_if_changed(
                         &fwenodes_api,
@@ -2132,7 +2127,10 @@ pub async fn reconcile_fwenode(
                 if failure_cooldown_active(&baseline, now, config.probe_min_interval_secs)
                     || !fwe_node.spec.probe
                     || node_is_serving
-                    || !cluster_node_is_schedulable_for_probe(cluster_node.as_ref())
+                    || !cluster_node_is_schedulable_for_probe(
+                        cluster_node.as_ref(),
+                        baseline.vendor,
+                    )
                 {
                     patch_fwenode_status_if_changed(
                         &fwenodes_api,
@@ -2154,7 +2152,7 @@ pub async fn reconcile_fwenode(
 
     let previous_status = fwe_node.status.clone();
     fwe_node.status = Some(baseline.clone());
-    if cluster_node_is_schedulable_for_probe(cluster_node.as_ref())
+    if cluster_node_is_schedulable_for_probe(cluster_node.as_ref(), baseline.vendor)
         && should_schedule_probe_job(
             &fwe_node,
             node_is_serving,
@@ -3628,6 +3626,59 @@ mod tests {
             "system_memory_bytes": 137438953472, "vram_bytes": 0, "gtt_bytes": null, "page_size_bytes": 4096
         }"#;
         assert!(parse_probe_report_json(zero_vram_nvidia).is_err());
+
+        // 9. CPU-only (`vendor == None`), static `nvidia.com/gpu.present=true` before device-plugin
+        // capacity registration, and dual-GPU (`i915` allocatable=1 + `nvidia` allocatable=0) nodes
+        // all hold off probing until the target vendor's GPU resource is allocatable:
+        let node_cpu_tracked = make_k8s_node("node-cpu-tracked", "amd64", &[], "32Gi", None);
+        server.seed("/api/v1/nodes", &node_cpu_tracked)?;
+        let mut fn_cpu_tracked = super::new_fwe_node("node-cpu-tracked");
+        fn_cpu_tracked.spec = FweNodeSpec { probe: true };
+        server.seed(&fwenodes_col, &fn_cpu_tracked)?;
+        assert_eq!(
+            reconcile_fwenode(&client, &cfg, "node-cpu-tracked", false, t0).await?,
+            NodeReconcileOutcome::Idle
+        );
+
+        let node_nv_label_only = make_k8s_node(
+            "node-nv-booting",
+            "amd64",
+            &[("nvidia.com/gpu.present", "true")],
+            "64Gi",
+            None,
+        );
+        server.seed("/api/v1/nodes", &node_nv_label_only)?;
+        let mut fn_nv_booting = super::new_fwe_node("node-nv-booting");
+        fn_nv_booting.spec = FweNodeSpec { probe: true };
+        server.seed(&fwenodes_col, &fn_nv_booting)?;
+        assert_eq!(
+            reconcile_fwenode(&client, &cfg, "node-nv-booting", false, t0).await?,
+            NodeReconcileOutcome::Idle
+        );
+
+        let mut node_dual_gpu = make_k8s_node(
+            "node-dual-gpu",
+            "amd64",
+            &[("nvidia.com/gpu.present", "true")],
+            "64Gi",
+            Some(("gpu.intel.com/i915", "1")),
+        );
+        if let Some(st) = node_dual_gpu.status.as_mut() {
+            if let Some(cap) = st.capacity.as_mut() {
+                cap.insert("nvidia.com/gpu".to_string(), Quantity("1".to_string()));
+            }
+            if let Some(alloc) = st.allocatable.as_mut() {
+                alloc.insert("nvidia.com/gpu".to_string(), Quantity("0".to_string()));
+            }
+        }
+        server.seed("/api/v1/nodes", &node_dual_gpu)?;
+        let mut fn_dual_gpu = super::new_fwe_node("node-dual-gpu");
+        fn_dual_gpu.spec = FweNodeSpec { probe: true };
+        server.seed(&fwenodes_col, &fn_dual_gpu)?;
+        assert_eq!(
+            reconcile_fwenode(&client, &cfg, "node-dual-gpu", false, t0).await?,
+            NodeReconcileOutcome::Idle
+        );
         Ok(())
     }
 }
