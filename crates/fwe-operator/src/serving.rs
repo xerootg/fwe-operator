@@ -641,6 +641,21 @@ fn validate_toleration(
             "backend `{backend_name}` `tolerations[{idx}].key` must be non-empty when `operator` is `Equal`"
         )));
     }
+    if let Some(key) = tol.key.as_deref()
+        && !key.is_empty()
+        && !is_valid_k8s_label_key(key)
+    {
+        return Err(ServingRenderError::InvalidSpec(format!(
+            "backend `{backend_name}` `tolerations[{idx}].key` `{key}` is not a valid Kubernetes qualified name"
+        )));
+    }
+    if let Some(val) = tol.value.as_deref()
+        && !is_valid_k8s_label_value_allow_empty(val)
+    {
+        return Err(ServingRenderError::InvalidSpec(format!(
+            "backend `{backend_name}` `tolerations[{idx}].value` `{val}` is not a valid Kubernetes label value"
+        )));
+    }
     if let Some(eff) = tol.effect.as_deref()
         && !matches!(eff, "NoSchedule" | "PreferNoSchedule" | "NoExecute")
     {
@@ -1275,63 +1290,59 @@ fn render_one_backend(
     // Cross-validate against co-located gold `ConfigMap` (`canary.golds`) when present in `--from`.
     if let Some(gold_cm) = gold_config_map {
         let golds_name = backend.canary.golds.as_str();
-        let component_key = format!("{API_GROUP}/component");
-        let is_labeled_gold_table = gold_cm
-            .metadata
-            .labels
-            .as_ref()
-            .and_then(|l| l.get(&component_key))
-            .is_some_and(|v| v == "gold-table");
         let data = gold_cm.data.as_ref();
-        let cm_order_opt = data.and_then(|d| d.get("order_id").or_else(|| d.get("orderId")));
-        let cm_sha_opt = data.and_then(|d| d.get("model_sha256").or_else(|| d.get("modelSha256")));
-
-        if is_labeled_gold_table && (cm_order_opt.is_none() || cm_sha_opt.is_none()) {
+        let Some(cm_order_raw) = data.and_then(|d| d.get("order_id").or_else(|| d.get("orderId")))
+        else {
             return Err(ServingRenderError::GoldConfigMapMismatch {
                 backend: b_name.to_string(),
                 golds: golds_name.to_string(),
-                detail: "gold-table ConfigMap must declare both `order_id` and `model_sha256`"
-                    .to_string(),
+                detail: "gold ConfigMap must declare `order_id` and `model_sha256`".to_string(),
+            });
+        };
+        let Some(cm_sha_raw) =
+            data.and_then(|d| d.get("model_sha256").or_else(|| d.get("modelSha256")))
+        else {
+            return Err(ServingRenderError::GoldConfigMapMismatch {
+                backend: b_name.to_string(),
+                golds: golds_name.to_string(),
+                detail: "gold ConfigMap must declare `order_id` and `model_sha256`".to_string(),
+            });
+        };
+
+        let cm_order = cm_order_raw.trim();
+        if cm_order != backend.canary.order_id {
+            return Err(ServingRenderError::OrderMismatch {
+                backend: b_name.to_string(),
+                node: backend.node.clone(),
+                canary_order_id: backend.canary.order_id.clone(),
+                node_order_id: cm_order.to_string(),
+                detail: format!("gold ConfigMap `{golds_name}` declares order_id `{cm_order}`"),
             });
         }
-        if let Some(cm_order_raw) = cm_order_opt {
-            let cm_order = cm_order_raw.trim();
-            if cm_order != backend.canary.order_id {
-                return Err(ServingRenderError::OrderMismatch {
-                    backend: b_name.to_string(),
-                    node: backend.node.clone(),
-                    canary_order_id: backend.canary.order_id.clone(),
-                    node_order_id: cm_order.to_string(),
-                    detail: format!("gold ConfigMap `{golds_name}` declares order_id `{cm_order}`"),
-                });
+        let primary_sha = normalize_sha256(&model.spec.files[0].sha256).map_err(|err| {
+            ServingRenderError::InvalidModel {
+                model: model_name.clone(),
+                detail: err.to_string(),
             }
-        }
-        if let Some(cm_sha_raw) = cm_sha_opt {
-            let primary_sha = normalize_sha256(&model.spec.files[0].sha256).map_err(|err| {
-                ServingRenderError::InvalidModel {
-                    model: model_name.clone(),
-                    detail: err.to_string(),
-                }
-            })?;
-            let cm_sha = normalize_sha256(cm_sha_raw.trim()).map_err(|_| {
-                ServingRenderError::GoldConfigMapMismatch {
-                    backend: b_name.to_string(),
-                    golds: golds_name.to_string(),
-                    detail: format!(
-                        "invalid 64-hex `model_sha256` `{}` in gold ConfigMap",
-                        cm_sha_raw.trim()
-                    ),
-                }
-            })?;
-            if cm_sha != primary_sha {
-                return Err(ServingRenderError::GoldConfigMapMismatch {
-                    backend: b_name.to_string(),
-                    golds: golds_name.to_string(),
-                    detail: format!(
-                        "gold ConfigMap `model_sha256` `{cm_sha}` does not match FweModel `{model_name}` primary shard sha256 `{primary_sha}`"
-                    ),
-                });
+        })?;
+        let cm_sha = normalize_sha256(cm_sha_raw.trim()).map_err(|_| {
+            ServingRenderError::GoldConfigMapMismatch {
+                backend: b_name.to_string(),
+                golds: golds_name.to_string(),
+                detail: format!(
+                    "invalid 64-hex `model_sha256` `{}` in gold ConfigMap",
+                    cm_sha_raw.trim()
+                ),
             }
+        })?;
+        if cm_sha != primary_sha {
+            return Err(ServingRenderError::GoldConfigMapMismatch {
+                backend: b_name.to_string(),
+                golds: golds_name.to_string(),
+                detail: format!(
+                    "gold ConfigMap `model_sha256` `{cm_sha}` does not match FweModel `{model_name}` primary shard sha256 `{primary_sha}`"
+                ),
+            });
         }
     }
 
@@ -1480,6 +1491,29 @@ fn render_one_backend(
                                     bank.hbm_mib
                                 ),
                             });
+                        }
+                        // On `amdgpu`, `gttBytes` is TTM-pinned host memory backed directly out of `systemBytes`.
+                        let gtt_spill_bytes = hbm_bytes.saturating_sub(vram);
+                        if gtt_spill_bytes > 0 {
+                            let host_plus_gtt_bytes = host_alloc_bytes
+                                .checked_add(gtt_spill_bytes)
+                                .ok_or_else(|| {
+                                    ServingRenderError::InvalidSpec(format!(
+                                        "backend `{b_name}` combined host RAM + GTT spill byte capacity overflows u64"
+                                    ))
+                                })?;
+                            if host_plus_gtt_bytes > mem.system_bytes {
+                                return Err(ServingRenderError::NodeMemoryExceeded {
+                                    backend: b_name.to_string(),
+                                    node: backend.node.clone(),
+                                    requested_bytes: host_plus_gtt_bytes,
+                                    system_bytes: mem.system_bytes,
+                                    detail: format!(
+                                        "host ({host_alloc_mib} MiB) + GTT spill ({gtt_spill_bytes} bytes from bank.hbmMiB {}) exceeds systemBytes",
+                                        bank.hbm_mib
+                                    ),
+                                });
+                            }
                         }
                     }
                     None => {
@@ -2455,6 +2489,17 @@ fn ingest_yaml_file(
             .is_some_and(|av| av == API_GROUP || av.starts_with(&format!("{API_GROUP}/")));
 
         if api_version_opt == Some("v1") && kind_opt == Some("ConfigMap") {
+            for top_key in top_map.keys() {
+                if !matches!(
+                    top_key.as_str(),
+                    "apiVersion" | "kind" | "metadata" | "immutable" | "data" | "binaryData"
+                ) {
+                    return Err(ServingRenderError::YamlParse {
+                        path: file_path.to_path_buf(),
+                        detail: format!("unknown top-level field `{top_key}` on ConfigMap"),
+                    });
+                }
+            }
             if let Some(meta_val) = doc.get("metadata") {
                 verify_schema_known_fields(
                     meta_val,
@@ -3624,6 +3669,92 @@ spec:
                 render_serving_from_path(tmp_dangling.path(), "qwen4-cpu", None),
                 Err(ServingRenderError::Io { .. })
             ));
+        }
+
+        // 6. Unlabeled co-located gold ConfigMap missing `order_id`/`model_sha256` or having top-level `dta:` typo is rejected.
+        fs::write(
+            tmp_gold.path().join("10-golds.yaml"),
+            r"apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: qwen4-cpu-golds
+  namespace: inference
+data:
+  unrelated_key: value
+",
+        )?;
+        assert!(matches!(
+            render_serving_from_path(tmp_gold.path(), "qwen4-cpu", None),
+            Err(ServingRenderError::GoldConfigMapMismatch { .. })
+        ));
+
+        fs::write(
+            tmp_gold.path().join("10-golds.yaml"),
+            r#"apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: qwen4-cpu-golds
+  namespace: inference
+dta:
+  order_id: ggml-cpu-neon@028082ef8
+  model_sha256: "444444444444444444444444444444444444444444444444444444444444444c"
+"#,
+        )?;
+        assert!(matches!(
+            render_serving_from_path(tmp_gold.path(), "qwen4-cpu", None),
+            Err(ServingRenderError::YamlParse { .. })
+        ));
+
+        // 7. `amdgpu` GTT spill from `bank.hbmMiB` (`hbm_bytes - vramBytes`) is charged against `systemBytes`.
+        let mut hip_bundle = load_render_bundle(&testdata_dir().join("render/hip-gfx1151"))?;
+        if let Some(m) = hip_bundle.models.get_mut(&(
+            "inference".to_string(),
+            "glm-5-3-flash-q2-resident".to_string(),
+        )) {
+            m.spec.store = Some(fwe_operator_api::ModelStoreSpec {
+                path: "glm53flash-q2.k3xs".to_string(),
+                format: fwe_operator_api::StoreFormat::K3xsV1,
+                sha256: "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210"
+                    .to_string(),
+            });
+            m.spec.roots[0].store_host_path = Some("/srv/glm-5.3-flash/store".to_string());
+        }
+        let mut hip_gtt_spill =
+            hip_bundle.servings[&("inference".to_string(), "glm-flash-hip".to_string())].clone();
+        // `node-gfx1151` has `systemBytes = 61 GiB` (~62464 MiB), `vramBytes = 128 GiB` (131072 MiB), `gttBytes = 31 GiB` (31744 MiB).
+        // `hostMiB: 50000` + `hbmMiB: 150000` spills `18928 MiB` into GTT (`50000 + 18928 = 68928 MiB > 62464 MiB`).
+        hip_gtt_spill.spec.backends[0].bank = Some(fwe_operator_api::ServingBankSpec {
+            host_mib: 50_000,
+            hbm_mib: 150_000,
+            reserve_mib: None,
+            lfu_half_life: None,
+            second_chance: None,
+        });
+        assert!(matches!(
+            render_serving(&hip_gtt_spill, &hip_bundle),
+            Err(ServingRenderError::NodeMemoryExceeded { .. })
+        ));
+
+        // 8. Invalid toleration keys (`bad/key/slash`, `bad$key`) and values (`bad$val`) are rejected.
+        for (bad_k, bad_v) in [
+            (Some("bad/key/slash"), Some("ok")),
+            (Some("bad$key"), Some("ok")),
+            (Some("valid.example.invalid/key"), Some("bad$val")),
+        ] {
+            let mut bad_tol_srv = hip_gtt_spill.clone();
+            bad_tol_srv.spec.backends[0].bank = None;
+            bad_tol_srv.spec.backends[0].tolerations =
+                Some(vec![fwe_operator_api::ServingTolerationSpec {
+                    key: bad_k.map(ToString::to_string),
+                    operator: Some("Equal".to_string()),
+                    value: bad_v.map(ToString::to_string),
+                    effect: Some("NoSchedule".to_string()),
+                    toleration_seconds: None,
+                }]);
+            assert!(
+                validate_fweserving_spec(&bad_tol_srv.spec).is_err(),
+                "expected invalid toleration ({bad_k:?}, {bad_v:?}) to fail"
+            );
         }
 
         Ok(())
