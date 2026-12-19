@@ -165,6 +165,122 @@ pub enum StoreFormat {
     K3xsV1,
 }
 
+/// Accelerator backend family selected for an [`FweServing`] backend or [`FweExpertPlacement`] box.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum ComputeKind {
+    /// NVIDIA CUDA / NVRTC backend (`cuda`).
+    Cuda,
+    /// AMD ROCm / HIP / HIPRTC backend (`hip`).
+    Hip,
+    /// Intel Level Zero / SPIR-V backend (`level-zero`).
+    LevelZero,
+    /// Host CPU reference / SIMD backend (`cpu`).
+    Cpu,
+}
+
+/// Accelerator compute backend selector (`kind` plus optional target architecture identifier).
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ComputeSpec {
+    /// Accelerator backend family (`cuda`, `hip`, `level-zero`, or `cpu`).
+    pub kind: ComputeKind,
+    /// Optional target microarchitecture identifier (for example `sm_90`, `sm_121`, `gfx1151`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub arch: Option<String>,
+}
+
+/// Same-namespace `ConfigMap` reference with an optional `.data` entry key.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct PlacementConfigMapRef {
+    /// Name of the `ConfigMap` in the same namespace as the [`FweExpertPlacement`].
+    pub config_map: String,
+    /// Optional `.data` key inside `configMap`; when omitted, defaults to a single entry or canonical filename.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<String>,
+}
+
+/// Routing selection counter mode used to rank experts and compute coverage shares.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+pub enum PlacementRank {
+    /// Rank experts by `decode_selections` only (default).
+    #[default]
+    #[serde(rename = "decode")]
+    Decode,
+    /// Rank experts by `decode_selections + prompt_selections`.
+    #[serde(rename = "decode+prompt")]
+    DecodeAndPrompt,
+}
+
+/// Routing trace histogram input configuration for [`FweExpertPlacementSpec`].
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct PlacementRoutingSpec {
+    /// `ConfigMap` holding the routing histogram CSV (`layer,expert,decode_selections,prompt_selections`).
+    pub csv: PlacementConfigMapRef,
+    /// Selection counter mode used to rank experts and compute coverage shares (`decode` or `decode+prompt`).
+    #[serde(default)]
+    pub rank: PlacementRank,
+}
+
+/// Host expert bank capacity, alignment, and overlap-tail configuration for [`FweExpertPlacementSpec`].
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct PlacementBankSpec {
+    /// Host bank capacity in MiB (`2^20` bytes); mutually exclusive with `bytes`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mib: Option<f64>,
+    /// Exact host bank capacity in bytes; mutually exclusive with `mib`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bytes: Option<u64>,
+    /// Bank slot alignment in MiB (defaults to `2` MiB when both `alignMiB` and `alignBytes` are omitted).
+    #[serde(rename = "alignMiB", default, skip_serializing_if = "Option::is_none")]
+    pub align_mib: Option<f64>,
+    /// Exact power-of-two bank slot alignment in bytes; mutually exclusive with `alignMiB`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub align_bytes: Option<u64>,
+    /// Memory-valve bank overlap tail capacity in MiB (defaults to `0` when omitted); mutually exclusive with `overlapBytes`.
+    #[serde(
+        rename = "overlapMiB",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub overlap_mib: Option<f64>,
+    /// Exact memory-valve bank overlap tail capacity in bytes; mutually exclusive with `overlapMiB`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub overlap_bytes: Option<u64>,
+}
+
+/// One remote expert box capacity and capability declaration in [`FweExpertPlacementSpec`].
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct PlacementBoxSpec {
+    /// Unique box identifier (used as `<box>.set` filename stem and status map key).
+    pub name: String,
+    /// Optional target Kubernetes `Node` name hosting this remote expert box.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node: Option<String>,
+    /// Box resident expert budget in GiB (`2^30` bytes); mutually exclusive with `budgetMiB` and `budgetBytes`.
+    #[serde(rename = "budgetGiB", default, skip_serializing_if = "Option::is_none")]
+    pub budget_gib: Option<f64>,
+    /// Box resident expert budget in MiB (`2^20` bytes); mutually exclusive with `budgetGiB` and `budgetBytes`.
+    #[serde(rename = "budgetMiB", default, skip_serializing_if = "Option::is_none")]
+    pub budget_mib: Option<f64>,
+    /// Exact box resident expert budget in bytes; mutually exclusive with `budgetGiB` and `budgetMiB`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub budget_bytes: Option<u64>,
+    /// Optional compute backend family (`level-zero`, `hip`, `cuda`, `cpu`) serving experts on this box.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compute: Option<ComputeSpec>,
+    /// Optional allowed `[gate_up_ggml_type, down_ggml_type]` two-element pairs; defaults to `f53q` combos when omitted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub combos: Option<Vec<Vec<u32>>>,
+    /// Optional explicit `ConfigMap` reference containing the box's advertised served `.set` file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub advertised_set: Option<PlacementConfigMapRef>,
+}
+
 const fn default_true() -> bool {
     true
 }
@@ -352,11 +468,104 @@ pub struct FweServingStatus {
     pub conditions: Vec<Condition>,
 }
 
+/// Host bank layout group slot summary recorded in [`PlacementPlanStatus`].
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct PlacementBankSlotGroupStatus {
+    /// Zero-based transformer layers belonging to this layout group.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub layers: Vec<u32>,
+    /// Three-element `[gate_type, up_type, down_type]` GGML storage type vector.
+    pub types: Vec<u32>,
+    /// Byte size of one expert record (`gate + up + down`) in this group.
+    pub record_bytes: u64,
+    /// Host bank slot count computed by `fwe_core::expert_bank::BankGeometry::plan`.
+    pub slots: u32,
+    /// Total routed experts across all layers in this group (`layers.len() * n_experts`).
+    pub of: u32,
+}
+
+/// Selection share breakdown recorded in [`PlacementPlanStatus`].
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct PlacementCoverageStatus {
+    /// Fraction of selections over banked layers served from the host expert bank.
+    pub bank: f64,
+    /// Fraction of selections served by each remote box (outside the predicted host bank).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub boxes: BTreeMap<String, f64>,
+    /// Fraction of selections falling back to local NVMe when all remote boxes are online.
+    pub nvme: f64,
+    /// Fraction of selections falling back to local NVMe if each single remote box goes down.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub nvme_if_box_down: BTreeMap<String, f64>,
+}
+
+/// Planned host bank slot counts and selection coverage recorded in [`FweExpertPlacementStatus`].
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct PlacementPlanStatus {
+    /// Per-group host bank slot summaries in ascending first-layer order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub bank_slots: Vec<PlacementBankSlotGroupStatus>,
+    /// Selection coverage across the host bank, remote boxes, and local NVMe fallback.
+    pub coverage: PlacementCoverageStatus,
+}
+
+/// Published `<box>.set` `ConfigMap` summary recorded in [`FweExpertPlacementStatus::sets`].
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct PlacementBoxSetStatus {
+    /// Name of the operator-managed `ConfigMap` holding `<box>.set`.
+    pub config_map: String,
+    /// Number of `(layer, expert)` records assigned to this box.
+    pub records: u64,
+    /// Total packed expert record weight bytes (`sum(record_bytes)`) assigned to this box.
+    pub bytes: u64,
+    /// Lowercase 64-character hexadecimal SHA-256 digest of the `<box>.set` UTF-8 payload.
+    pub sha256: String,
+}
+
+/// Advertised remote-box `.set` comparison recorded in [`FweExpertPlacementStatus::served`].
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct PlacementServedBoxStatus {
+    /// Whether the box's advertised `(layer, expert)` set equals the planned set (order-independent, duplicate-free).
+    pub matches_plan: bool,
+    /// RFC 3339 timestamp recorded for the advertised set snapshot.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub advertised_at: Option<String>,
+    /// Count of unique `(layer, expert)` entries in the advertised set when parseable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub advertised_records: Option<u64>,
+    /// Count of planned `(layer, expert)` entries missing from the advertised set (omitted when zero).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub missing_records: Option<u64>,
+    /// Count of unexpected `(layer, expert)` entries present in the advertised set (omitted when zero).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extra_records: Option<u64>,
+    /// Human-readable mismatch or parse failure summary when `matchesPlan` is `false`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+}
+
 /// Observed status subresource for [`FweExpertPlacement`].
-#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct FweExpertPlacementStatus {
-    /// Reconciled placement and advertised-set conditions.
+    /// `.metadata.generation` of the [`FweExpertPlacement`] observed when `plan` and `sets` were published.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observed_generation: Option<i64>,
+    /// Computed host bank slot geometry and selection coverage shares.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan: Option<PlacementPlanStatus>,
+    /// Published `<box>.set` `ConfigMap` metadata keyed by box name.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub sets: BTreeMap<String, PlacementBoxSetStatus>,
+    /// Comparison of each box's advertised served `.set` against the planned set, keyed by box name.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub served: BTreeMap<String, PlacementServedBoxStatus>,
+    /// Reconciled placement and advertised-set conditions (`Ready`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub conditions: Vec<Condition>,
 }
@@ -489,7 +698,8 @@ mod crds {
 
     use super::{
         FweExpertPlacementStatus, FweModelStatus, FweNodeStatus, FweServingStatus, ModelFamily,
-        ModelFileSpec, ModelNodeRootSpec, ModelSnapshotSpec, ModelStoreSpec, ServingPhase,
+        ModelFileSpec, ModelNodeRootSpec, ModelSnapshotSpec, ModelStoreSpec, PlacementBankSpec,
+        PlacementBoxSpec, PlacementRoutingSpec, ServingPhase,
     };
 
     fwe_custom_resource! {
@@ -542,11 +752,22 @@ mod crds {
             namespaced,
             status = "FweExpertPlacementStatus"
         );
-        /// Declares a routed-expert placement resource referencing an [`FweModel`](super::FweModel).
+        /// Declares a routed-expert placement plan from a routing histogram `ConfigMap` and a
+        /// verified `FweModel` to per-box `.set` `ConfigMap`s and coverage status.
         #[serde(rename_all = "camelCase")]
         pub struct FweExpertPlacementSpec {
-            /// Name of the `FweModel` in the same namespace whose expert layout is planned.
+            /// Name of the verified `FweModel` in the same namespace whose routed-expert layout is planned.
             pub model: String,
+            /// Optional subset of zero-based layer indices eligible for remote box placement (all placeable routed layers when empty).
+            #[serde(default, skip_serializing_if = "Vec::is_empty")]
+            pub layers: Vec<u32>,
+            /// Routing trace histogram `ConfigMap` reference and selection counter mode (`decode` or `decode+prompt`).
+            pub routing: PlacementRoutingSpec,
+            /// Host expert bank capacity, alignment, and overlap-tail configuration against which remote sets are planned.
+            pub bank: PlacementBankSpec,
+            /// Remote expert boxes receiving disjoint assigned `.set` `ConfigMap`s.
+            #[serde(default, skip_serializing_if = "Vec::is_empty")]
+            pub boxes: Vec<PlacementBoxSpec>,
         }
     }
 
@@ -987,6 +1208,160 @@ spec:
         let encoded = serde_json::to_string(&model)?;
         let decoded: FweModel = serde_json::from_str(&encoded)?;
         assert_eq!(decoded, model);
+        Ok(())
+    }
+
+    #[test]
+    fn fweexpertplacement_spec_and_status_round_trip_yaml_and_defaults()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use super::{
+            ComputeKind, ComputeSpec, FweExpertPlacementStatus, PlacementBankSlotGroupStatus,
+            PlacementBankSpec, PlacementBoxSetStatus, PlacementBoxSpec, PlacementConfigMapRef,
+            PlacementCoverageStatus, PlacementPlanStatus, PlacementRank, PlacementServedBoxStatus,
+        };
+
+        let yaml = format!(
+            r#"apiVersion: {API_GROUP}/{API_VERSION}
+kind: FweExpertPlacement
+metadata:
+  name: glm-flash-boxes
+  namespace: inference
+spec:
+  model: glm-5-3-flash-q2
+  routing:
+    csv:
+      configMap: glm-flash-routing-csv
+    rank: decode
+  bank:
+    mib: 45000
+    alignMiB: 2
+    overlapMiB: 22500
+  boxes:
+    - name: box-a
+      node: node-a
+      budgetGiB: 49.3
+      compute:
+        kind: level-zero
+    - name: box-b
+      node: node-b
+      budgetGiB: 24.0
+      combos:
+        - [17, 18]
+"#
+        );
+        let mut placement: FweExpertPlacement = serde_saphyr::from_str(&yaml)?;
+        assert_eq!(placement.spec.model, "glm-5-3-flash-q2");
+        assert!(placement.spec.layers.is_empty());
+        assert_eq!(
+            placement.spec.routing.csv,
+            PlacementConfigMapRef {
+                config_map: "glm-flash-routing-csv".to_string(),
+                key: None,
+            }
+        );
+        assert_eq!(placement.spec.routing.rank, PlacementRank::Decode);
+        assert_eq!(
+            placement.spec.bank,
+            PlacementBankSpec {
+                mib: Some(45_000.0),
+                bytes: None,
+                align_mib: Some(2.0),
+                align_bytes: None,
+                overlap_mib: Some(22_500.0),
+                overlap_bytes: None,
+            }
+        );
+        assert_eq!(
+            placement.spec.boxes,
+            vec![
+                PlacementBoxSpec {
+                    name: "box-a".to_string(),
+                    node: Some("node-a".to_string()),
+                    budget_gib: Some(49.3),
+                    budget_mib: None,
+                    budget_bytes: None,
+                    compute: Some(ComputeSpec {
+                        kind: ComputeKind::LevelZero,
+                        arch: None,
+                    }),
+                    combos: None,
+                    advertised_set: None,
+                },
+                PlacementBoxSpec {
+                    name: "box-b".to_string(),
+                    node: Some("node-b".to_string()),
+                    budget_gib: Some(24.0),
+                    budget_mib: None,
+                    budget_bytes: None,
+                    compute: None,
+                    combos: Some(vec![vec![17, 18]]),
+                    advertised_set: None,
+                },
+            ]
+        );
+
+        let mut boxes_cov = BTreeMap::new();
+        boxes_cov.insert("box-a".to_string(), 0.07);
+        boxes_cov.insert("box-b".to_string(), 0.03);
+        let mut down_cov = BTreeMap::new();
+        down_cov.insert("box-a".to_string(), 0.10);
+        down_cov.insert("box-b".to_string(), 0.06);
+        let mut sets = BTreeMap::new();
+        sets.insert(
+            "box-a".to_string(),
+            PlacementBoxSetStatus {
+                config_map: "glm-flash-boxes-box-a-set".to_string(),
+                records: 2210,
+                bytes: 52_900_000_000,
+                sha256: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+                    .to_string(),
+            },
+        );
+        let mut served = BTreeMap::new();
+        served.insert(
+            "box-a".to_string(),
+            PlacementServedBoxStatus {
+                matches_plan: true,
+                advertised_at: Some("2026-12-19T12:00:00Z".to_string()),
+                advertised_records: Some(2210),
+                missing_records: None,
+                extra_records: None,
+                message: None,
+            },
+        );
+
+        placement.status = Some(FweExpertPlacementStatus {
+            observed_generation: Some(1),
+            plan: Some(PlacementPlanStatus {
+                bank_slots: vec![PlacementBankSlotGroupStatus {
+                    layers: vec![3, 4],
+                    types: vec![17, 17, 18],
+                    record_bytes: 8_060_928,
+                    slots: 8912,
+                    of: 10_752,
+                }],
+                coverage: PlacementCoverageStatus {
+                    bank: 0.87,
+                    boxes: boxes_cov,
+                    nvme: 0.03,
+                    nvme_if_box_down: down_cov,
+                },
+            }),
+            sets,
+            served,
+            conditions: vec![Condition {
+                type_: "Ready".to_string(),
+                status: ConditionStatus::True,
+                reason: "PlacementReady".to_string(),
+                message: "Published 2 box set ConfigMap(s)".to_string(),
+                observed_generation: Some(1),
+                last_transition_time: Some("2026-12-19T12:00:00Z".to_string()),
+            }],
+        });
+
+        let encoded = serde_json::to_string(&placement)?;
+        let decoded: FweExpertPlacement = serde_json::from_str(&encoded)?;
+        assert_eq!(decoded, placement);
         Ok(())
     }
 }
