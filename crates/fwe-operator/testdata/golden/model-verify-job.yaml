@@ -42,7 +42,7 @@ spec:
         - |
           set -eu
           json_str() {
-            printf '%s' "$1" | awk 'BEGIN { ORS=""; print "\"" } { if (NR > 1) print "\\n"; for (i = 1; i <= length($0); i++) { c = substr($0, i, 1); if (c == "\\") print "\\\\"; else if (c == "\"") print "\\\""; else if (c == "\r") print "\\r"; else if (c == "\t") print "\\t"; else print c } } END { print "\"" }'
+            printf '%s' "$1" | awk 'BEGIN { ORS=""; for (n = 1; n < 32; n++) ctrl[sprintf("%c", n)] = sprintf("\\u%04x", n); ctrl["\b"] = "\\b"; ctrl["\f"] = "\\f"; ctrl["\r"] = "\\r"; ctrl["\t"] = "\\t"; print "\"" } { if (NR > 1) print "\\n"; for (i = 1; i <= length($0); i++) { c = substr($0, i, 1); if (c == "\\") print "\\\\"; else if (c == "\"") print "\\\""; else if (c in ctrl) print ctrl[c]; else print c } } END { print "\"" }'
           }
           verify_file() {
             rel="$1"; full="$2"; want="$3"; memo_sz="$4"; memo_mt="$5"; memo_sha="$6"

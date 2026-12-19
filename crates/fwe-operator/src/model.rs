@@ -3,6 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use fwe_operator_api::{
     API_GROUP, Condition, ConditionStatus, FweModel, FweModelSpec, FweModelStatus, ModelFileMemo,
@@ -996,7 +997,7 @@ fn build_verify_shell_script(
     let mut script = String::new();
     script.push_str("set -eu\n");
     script.push_str(
-        "json_str() {\n  printf '%s' \"$1\" | awk 'BEGIN { ORS=\"\"; print \"\\\"\" } { if (NR > 1) print \"\\\\n\"; for (i = 1; i <= length($0); i++) { c = substr($0, i, 1); if (c == \"\\\\\") print \"\\\\\\\\\"; else if (c == \"\\\"\") print \"\\\\\\\"\"; else if (c == \"\\r\") print \"\\\\r\"; else if (c == \"\\t\") print \"\\\\t\"; else print c } } END { print \"\\\"\" }'\n}\n",
+        "json_str() {\n  printf '%s' \"$1\" | awk 'BEGIN { ORS=\"\"; for (n = 1; n < 32; n++) ctrl[sprintf(\"%c\", n)] = sprintf(\"\\\\u%04x\", n); ctrl[\"\\b\"] = \"\\\\b\"; ctrl[\"\\f\"] = \"\\\\f\"; ctrl[\"\\r\"] = \"\\\\r\"; ctrl[\"\\t\"] = \"\\\\t\"; print \"\\\"\" } { if (NR > 1) print \"\\\\n\"; for (i = 1; i <= length($0); i++) { c = substr($0, i, 1); if (c == \"\\\\\") print \"\\\\\\\\\"; else if (c == \"\\\"\") print \"\\\\\\\"\"; else if (c in ctrl) print ctrl[c]; else print c } } END { print \"\\\"\" }'\n}\n",
     );
     script.push_str(
         "verify_file() {\n  rel=\"$1\"; full=\"$2\"; want=\"$3\"; memo_sz=\"$4\"; memo_mt=\"$5\"; memo_sha=\"$6\"\n  if [ ! -f \"$full\" ]; then\n    echo \"missing regular file: $full\" >&2\n    exit 1\n  fi\n  st=\"$(stat -Lc '%s %Y' \"$full\")\"\n  sz=\"${st%% *}\"\n  mt=\"${st#* }\"\n  if [ -n \"$memo_sha\" ] && [ \"$sz\" = \"$memo_sz\" ] && [ \"$mt\" = \"$memo_mt\" ] && [ \"$memo_sha\" = \"$want\" ]; then\n    got=\"$memo_sha\"\n  else\n    got=\"$(sha256sum \"$full\" | awk '{print tolower($1)}')\"\n  fi\n  if [ \"$got\" != \"$want\" ]; then\n    echo \"sha256 mismatch for $rel: expected $want, got $got\" >&2\n    exit 1\n  fi\n  printf '{\"path\":\"%s\",\"sha256\":\"%s\",\"sizeBytes\":%s,\"mtimeUnix\":%s}' \"$rel\" \"$got\" \"$sz\" \"$mt\"\n}\n",
@@ -1795,37 +1796,71 @@ async fn delete_job_if_exists(jobs_api: &Api<Job>, job_name: &str) -> Result<(),
     }
 }
 
+fn node_verify_locks() -> &'static Mutex<BTreeMap<String, Weak<tokio::sync::Mutex<()>>>> {
+    static LOCKS: OnceLock<Mutex<BTreeMap<String, Weak<tokio::sync::Mutex<()>>>>> = OnceLock::new();
+    LOCKS.get_or_init(|| Mutex::new(BTreeMap::new()))
+}
+
+async fn acquire_node_verify_lock(node_name: &str) -> tokio::sync::OwnedMutexGuard<()> {
+    let arc_mutex = {
+        let mut map = node_verify_locks()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        map.retain(|_, weak| weak.strong_count() > 0);
+        if let Some(existing) = map.get(node_name).and_then(Weak::upgrade) {
+            existing
+        } else {
+            let fresh = Arc::new(tokio::sync::Mutex::new(()));
+            map.insert(node_name.to_string(), Arc::downgrade(&fresh));
+            fresh
+        }
+    };
+    arc_mutex.lock_owned().await
+}
+
 fn stats_differ_from_recorded_memos(
+    spec: &FweModelSpec,
     node_st: &ModelNodeVerificationStatus,
     stats: &NodeStatSnapshot,
 ) -> bool {
-    if node_st.files.is_empty() && !stats.files.is_empty() {
+    if node_st.files.len() != spec.files.len() || node_st.files.len() != stats.files.len() {
         return true;
     }
-    for memo in &node_st.files {
-        match stats.files.get(&memo.path) {
+    for spec_file in &spec.files {
+        let Some(memo) = node_st.files.iter().find(|m| m.path == spec_file.path) else {
+            return true;
+        };
+        match stats.files.get(&spec_file.path) {
             Some(&(sz, mt)) if sz == memo.size_bytes && mt == memo.mtime_unix => {}
             _ => return true,
         }
     }
-    if let Some(store_memo) = &node_st.store {
-        match stats.store {
-            Some((sz, mt)) if sz == store_memo.size_bytes && mt == store_memo.mtime_unix => {}
-            _ => return true,
-        }
+    match (&spec.store, &node_st.store, stats.store) {
+        (None, None, None) => {}
+        (Some(spec_store), Some(store_memo), Some((sz, mt)))
+            if store_memo.path == spec_store.path
+                && sz == store_memo.size_bytes
+                && mt == store_memo.mtime_unix => {}
+        _ => return true,
     }
-    if let (Some(snap_st), Some(obs_snap)) = (&node_st.snapshot, stats.snapshot) {
-        match (obs_snap, snap_st.present) {
-            (None, false) => {}
-            (Some((sz, mt)), true)
-                if snap_st.size_bytes == Some(sz) && snap_st.mtime_unix == Some(mt) => {}
-            _ => return true,
+    match (&spec.snapshot, &node_st.snapshot, stats.snapshot) {
+        (None, None, None | Some(None)) => {}
+        (Some(_), Some(_), None) => {}
+        (Some(spec_snap), Some(snap_st), Some(obs_snap)) if snap_st.path == spec_snap.path => {
+            match (obs_snap, snap_st.present) {
+                (None, false) if spec_snap.optional => {}
+                (Some((sz, mt)), true)
+                    if snap_st.size_bytes == Some(sz) && snap_st.mtime_unix == Some(mt) => {}
+                _ => return true,
+            }
         }
+        _ => return true,
     }
     false
 }
 
 fn verify_retry_cooldown_active(
+    spec: &FweModelSpec,
     prev_node_st: Option<&ModelNodeVerificationStatus>,
     root: &ModelNodeRootSpec,
     current_generation: Option<i64>,
@@ -1859,7 +1894,7 @@ fn verify_retry_cooldown_active(
             Some(prev_digest) if prev_digest == cur_digest => {}
             Some(_) => return false,
             None => {
-                if st.files.is_empty() || stats_differ_from_recorded_memos(st, stats) {
+                if stats_differ_from_recorded_memos(spec, st, stats) {
                     return false;
                 }
             }
@@ -2268,6 +2303,7 @@ pub async fn reconcile_fwemodel(
     };
     let mut any_failed_on_current_gen = false;
     let mut any_busy_deferred = false;
+    let mut any_stale_after_complete = false;
     let mut first_unschedulable_msg: Option<String> = None;
     let mut terminal_jobs_to_delete: Vec<String> = Vec::new();
 
@@ -2310,6 +2346,7 @@ pub async fn reconcile_fwemodel(
                     }
                     if !prev.verified
                         && verify_retry_cooldown_active(
+                            &model.spec,
                             Some(prev),
                             root,
                             generation,
@@ -2346,9 +2383,7 @@ pub async fn reconcile_fwemodel(
                     continue;
                 }
             } else {
-                let checked_stats_digest = job_stats_digest(&job)
-                    .map(ToString::to_string)
-                    .or_else(|| node_stats.map(stat_snapshot_digest));
+                let checked_stats_digest = job_stats_digest(&job).map(ToString::to_string);
 
                 match classify_job(&job) {
                     JobPhase::Running => {
@@ -2374,6 +2409,7 @@ pub async fn reconcile_fwemodel(
                             }
                             if !prev.verified
                                 && verify_retry_cooldown_active(
+                                    &model.spec,
                                     Some(prev),
                                     root,
                                     generation,
@@ -2458,6 +2494,24 @@ pub async fn reconcile_fwemodel(
                                             }
                                             latest_routed_layers = Some(layers);
                                         }
+                                        if !node_verification_is_fresh(
+                                            &model,
+                                            root,
+                                            Some(&verified_st),
+                                            node_stats,
+                                        ) {
+                                            any_stale_after_complete = true;
+                                            next_nodes.push(pending_node_status(
+                                                Some(&verified_st),
+                                                root,
+                                                format!(
+                                                    "Observed file stats on node `{}` changed after verification Job `{job_name}` ran",
+                                                    root.node
+                                                ),
+                                            ));
+                                            terminal_jobs_to_delete.push(job_name);
+                                            continue;
+                                        }
                                         outcome.completed_jobs.push(job_name.clone());
                                         next_nodes.push(verified_st);
                                         terminal_jobs_to_delete.push(job_name);
@@ -2488,6 +2542,7 @@ pub async fn reconcile_fwemodel(
                         if let Some(prev) = prev_node_st
                             && !prev.verified
                             && verify_retry_cooldown_active(
+                                &model.spec,
                                 Some(prev),
                                 root,
                                 generation,
@@ -2556,6 +2611,7 @@ pub async fn reconcile_fwemodel(
         }
 
         if verify_retry_cooldown_active(
+            &model.spec,
             prev_node_st,
             root,
             generation,
@@ -2625,6 +2681,36 @@ pub async fn reconcile_fwemodel(
             }
         }
 
+        let _node_guard = acquire_node_verify_lock(&root.node).await;
+        let recheck_jobs = all_jobs_api
+            .list(&ListParams::default().labels(
+                "app.kubernetes.io/managed-by=fwe-operator,app.kubernetes.io/component=model-verify",
+            ))
+            .await?;
+        let became_busy = recheck_jobs.items.iter().any(|other| {
+            let j_ns = other.metadata.namespace.as_deref().unwrap_or("");
+            let j_name = other.metadata.name.as_deref().unwrap_or("");
+            let is_ours = j_ns == namespace && own_expected_job_names.contains(j_name);
+            !is_ours
+                && (classify_job(other) == JobPhase::Running
+                    || other.metadata.deletion_timestamp.is_some())
+                && job_target_node_name(other).as_deref() == Some(root.node.as_str())
+        });
+        if became_busy {
+            busy_nodes.insert(root.node.clone());
+            any_busy_deferred = true;
+            outcome.deferred_nodes.push(root.node.clone());
+            next_nodes.push(pending_node_status(
+                prev_node_st,
+                root,
+                format!(
+                    "Waiting for active model verification Job on node `{}`",
+                    root.node
+                ),
+            ));
+            continue;
+        }
+
         match jobs_api.create(&PostParams::default(), &job).await {
             Ok(_) => {
                 busy_nodes.insert(root.node.clone());
@@ -2686,6 +2772,7 @@ pub async fn reconcile_fwemodel(
     } else if !outcome.scheduled_jobs.is_empty()
         || !outcome.running_jobs.is_empty()
         || any_busy_deferred
+        || any_stale_after_complete
     {
         let verified_count = next_nodes.iter().filter(|n| n.verified).count();
         build_verified_condition(
@@ -3037,7 +3124,7 @@ mod tests {
         let fwe_script = bin_dir.join("fwe");
         fs::write(
             &fwe_script,
-            "#!/bin/sh\nset -eu\ncase \"$1\" in\n  inspect-gguf)\n    printf 'Model: \"GLM\"\\\\test\\tarch\\nGGUF v3 (2 shard(s)): 774 tensors (0 IQ4_XS), payload=12.5 MiB\\n'\n    ;;\n  verify-store)\n    printf 'verify-store OK: layout equals the GGUF plan; 64 records in 4 layers byte-equal (28 bytes)\\n'\n    ;;\n  *)\n    exit 2\n    ;;\nesac\n",
+            "#!/bin/sh\nset -eu\ncase \"$1\" in\n  inspect-gguf)\n    printf 'Model: \"GLM\"\\\\test\\t\\b\\f\\033[32march\\033[0m\\nGGUF v3 (2 shard(s)): 774 tensors (0 IQ4_XS), payload=12.5 MiB\\n'\n    ;;\n  verify-store)\n    printf 'verify-store OK: layout equals the GGUF plan; 64 records in 4 layers byte-equal (28 bytes)\\n'\n    ;;\n  *)\n    exit 2\n    ;;\nesac\n",
         )?;
         fs::set_permissions(&fwe_script, fs::Permissions::from_mode(0o755))?;
 
@@ -3126,7 +3213,7 @@ mod tests {
         assert!(
             report1
                 .inspect_gguf_stdout
-                .contains("Model: \"GLM\"\\test\tarch")
+                .contains("Model: \"GLM\"\\test\t\x08\x0c\x1b[32march\x1b[0m")
         );
         let now = "2026-12-19T12:00:00Z".parse::<Timestamp>()?;
         let (verified_status, _) = apply_verify_job_report(
@@ -4082,6 +4169,137 @@ mod tests {
             .ok_or("missing condition")?;
         assert_eq!(unready_cond.reason, "NodeNotReady");
         assert!(unready_cond.message.contains("node-missing"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn concurrent_reconciles_and_post_job_stat_drift_enforce_strict_invariants()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let server = MockApiserver::new();
+        let client = server.client();
+        let cfg = ModelReconcileConfig::new("ghcr.io/xerootg/fwe-engine:test");
+        let t0: Timestamp = "2026-12-19T12:00:00Z".parse()?;
+
+        let models_col = format!(
+            "/apis/{}/namespaces/inference/{}",
+            FweModel::api_version(&()),
+            FweModel::plural(&())
+        );
+
+        server.seed("/api/v1/nodes", &sample_cluster_node("node-race"))?;
+
+        // 1. Concurrent `tokio::join!` reconciles targeting the same node schedule strictly 1 Job total:
+        for i in 0..4_u32 {
+            let mut m = sample_fwemodel(&format!("race-{i}"), "inference", &["node-race"]);
+            m.metadata.uid = Some(format!("00000000-0000-0000-0000-00000000010{i}"));
+            server.seed(&models_col, &m)?;
+        }
+        let (r0, r1, r2, r3) = tokio::join!(
+            reconcile_fwemodel(&client, &cfg, "inference", "race-0", None, t0),
+            reconcile_fwemodel(&client, &cfg, "inference", "race-1", None, t0),
+            reconcile_fwemodel(&client, &cfg, "inference", "race-2", None, t0),
+            reconcile_fwemodel(&client, &cfg, "inference", "race-3", None, t0),
+        );
+        let outcomes = [r0?, r1?, r2?, r3?];
+        let total_scheduled: usize = outcomes.iter().map(|o| o.scheduled_jobs.len()).sum();
+        let total_deferred: usize = outcomes.iter().map(|o| o.deferred_nodes.len()).sum();
+        assert_eq!(
+            total_scheduled, 1,
+            "concurrent reconciles targeting `node-race` must create strictly 1 verify Job"
+        );
+        assert_eq!(total_deferred, 3);
+
+        // 2. Completed Job whose file stats drifted before ingestion does NOT mark `Verified = True`:
+        server.seed("/api/v1/nodes", &sample_cluster_node("node-drift-after"))?;
+        let mut drift_model = sample_fwemodel("drift-after", "inference", &["node-drift-after"]);
+        drift_model.metadata.uid = Some("00000000-0000-0000-0000-000000000201".to_string());
+        server.seed(&models_col, &drift_model)?;
+        let drift_job = verify_job_name("drift-after", "node-drift-after");
+        let _ = reconcile_fwemodel(&client, &cfg, "inference", "drift-after", None, t0).await?;
+        server.complete_job_with_log(
+            "inference",
+            &drift_job,
+            &sample_report_json("node-drift-after", 1_766_140_000, 1_766_140_000),
+        )?;
+
+        let mut newer_files = BTreeMap::new();
+        newer_files.insert(
+            "GLM-5.3-Flash-UD-Q2_K_XL-00001-of-00002.gguf".to_string(),
+            (53_687_091_200, 1_766_199_999),
+        );
+        newer_files.insert(
+            "GLM-5.3-Flash-UD-Q2_K_XL-00002-of-00002.gguf".to_string(),
+            (52_613_349_376, 1_766_140_000),
+        );
+        let mut newer_stats = BTreeMap::new();
+        newer_stats.insert(
+            "node-drift-after".to_string(),
+            NodeStatSnapshot {
+                files: newer_files,
+                store: Some((89_128_960_000, 1_766_140_000)),
+                snapshot: Some(None),
+            },
+        );
+        let out_stale = reconcile_fwemodel(
+            &client,
+            &cfg,
+            "inference",
+            "drift-after",
+            Some(&newer_stats),
+            t0 + SignedDuration::from_secs(5),
+        )
+        .await?;
+        assert!(
+            !out_stale.all_verified && out_stale.completed_jobs.is_empty(),
+            "ingesting a Job whose memos lag behind observed_stats must not mark Verified=True"
+        );
+
+        // 3. Job scheduled with `observed_stats = None` that fails, followed by on-disk file fix
+        //    supplied via `Some(&newer_stats)` at failure ingestion, retries immediately on the next tick:
+        server.seed("/api/v1/nodes", &sample_cluster_node("node-fix-after"))?;
+        let mut fix_model = sample_fwemodel("fix-after", "inference", &["node-fix-after"]);
+        fix_model.metadata.uid = Some("00000000-0000-0000-0000-000000000202".to_string());
+        server.seed(&models_col, &fix_model)?;
+        let fix_job = verify_job_name("fix-after", "node-fix-after");
+        let _ = reconcile_fwemodel(&client, &cfg, "inference", "fix-after", None, t0).await?;
+        server.fail_job(
+            "inference",
+            &fix_job,
+            "BackoffLimitExceeded",
+            Some("missing regular file"),
+        )?;
+
+        let mut fixed_stats = BTreeMap::new();
+        fixed_stats.insert(
+            "node-fix-after".to_string(),
+            newer_stats
+                .get("node-drift-after")
+                .cloned()
+                .unwrap_or_default(),
+        );
+        let _ = reconcile_fwemodel(
+            &client,
+            &cfg,
+            "inference",
+            "fix-after",
+            Some(&fixed_stats),
+            t0 + SignedDuration::from_secs(5),
+        )
+        .await?;
+        let out_fixed_retry = reconcile_fwemodel(
+            &client,
+            &cfg,
+            "inference",
+            "fix-after",
+            Some(&fixed_stats),
+            t0 + SignedDuration::from_secs(6),
+        )
+        .await?;
+        assert_eq!(
+            out_fixed_retry.scheduled_jobs,
+            vec![fix_job],
+            "files fixed on disk before failure ingestion must not be locked out by cooldown"
+        );
         Ok(())
     }
 }
