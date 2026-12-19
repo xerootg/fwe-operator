@@ -1935,7 +1935,7 @@ mod tests {
                 snapshot: None,
                 roots: vec![ModelNodeRootSpec {
                     node: "node-a".to_string(),
-                    host_path: "/srv/models/glm".to_string(),
+                    host_path: "/var/lib/fwe/models/glm-q2".to_string(),
                     store_host_path: None,
                     snapshot_host_path: None,
                 }],
@@ -1947,7 +1947,7 @@ mod tests {
             nodes: vec![ModelNodeVerificationStatus {
                 node: "node-a".to_string(),
                 verified: true,
-                host_path: Some("/srv/models/glm".to_string()),
+                host_path: Some("/var/lib/fwe/models/glm-q2".to_string()),
                 observed_generation: Some(1),
                 ..Default::default()
             }],

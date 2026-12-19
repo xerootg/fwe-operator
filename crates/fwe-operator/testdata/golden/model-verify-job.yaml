@@ -4,7 +4,7 @@ metadata:
   annotations:
     fwe.xerootg.github.io/model-name: glm-5-3-flash-q2
     fwe.xerootg.github.io/node-name: node-a
-    fwe.xerootg.github.io/spec-digest: cb76eae6039f139e
+    fwe.xerootg.github.io/spec-digest: 2f1ba0ae7d56b05d
   labels:
     app.kubernetes.io/component: model-verify
     app.kubernetes.io/managed-by: fwe-operator
@@ -27,7 +27,7 @@ spec:
       annotations:
         fwe.xerootg.github.io/model-name: glm-5-3-flash-q2
         fwe.xerootg.github.io/node-name: node-a
-        fwe.xerootg.github.io/spec-digest: cb76eae6039f139e
+        fwe.xerootg.github.io/spec-digest: 2f1ba0ae7d56b05d
       labels:
         app.kubernetes.io/component: model-verify
         app.kubernetes.io/managed-by: fwe-operator
@@ -65,19 +65,19 @@ spec:
             printf '{"path":"%s","sha256":"%s","sizeBytes":%s,"mtimeUnix":%s}' "$rel" "$got" "$sz" "$mt"
           }
           gguf_out="$(fwe inspect-gguf "$FWE_MODEL_DIR/"'GLM-5.3-Flash-UD-Q2_K_XL-00001-of-00002.gguf')"
-          store_out="$(fwe verify-store "$FWE_STORE_DIR/"'glm53flash-q2.k3xs' "$FWE_MODEL_DIR/"'GLM-5.3-Flash-UD-Q2_K_XL-00001-of-00002.gguf')"
-          store_json="$(verify_file 'glm53flash-q2.k3xs' "$FWE_STORE_DIR/"'glm53flash-q2.k3xs' '3333333333333333333333333333333333333333333333333333333333333333' '' '' '')"
+          store_out="$(fwe verify-store "$FWE_STORE_DIR/"'experts-q2.k3xs' "$FWE_MODEL_DIR/"'GLM-5.3-Flash-UD-Q2_K_XL-00001-of-00002.gguf')"
+          store_json="$(verify_file 'experts-q2.k3xs' "$FWE_STORE_DIR/"'experts-q2.k3xs' '3333333333333333333333333333333333333333333333333333333333333333' '' '' '')"
           files_json=""
           item_json="$(verify_file 'GLM-5.3-Flash-UD-Q2_K_XL-00001-of-00002.gguf' "$FWE_MODEL_DIR/"'GLM-5.3-Flash-UD-Q2_K_XL-00001-of-00002.gguf' '1111111111111111111111111111111111111111111111111111111111111111' '' '' '')"
           if [ -z "$files_json" ]; then files_json="$item_json"; else files_json="$files_json,$item_json"; fi
           item_json="$(verify_file 'GLM-5.3-Flash-UD-Q2_K_XL-00002-of-00002.gguf' "$FWE_MODEL_DIR/"'GLM-5.3-Flash-UD-Q2_K_XL-00002-of-00002.gguf' '2222222222222222222222222222222222222222222222222222222222222222' '' '' '')"
           if [ -z "$files_json" ]; then files_json="$item_json"; else files_json="$files_json,$item_json"; fi
-          snap_full="$FWE_SNAPSHOT_DIR/"'glm53flash-q2.k3sn'
+          snap_full="$FWE_SNAPSHOT_DIR/"'experts-q2.k3sn'
           if [ -f "$snap_full" ]; then
             snap_st="$(stat -Lc '%s %Y' "$snap_full")"
-            snap_json="$(printf '{"path":"%s","present":true,"sizeBytes":%s,"mtimeUnix":%s}' 'glm53flash-q2.k3sn' "${snap_st%% *}" "${snap_st#* }")"
+            snap_json="$(printf '{"path":"%s","present":true,"sizeBytes":%s,"mtimeUnix":%s}' 'experts-q2.k3sn' "${snap_st%% *}" "${snap_st#* }")"
           else
-            snap_json='{"path":"glm53flash-q2.k3sn","present":false}'
+            snap_json='{"path":"experts-q2.k3sn","present":false}'
           fi
           printf '{"node":%s,"files":[%s],"store":%s,"snapshot":%s,"inspectGgufStdout":%s,"verifyStoreStdout":%s}\n' "$(json_str "$FWE_NODE_NAME")" "$files_json" "$store_json" "$snap_json" "$(json_str "$gguf_out")" "$(json_str "$store_out")"
         env:
@@ -107,14 +107,14 @@ spec:
       restartPolicy: Never
       volumes:
       - hostPath:
-          path: /srv/models/glm-5-3-flash/q2
+          path: /var/lib/fwe/models/glm-q2
           type: Directory
         name: models
       - hostPath:
-          path: /srv/models/glm-5-3-flash/store
+          path: /var/lib/fwe/store
           type: Directory
         name: store
       - hostPath:
-          path: /srv/models/glm-5-3-flash/store
+          path: /var/lib/fwe/store
           type: Directory
         name: snapshot

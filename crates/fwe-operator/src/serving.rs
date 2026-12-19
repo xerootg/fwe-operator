@@ -45,7 +45,7 @@ const COMPONENT_SERVING_REMOTE_CONFIG: &str = "serving-remote-config";
 const CONTAINER_NAME: &str = "fwe-engine";
 const HTTP_PORT: i32 = 8080;
 const DEFAULT_CLASSES_SECRET_KEY: &str = "classes.txt";
-const DEFAULT_API_KEY_SECRET_KEY: &str = "LLAMA_API_KEY";
+const DEFAULT_API_KEY_SECRET_KEY: &str = "api-key";
 const PRESTOP_SIGINT_SCRIPT: &str = "kill -INT 1; while kill -0 1 2>/dev/null; do sleep 1; done";
 const ENTRYPOINT_ULIMIT_SCRIPT: &str = "ulimit -c 0 && exec fwe \"$@\"";
 
@@ -2933,8 +2933,8 @@ spec:
     sha256: "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210"
   roots:
     - node: node-a
-      hostPath: /srv/glm/q2
-      storeHostPath: /srv/glm/store
+      hostPath: /var/lib/fwe/models/glm-q2
+      storeHostPath: /var/lib/fwe/store
 "#
             ),
         )?;
@@ -2966,7 +2966,7 @@ spec:
       remoteTier:
         deadlineUs: 3000
         rows: 8
-        setHostPath: /srv/glm/placement/v2
+        setHostPath: /var/lib/fwe/placement
         boxes:
           - name: box-a
             addr: "192.0.2.21:9600"
@@ -3025,7 +3025,7 @@ spec:
             .ok_or("missing placement volume")?;
         assert_eq!(
             placement_vol.host_path.as_ref().map(|h| h.path.as_str()),
-            Some("/srv/glm/placement/v2")
+            Some("/var/lib/fwe/placement")
         );
         Ok(())
     }
@@ -3364,7 +3364,7 @@ metadata:
                 "expected valid K8s memory quantity `{ok_mem}` to pass"
             );
         }
-        for bad_path in ["/", "///", "/srv/cache/"] {
+        for bad_path in ["/", "///", "/var/lib/fwe/cache/"] {
             let mut s = sm90_srv.clone();
             if let Some(d) = s.spec.backends[0].prompt_cache_disk.as_mut() {
                 d.host_path = bad_path.to_string();
@@ -3614,7 +3614,7 @@ data:
             classes_secret: None,
             classes_secret_key: String::new(),
             api_key_secret: None,
-            api_key_secret_key: "LLAMA_API_KEY".to_string(),
+            api_key_secret_key: "api-key".to_string(),
         });
         assert!(validate_fweserving_spec(&orphan_api_key.spec).is_err());
 
@@ -3712,12 +3712,12 @@ dta:
             "glm-5-3-flash-q2-resident".to_string(),
         )) {
             m.spec.store = Some(fwe_operator_api::ModelStoreSpec {
-                path: "glm53flash-q2.k3xs".to_string(),
+                path: "experts-q2.k3xs".to_string(),
                 format: fwe_operator_api::StoreFormat::K3xsV1,
                 sha256: "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210"
                     .to_string(),
             });
-            m.spec.roots[0].store_host_path = Some("/srv/glm-5.3-flash/store".to_string());
+            m.spec.roots[0].store_host_path = Some("/var/lib/fwe/store".to_string());
         }
         let mut hip_gtt_spill =
             hip_bundle.servings[&("inference".to_string(), "glm-flash-hip".to_string())].clone();

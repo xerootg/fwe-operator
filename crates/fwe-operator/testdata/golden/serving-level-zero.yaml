@@ -99,8 +99,8 @@ spec:
         - name: FWE_API_KEY
           valueFrom:
             secretKeyRef:
-              key: LLAMA_API_KEY
-              name: glm-api-key
+              key: api-key
+              name: serving-api-key
               optional: false
         image: >-
           ghcr.io/xerootg/fwe-engine@sha256:1111111111111111111111111111111111111111111111111111111111111111
@@ -157,7 +157,7 @@ spec:
         value: "true"
       volumes:
       - hostPath:
-          path: /srv/models/qwen4
+          path: /var/lib/fwe/models/qwen4
           type: Directory
         name: models
       - hostPath:

@@ -12,17 +12,17 @@ spec:
     - path: mmproj-BF16.gguf
       sha256: 89abcdef0123456789abcdef0123456789abcdef0123456789abcdef01234567
   store:
-    path: glm53flash-q2.k3xs
+    path: experts-q2.k3xs
     format: k3xs-v1
     sha256: fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210
   snapshot:
-    path: glm53flash-q2.k3sn
+    path: experts-q2.k3sn
     optional: true
   roots:
     - node: node-sm121
-      hostPath: /srv/glm-5.3-flash/q2
-      storeHostPath: /srv/glm-5.3-flash/store
-      snapshotHostPath: /srv/glm-5.3-flash/snapshot
+      hostPath: /var/lib/fwe/models/glm-q2
+      storeHostPath: /var/lib/fwe/store
+      snapshotHostPath: /var/lib/fwe/snapshot
 ---
 apiVersion: fwe.xerootg.github.io/v1alpha1
 kind: FweExpertPlacement
@@ -77,14 +77,14 @@ spec:
   phase: Serving
   autoPromote: true
   router:
-    configMap: glm-router
+    configMap: inference-router
     backendOrder:
       - sm90
       - sm121
   clients:
-    classesSecret: glm53-client-classes
-    apiKeySecret: glm-api-key
-    apiKeySecretKey: LLAMA_API_KEY
+    classesSecret: client-classes
+    apiKeySecret: serving-api-key
+    apiKeySecretKey: api-key
   backends:
     - name: sm121
       node: node-sm121
@@ -113,7 +113,7 @@ spec:
         secondChance: 3
       promptCacheRamMiB: 0
       promptCacheDisk:
-        hostPath: /srv/glm-5.3-flash/prompt-cache
+        hostPath: /var/lib/fwe/prompt-cache
         maxMiB: 409600
         minFreePct: 20
         queue: 1

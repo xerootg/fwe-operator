@@ -11,7 +11,7 @@ spec:
       sha256: "444444444444444444444444444444444444444444444444444444444444444c"
   roots:
     - node: node-l0
-      hostPath: /srv/models/qwen4
+      hostPath: /var/lib/fwe/models/qwen4
 ---
 apiVersion: fwe.xerootg.github.io/v1alpha1
 kind: FweNode
@@ -41,7 +41,7 @@ metadata:
 spec:
   phase: Canary
   clients:
-    apiKeySecret: glm-api-key
+    apiKeySecret: serving-api-key
   backends:
     - name: l0
       node: node-l0

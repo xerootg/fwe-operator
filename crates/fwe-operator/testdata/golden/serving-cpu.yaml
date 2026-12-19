@@ -122,6 +122,6 @@ spec:
       terminationGracePeriodSeconds: 300
       volumes:
       - hostPath:
-          path: /srv/models/qwen4
+          path: /var/lib/fwe/models/qwen4
           type: Directory
         name: models

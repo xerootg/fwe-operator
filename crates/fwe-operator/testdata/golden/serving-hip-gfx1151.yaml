@@ -105,8 +105,8 @@ spec:
         - name: FWE_API_KEY
           valueFrom:
             secretKeyRef:
-              key: LLAMA_API_KEY
-              name: glm-api-key
+              key: api-key
+              name: serving-api-key
               optional: false
         image: >-
           ghcr.io/xerootg/fwe-engine@sha256:1111111111111111111111111111111111111111111111111111111111111111
@@ -157,7 +157,7 @@ spec:
       terminationGracePeriodSeconds: 300
       volumes:
       - hostPath:
-          path: /srv/glm-5.3-flash/q2
+          path: /var/lib/fwe/models/glm-q2
           type: Directory
         name: models
       - name: client-classes
@@ -167,4 +167,4 @@ spec:
           - key: classes.txt
             path: classes.txt
           optional: false
-          secretName: glm53-client-classes
+          secretName: client-classes
