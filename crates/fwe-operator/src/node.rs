@@ -29,6 +29,9 @@ use crate::OperatorError;
 /// Condition type set on [`FweNodeStatus`] after NFD discovery or probe completion.
 pub const CONDITION_PROBED: &str = "Probed";
 
+/// Container name executing `fwe probe-node` inside node probe `Job` pods.
+pub const PROBE_CONTAINER_NAME: &str = "probe-node";
+
 /// Default minimum interval between automatic bandwidth probes on the same node (`24 hours`).
 pub const DEFAULT_PROBE_MIN_INTERVAL_SECS: i64 = 86_400;
 
@@ -1098,9 +1101,6 @@ fn sanitize_node_label_value(node_name: &str) -> String {
     if trimmed.is_empty() {
         return format!("node-{hash:016x}");
     }
-    if trimmed.len() <= 63 && is_valid_k8s_label_value(trimmed) {
-        return trimmed.to_string();
-    }
     let prefix =
         trimmed[..45.min(trimmed.len())].trim_end_matches(|c: char| !c.is_ascii_alphanumeric());
     if prefix.is_empty() {
@@ -1317,7 +1317,7 @@ pub fn build_node_probe_job(
                         Some(tolerations)
                     },
                     containers: vec![Container {
-                        name: "probe-node".to_string(),
+                        name: PROBE_CONTAINER_NAME.to_string(),
                         image: Some(image.to_string()),
                         args: Some(vec!["probe-node".to_string()]),
                         env: Some(vec![EnvVar {
@@ -1560,9 +1560,12 @@ fn has_recorded_probe_failure(status: &FweNodeStatus) -> bool {
 fn job_targets_node(job: &Job, node_name: &str) -> bool {
     if let Some(owners) = job.metadata.owner_references.as_ref() {
         let fwenode_kind = FweNode::kind(&());
+        let fwenode_api_version = FweNode::api_version(&());
         let fwenode_owners: Vec<&OwnerReference> = owners
             .iter()
-            .filter(|o| o.kind == fwenode_kind.as_ref())
+            .filter(|o| {
+                o.kind == fwenode_kind.as_ref() && o.api_version == fwenode_api_version.as_ref()
+            })
             .collect();
         if !fwenode_owners.is_empty() {
             return fwenode_owners.iter().any(|o| o.name == node_name);
@@ -1581,7 +1584,7 @@ fn job_targets_node(job: &Job, node_name: &str) -> bool {
     if let Some(lbl_val) = job.metadata.labels.as_ref().and_then(|l| l.get(&lbl_key)) {
         return *lbl_val == sanitize_node_label_value(node_name);
     }
-    true
+    false
 }
 
 async fn patch_fwenode_status_if_changed(
@@ -1692,12 +1695,15 @@ fn pod_matches_job_uid(pod: &Pod, job_uid: Option<&str>) -> bool {
         return u == expected_uid;
     }
     if let Some(owners) = pod.metadata.owner_references.as_ref() {
-        let job_owners: Vec<&OwnerReference> = owners.iter().filter(|o| o.kind == "Job").collect();
+        let job_owners: Vec<&OwnerReference> = owners
+            .iter()
+            .filter(|o| o.kind == "Job" && o.api_version == "batch/v1")
+            .collect();
         if !job_owners.is_empty() {
             return job_owners.iter().any(|o| o.uid == expected_uid);
         }
     }
-    true
+    false
 }
 
 async fn delete_job_if_exists(jobs_api: &Api<Job>, job_name: &str) -> Result<(), OperatorError> {
@@ -1819,7 +1825,13 @@ async fn fetch_job_pod_log(
     let Some(pod_name) = pods.first().and_then(|p| p.metadata.name.as_deref()) else {
         return Ok(None);
     };
-    match pods_api.logs(pod_name, &LogParams::default()).await {
+    let log_params = LogParams {
+        container: Some(PROBE_CONTAINER_NAME.to_string()),
+        tail_lines: Some(64),
+        limit_bytes: Some(262_144),
+        ..Default::default()
+    };
+    match pods_api.logs(pod_name, &log_params).await {
         Ok(log) => Ok(Some(log)),
         Err(kube::Error::Api(resp)) if resp.code == 404 => Ok(None),
         Err(err) => Err(err.into()),
@@ -1906,16 +1918,32 @@ pub async fn reconcile_fwenode(
 
         match classify_job(&job) {
             JobPhase::Running => {
-                let running_status = with_probe_in_progress(&baseline, generation, &job_name, now);
-                patch_fwenode_status_if_changed(
-                    &fwenodes_api,
-                    node_name,
-                    rv,
-                    fwe_node.status.as_ref(),
-                    &running_status,
-                )
-                .await?;
-                return Ok(NodeReconcileOutcome::ProbeRunning { job_name });
+                if node_is_serving || !fwe_node.spec.probe {
+                    delete_job_if_exists(&jobs_api, &job_name).await?;
+                    if jobs_api.get_opt(&job_name).await?.is_some() {
+                        patch_fwenode_status_if_changed(
+                            &fwenodes_api,
+                            node_name,
+                            rv,
+                            fwe_node.status.as_ref(),
+                            &baseline,
+                        )
+                        .await?;
+                        return Ok(NodeReconcileOutcome::ProbeRunning { job_name });
+                    }
+                } else {
+                    let running_status =
+                        with_probe_in_progress(&baseline, generation, &job_name, now);
+                    patch_fwenode_status_if_changed(
+                        &fwenodes_api,
+                        node_name,
+                        rv,
+                        fwe_node.status.as_ref(),
+                        &running_status,
+                    )
+                    .await?;
+                    return Ok(NodeReconcileOutcome::ProbeRunning { job_name });
+                }
             }
             JobPhase::Succeeded if already_succeeded_this_job => {
                 patch_fwenode_status_if_changed(
@@ -2991,10 +3019,19 @@ mod tests {
         };
         server.seed(pods_col, &stale_prior_pod)?;
 
+        let active_job_d: Job = server
+            .get_stored(jobs_col, "fwe-probe-node-d")
+            .ok_or("missing Job fwe-probe-node-d")?;
+        let active_uid_d = active_job_d.metadata.uid.clone().unwrap_or_default();
+
         let mut evicted_labels = BTreeMap::new();
         evicted_labels.insert(
             "batch.kubernetes.io/job-name".to_string(),
             "fwe-probe-node-d".to_string(),
+        );
+        evicted_labels.insert(
+            "batch.kubernetes.io/controller-uid".to_string(),
+            active_uid_d,
         );
         let evicted_pod = k8s_openapi::api::core::v1::Pod {
             metadata: ObjectMeta {
@@ -3115,9 +3152,18 @@ mod tests {
     #[tokio::test]
     async fn handles_job_uid_replacement_taints_deadlines_and_name_collisions()
     -> Result<(), Box<dyn std::error::Error>> {
-        // 1. Punctuation-distinct node names (`worker.1` vs `worker-1`) must never collide on Job name.
+        // 1. Punctuation-distinct node names (`worker.1` vs `worker-1`, `node/1` vs `node-1`)
+        // must never collide on Job name or sanitized label value.
         assert_ne!(probe_job_name("worker.1"), probe_job_name("worker-1"));
         assert_ne!(probe_job_name("Node-A"), probe_job_name("node-a"));
+        assert_ne!(
+            super::sanitize_node_label_value("node/1"),
+            super::sanitize_node_label_value("node-1")
+        );
+        assert_ne!(
+            super::sanitize_node_label_value("-node-1-"),
+            super::sanitize_node_label_value("node-1")
+        );
 
         // 2. Multi-tainted node (`nvidia.com/gpu=present:NoSchedule` + zone taint + cordon taint)
         // produces GPU + zone tolerations, skips `node.kubernetes.io/unschedulable`, and sets activeDeadlineSeconds.
@@ -3247,9 +3293,9 @@ mod tests {
             out_day2_start,
             NodeReconcileOutcome::ProbeScheduled { .. }
         ));
-        // Serving window opens and cancels the running Day-2 probe Job:
-        super::delete_job_if_exists(&jobs_api, "fwe-probe-node-f").await?;
-        let _ = reconcile_fwenode(
+        // Serving window opens (`node_is_serving = true`): `reconcile_fwenode` directly cancels
+        // the active Day-2 probe Job so it releases the GPU immediately!
+        let out_cancelled = reconcile_fwenode(
             &client,
             &cfg,
             "node-f",
@@ -3257,6 +3303,13 @@ mod tests {
             t_day2 + jiff::SignedDuration::from_secs(5),
         )
         .await?;
+        assert_eq!(out_cancelled, NodeReconcileOutcome::Idle);
+        assert!(
+            server
+                .get_stored::<Job>(jobs_col, "fwe-probe-node-f")
+                .is_none(),
+            "active probe Job must be deleted when node enters Serving"
+        );
         // Serving window closes 30s later: Day-2 re-probe runs immediately!
         let out_after_window = reconcile_fwenode(
             &client,
@@ -3295,6 +3348,28 @@ mod tests {
                 "node-f",
                 false,
                 t_day2 + jiff::SignedDuration::from_secs(40)
+            )
+            .await
+            .is_err()
+        );
+
+        // Unmarked foreign Job (no operator labels, annotations, or ownerReferences) is also refused:
+        let unmarked_foreign = Job {
+            metadata: ObjectMeta {
+                name: Some("fwe-probe-node-f".to_string()),
+                namespace: Some("fwe-system".to_string()),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        server.seed(jobs_col, &unmarked_foreign)?;
+        assert!(
+            reconcile_fwenode(
+                &client,
+                &cfg,
+                "node-f",
+                false,
+                t_day2 + jiff::SignedDuration::from_secs(45)
             )
             .await
             .is_err()
