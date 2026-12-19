@@ -15,7 +15,7 @@ The operator never writes back to Git and never edits user-authored `spec` field
 
 All crates forbid `unsafe` code at compile time (`unsafe_code = "forbid"`).
 
-- [`crates/fwe-place`](crates/fwe-place): Pure routed-expert `.set` coordinate parser and formatter (`ExpertKey`, `format_set`, `parse_set`). Carries zero Kubernetes or network I/O dependencies.
+- [`crates/fwe-place`](crates/fwe-place): Pure routed-expert placement planner (`f53place` port calling `fwe_core::expert_bank` for bank slot arithmetic) and `.set` / `.idx` / `plan.json` encoders. Carries zero Kubernetes, filesystem, or network I/O dependencies.
 - [`crates/fwe-operator-api`](crates/fwe-operator-api): Custom Resource Definition types (`FweModel`, `FweServing`, `FweExpertPlacement`, `FweNode`) under API group `fwe.xerootg.github.io/v1alpha1`, OpenAPI v3 schema emission, and the `crdgen` binary writing [`deploy/crds/`](deploy/crds). Depends only on `kube`'s `derive` surface with no HTTP client, TLS stack, or controller runtime.
 - [`crates/fwe-operator`](crates/fwe-operator): The `fwe-operator` CLI binary (`fwe-operator crds`) and Kubernetes runtime boundary crate.
 

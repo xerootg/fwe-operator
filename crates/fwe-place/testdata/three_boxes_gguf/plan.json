@@ -1,0 +1,102 @@
+{
+ "bank_mib": 0.02252197265625,
+ "overlap_mib": 0.0,
+ "decode_selections": 9586,
+ "layers": [
+  3,
+  4,
+  5,
+  6
+ ],
+ "bank_layers": [
+  3,
+  4,
+  5,
+  6
+ ],
+ "groups": [
+  {
+   "layers": [
+    3,
+    4
+   ],
+   "types": [
+    17,
+    17,
+    18
+   ],
+   "record_bytes": 1476,
+   "slots": 1,
+   "of": 12
+  },
+  {
+   "layers": [
+    5
+   ],
+   "types": [
+    18,
+    18,
+    23
+   ],
+   "record_bytes": 1992,
+   "slots": 0,
+   "of": 6
+  },
+  {
+   "layers": [
+    6
+   ],
+   "types": [
+    17,
+    17,
+    23
+   ],
+   "record_bytes": 1704,
+   "slots": 0,
+   "of": 6
+  }
+ ],
+ "boxes": {
+  "box-a": {
+   "budget_bytes": 5976,
+   "records": 3,
+   "bytes": 5400,
+   "unserved_combos": [],
+   "outside_bank": 3,
+   "bank_overlap": 0,
+   "decode_share": 0.21938243271437513
+  },
+  "box-b": {
+   "budget_bytes": 5904,
+   "records": 3,
+   "bytes": 4884,
+   "unserved_combos": [],
+   "outside_bank": 3,
+   "bank_overlap": 0,
+   "decode_share": 0.21061965366158983
+  },
+  "box-c": {
+   "budget_bytes": 8856,
+   "records": 6,
+   "bytes": 8856,
+   "unserved_combos": [],
+   "outside_bank": 6,
+   "bank_overlap": 0,
+   "decode_share": 0.2743584393907782
+  }
+ },
+ "coverage": {
+  "bank": 0.07583976632589193,
+  "boxes": {
+   "box-a": 0.21938243271437513,
+   "box-b": 0.21061965366158983,
+   "box-c": 0.2743584393907782
+  },
+  "nvme": 0.21979970790736492
+ },
+ "nvme_if_box_down": {
+  "box-a": 0.43918214062174005,
+  "box-b": 0.4304193615689548,
+  "box-c": 0.4941581472981431
+ }
+}

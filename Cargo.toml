@@ -27,6 +27,7 @@ unimplemented = "deny"
 dbg_macro = "deny"
 
 [workspace.dependencies]
+fwe-core = { git = "https://github.com/xerootg/fwe-engine", rev = "15c475c6b29f524afa478028cc6b02b4c79e66e8" }
 fwe-place = { path = "crates/fwe-place" }
 fwe-operator-api = { path = "crates/fwe-operator-api" }
 fwe-operator = { path = "crates/fwe-operator" }
