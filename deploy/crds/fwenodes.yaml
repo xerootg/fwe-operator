@@ -169,8 +169,8 @@ spec:
                     type: integer
                   vramBytes:
                     description: >-
-                      Device VRAM pool (or BIOS GPU carve-out on unified APUs) in bytes; absent on
-                      shared-memory Intel `xe` iGPUs.
+                      Device VRAM pool (or BIOS GPU carve-out on unified AMD APUs) in bytes; absent
+                      on shared-memory Intel `xe` iGPUs and unified-memory NVIDIA GPUs.
                     format: uint64
                     minimum: 0.0
                     nullable: true

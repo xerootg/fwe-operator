@@ -476,10 +476,10 @@ fn validate_and_normalize_probe_report(
             }
         }
         (GpuVendor::Nvidia, GpuDriver::Nvidia) => {
-            if report.vram_bytes.unwrap_or(0) == 0 || report.gtt_bytes.is_some() {
+            if report.vram_bytes == Some(0) || report.gtt_bytes.is_some() {
                 return Err(NodeProbeError::InvalidDriverPayload {
                     driver: report.driver,
-                    detail: "NVIDIA NVML probe requires non-zero vram_bytes and no gtt_bytes"
+                    detail: "NVIDIA NVML probe requires positive vram_bytes (or null on unified-memory UMA) and no gtt_bytes"
                         .to_string(),
                 });
             }
@@ -543,8 +543,9 @@ pub struct NvmlDeviceSnapshot {
     pub pci_id: String,
     /// NVML product name.
     pub name: String,
-    /// Total device memory reported by `nvmlDeviceGetMemoryInfo` in bytes.
-    pub memory_total_bytes: u64,
+    /// Total device memory reported by `nvmlDeviceGetMemoryInfo` in bytes (`None` on unified-memory UMA where NVML returns `NotSupported`).
+    #[serde(default)]
+    pub memory_total_bytes: Option<u64>,
     /// Optional NVIDIA kernel driver version string.
     #[serde(default)]
     pub driver_version: Option<String>,
@@ -690,10 +691,10 @@ pub fn status_from_raw_host_probe(
         if v_prefix != "10de" {
             return Err(NodeProbeError::InvalidPciId(nvml.pci_id.clone()));
         }
-        if nvml.memory_total_bytes == 0 || nvml.name.trim().is_empty() {
+        if nvml.memory_total_bytes == Some(0) || nvml.name.trim().is_empty() {
             return Err(NodeProbeError::InvalidDriverPayload {
                 driver: GpuDriver::Nvidia,
-                detail: "NVML device name and memory_total_bytes must be non-empty/non-zero"
+                detail: "NVML device name must be non-empty and memory_total_bytes cannot be zero"
                     .to_string(),
             });
         }
@@ -708,7 +709,7 @@ pub fn status_from_raw_host_probe(
             }),
             memory: Some(NodeMemoryInfo {
                 system_bytes,
-                vram_bytes: Some(nvml.memory_total_bytes),
+                vram_bytes: nvml.memory_total_bytes,
                 gtt_bytes: None,
                 page_size: Some(raw.page_size_bytes),
             }),
@@ -1157,20 +1158,30 @@ fn is_system_node_taint_key(key: &str) -> bool {
 
 fn cluster_node_is_schedulable_for_probe(cluster_node: Option<&Node>) -> bool {
     let Some(node) = cluster_node else {
-        return true;
-    };
-    let Some(spec) = node.spec.as_ref() else {
-        return true;
-    };
-    if spec.unschedulable == Some(true) {
         return false;
+    };
+    if let Some(spec) = node.spec.as_ref() {
+        if spec.unschedulable == Some(true) {
+            return false;
+        }
+        if let Some(taints) = spec.taints.as_ref()
+            && taints.iter().any(|t| {
+                is_system_node_taint_key(&t.key)
+                    && matches!(t.effect.as_str(), "NoSchedule" | "NoExecute")
+            })
+        {
+            return false;
+        }
     }
-    if let Some(taints) = spec.taints.as_ref()
-        && taints.iter().any(|t| {
-            is_system_node_taint_key(&t.key)
-                && matches!(t.effect.as_str(), "NoSchedule" | "NoExecute")
-        })
-    {
+    let has_device_plugin_capacity = [
+        "nvidia.com/gpu",
+        "amd.com/gpu",
+        "gpu.intel.com/i915",
+        "gpu.intel.com/xe",
+    ]
+    .iter()
+    .any(|res| node_has_gpu_hardware_capacity(node, res));
+    if has_device_plugin_capacity && detect_advertised_device_resource(node, None).is_none() {
         return false;
     }
     true
@@ -1259,7 +1270,7 @@ pub fn build_node_probe_job(
     let mut annotations = BTreeMap::new();
     annotations.insert(format!("{API_GROUP}/node-name"), node_name.clone());
 
-    let hostname_matches = cluster_node.is_none_or(|n| {
+    let hostname_matches = cluster_node.is_some_and(|n| {
         n.metadata
             .labels
             .as_ref()
@@ -3175,6 +3186,8 @@ mod tests {
         );
 
         // Dangling `ProbeInProgress` with no Job present and `node_is_serving = true` resets cleanly.
+        let k8s_node_e = make_k8s_node("node-e", "amd64", &[], "64Gi", Some(("amd.com/gpu", "1")));
+        server.seed("/api/v1/nodes", &k8s_node_e)?;
         let mut fn_e = super::new_fwe_node("node-e");
         fn_e.spec = FweNodeSpec { probe: true };
         server.seed(&fwenodes_col, &fn_e)?;
@@ -3291,6 +3304,8 @@ mod tests {
         let cfg = NodeReconcileConfig::new("fwe-system", "ghcr.io/xerootg/fwe-engine:test");
         let t0: Timestamp = "2026-12-19T00:00:00Z".parse()?;
 
+        let k8s_node_f = make_k8s_node("node-f", "amd64", &[], "64Gi", Some(("amd.com/gpu", "1")));
+        server.seed("/api/v1/nodes", &k8s_node_f)?;
         let mut fn_f = super::new_fwe_node("node-f");
         fn_f.spec = FweNodeSpec { probe: true };
         server.seed(&fwenodes_col, &fn_f)?;
@@ -3564,6 +3579,55 @@ mod tests {
             NodeReconcileOutcome::Idle,
             "cordoned node must not schedule a doomed Pending probe Job"
         );
+
+        // 8. Missing `v1/Node` and zero-allocatable (`capacity=1, allocatable=0`) GPU nodes skip
+        // probe Job creation, and unified-memory NVIDIA (`vram_bytes: null`) parses cleanly while
+        // `vram_bytes: 0` is rejected:
+        let mut fn_prejoin = super::new_fwe_node("node-prejoin");
+        fn_prejoin.spec = FweNodeSpec { probe: true };
+        server.seed(&fwenodes_col, &fn_prejoin)?;
+        assert_eq!(
+            reconcile_fwenode(&client, &cfg, "node-prejoin", false, t0).await?,
+            NodeReconcileOutcome::Idle,
+            "pre-join FweNode without v1/Node must wait until Node registers"
+        );
+
+        let mut node_zero_alloc = make_k8s_node(
+            "node-zero-alloc",
+            "arm64",
+            &[],
+            "128Gi",
+            Some(("nvidia.com/gpu", "1")),
+        );
+        if let Some(st) = node_zero_alloc.status.as_mut()
+            && let Some(alloc) = st.allocatable.as_mut()
+        {
+            alloc.insert("nvidia.com/gpu".to_string(), Quantity("0".to_string()));
+        }
+        server.seed("/api/v1/nodes", &node_zero_alloc)?;
+        let mut fn_zero_alloc = super::new_fwe_node("node-zero-alloc");
+        fn_zero_alloc.spec = FweNodeSpec { probe: true };
+        server.seed(&fwenodes_col, &fn_zero_alloc)?;
+        assert_eq!(
+            reconcile_fwenode(&client, &cfg, "node-zero-alloc", false, t0).await?,
+            NodeReconcileOutcome::Idle,
+            "device-plugin node with capacity>0 and allocatable=0 must wait for allocatable GPU"
+        );
+
+        let uma_nvidia = r#"{
+            "arch": "arm64", "vendor": "nvidia", "driver": "nvidia",
+            "pci_id": "10de:2e12", "device_name": "NVIDIA Unified UMA", "order_id": "cuda-mmvq-fourwarp-fastmath@028082ef8",
+            "system_memory_bytes": 137438953472, "vram_bytes": null, "gtt_bytes": null, "page_size_bytes": 4096
+        }"#;
+        let uma_report = parse_probe_report_json(uma_nvidia)?;
+        assert_eq!(uma_report.vram_bytes, None);
+
+        let zero_vram_nvidia = r#"{
+            "arch": "arm64", "vendor": "nvidia", "driver": "nvidia",
+            "pci_id": "10de:2e12", "device_name": "NVIDIA Unified UMA", "order_id": "cuda-mmvq-fourwarp-fastmath@028082ef8",
+            "system_memory_bytes": 137438953472, "vram_bytes": 0, "gtt_bytes": null, "page_size_bytes": 4096
+        }"#;
+        assert!(parse_probe_report_json(zero_vram_nvidia).is_err());
         Ok(())
     }
 }

@@ -239,7 +239,7 @@ pub struct NodeDeviceInfo {
 pub struct NodeMemoryInfo {
     /// Total OS-visible host RAM in bytes (`/proc/meminfo` `MemTotal` or Node capacity).
     pub system_bytes: u64,
-    /// Device VRAM pool (or BIOS GPU carve-out on unified APUs) in bytes; absent on shared-memory Intel `xe` iGPUs.
+    /// Device VRAM pool (or BIOS GPU carve-out on unified AMD APUs) in bytes; absent on shared-memory Intel `xe` iGPUs and unified-memory NVIDIA GPUs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vram_bytes: Option<u64>,
     /// AMD `mem_info_gtt_total` GTT aperture in bytes; absent on `xe` and `nvidia`.
