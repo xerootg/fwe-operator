@@ -2918,8 +2918,8 @@ mod tests {
             .iter()
             .map(|n| ModelNodeRootSpec {
                 node: (*n).to_string(),
-                host_path: "/srv/models/glm-5-3-flash/q2".to_string(),
-                store_host_path: Some("/srv/models/glm-5-3-flash/store".to_string()),
+                host_path: "/var/lib/fwe/models/glm-q2".to_string(),
+                store_host_path: Some("/var/lib/fwe/store".to_string()),
                 snapshot_host_path: None,
             })
             .collect();
@@ -2939,12 +2939,12 @@ mod tests {
                     },
                 ],
                 store: Some(ModelStoreSpec {
-                    path: "glm53flash-q2.k3xs".to_string(),
+                    path: "experts-q2.k3xs".to_string(),
                     format: StoreFormat::K3xsV1,
                     sha256: SHA_STORE.to_string(),
                 }),
                 snapshot: Some(ModelSnapshotSpec {
-                    path: "glm53flash-q2.k3sn".to_string(),
+                    path: "experts-q2.k3sn".to_string(),
                     optional: true,
                 }),
                 roots,
@@ -2997,13 +2997,13 @@ mod tests {
                 },
             ],
             store: Some(ModelFileMemo {
-                path: "glm53flash-q2.k3xs".to_string(),
+                path: "experts-q2.k3xs".to_string(),
                 sha256: SHA_STORE.to_string(),
                 size_bytes: 89_128_960_000,
                 mtime_unix: 1_766_140_000,
             }),
             snapshot: Some(ModelSnapshotStatus {
-                path: "glm53flash-q2.k3sn".to_string(),
+                path: "experts-q2.k3sn".to_string(),
                 present: false,
                 sha256: None,
                 size_bytes: None,
@@ -3087,11 +3087,11 @@ mod tests {
         assert!(validate_relative_artifact_path("/abs.gguf").is_err());
         assert!(validate_relative_artifact_path("bad'quote.gguf").is_err());
 
-        assert!(validate_absolute_host_path("/srv/models/glm").is_ok());
+        assert!(validate_absolute_host_path("/var/lib/fwe/models/glm-q2").is_ok());
         assert!(validate_absolute_host_path("/").is_err());
         assert!(validate_absolute_host_path("relative/dir").is_err());
-        assert!(validate_absolute_host_path("/srv/models/../etc").is_err());
-        assert!(validate_absolute_host_path("/srv/models/trailing/").is_err());
+        assert!(validate_absolute_host_path("/var/lib/fwe/../etc").is_err());
+        assert!(validate_absolute_host_path("/var/lib/fwe/trailing/").is_err());
 
         assert_eq!(
             normalize_sha256("ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789")?,
@@ -3212,8 +3212,8 @@ mod tests {
                 }),
                 roots: vec![ModelNodeRootSpec {
                     node: "node-a".to_string(),
-                    host_path: "/srv/models".to_string(),
-                    store_host_path: Some("/srv/store".to_string()),
+                    host_path: "/var/lib/fwe/models".to_string(),
+                    store_host_path: Some("/var/lib/fwe/store".to_string()),
                     snapshot_host_path: None,
                 }],
             },
@@ -3651,7 +3651,7 @@ mod tests {
         let job_b = verify_job_name("glm-drift", "node-b");
         assert_eq!(out_sched.scheduled_jobs, vec![job_a.clone(), job_b.clone()]);
 
-        // Complete `job_a` (built for old `/srv/models/glm-5-3-flash/q2`), then change `hostPath`
+        // Complete `job_a` (built for old `/var/lib/fwe/models/glm-q2`), then change `hostPath`
         // and drop `node-b` before reconciling:
         server.complete_job_with_log(
             "inference",
@@ -3662,7 +3662,7 @@ mod tests {
             .get_stored(&models_col, "glm-drift")
             .ok_or("missing FweModel")?;
         model_drifted.spec.roots.truncate(1);
-        model_drifted.spec.roots[0].host_path = "/srv/models/glm-5-3-flash/q2-v2".to_string();
+        model_drifted.spec.roots[0].host_path = "/var/lib/fwe/models/glm-q2-v2".to_string();
         model_drifted.metadata.generation = Some(3);
         server.seed(&models_col, &model_drifted)?;
 
@@ -3969,7 +3969,7 @@ mod tests {
                 .as_ref()
                 .is_some_and(|s| s.nodes[0].verified)
         );
-        blocker_done.spec.roots[0].host_path = "/srv/models/glm-5-3-flash/new-dir".to_string();
+        blocker_done.spec.roots[0].host_path = "/var/lib/fwe/models/new-dir".to_string();
         blocker_done.metadata.generation = Some(2);
         server.seed(&models_col, &blocker_done)?;
 

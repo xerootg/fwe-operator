@@ -12,17 +12,17 @@ spec:
     - path: mmproj-BF16.gguf
       sha256: "89abcdef0123456789abcdef0123456789abcdef0123456789abcdef01234567"
   store:
-    path: glm53flash-q4.k3xs
+    path: experts-q4.k3xs
     format: k3xs-v1
     sha256: "333333333333333333333333333333333333333333333333333333333333333b"
   snapshot:
-    path: glm53flash-q4.k3sn
+    path: experts-q4.k3sn
     optional: true
   roots:
     - node: node-sm90
-      hostPath: /srv/glm-5.3-flash/q4
-      storeHostPath: /srv/glm-5.3-flash/store-q4
-      snapshotHostPath: /srv/glm-5.3-flash/snapshot-q4
+      hostPath: /var/lib/fwe/models/glm-q4
+      storeHostPath: /var/lib/fwe/store-q4
+      snapshotHostPath: /var/lib/fwe/snapshot-q4
 ---
 apiVersion: fwe.xerootg.github.io/v1alpha1
 kind: FweNode
@@ -54,13 +54,13 @@ metadata:
 spec:
   phase: Canary
   router:
-    configMap: glm-router
+    configMap: inference-router
     backendOrder:
       - sm90
       - sm121
   clients:
-    classesSecret: glm53-client-classes
-    apiKeySecret: glm-api-key
+    classesSecret: client-classes
+    apiKeySecret: serving-api-key
   backends:
     - name: sm90
       node: node-sm90
@@ -83,7 +83,7 @@ spec:
         secondChance: 3
       promptCacheRamMiB: 65536
       promptCacheDisk:
-        hostPath: /srv/glm-5.3-flash/prompt-cache
+        hostPath: /var/lib/fwe/prompt-cache
         maxMiB: 409600
         minFreePct: 20
         queue: 1

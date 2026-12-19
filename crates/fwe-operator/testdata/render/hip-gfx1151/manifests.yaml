@@ -11,7 +11,7 @@ spec:
       sha256: 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
   roots:
     - node: node-gfx1151
-      hostPath: /srv/glm-5.3-flash/q2
+      hostPath: /var/lib/fwe/models/glm-q2
 ---
 apiVersion: fwe.xerootg.github.io/v1alpha1
 kind: FweNode
@@ -43,8 +43,8 @@ metadata:
 spec:
   phase: Canary
   clients:
-    classesSecret: glm53-client-classes
-    apiKeySecret: glm-api-key
+    classesSecret: client-classes
+    apiKeySecret: serving-api-key
   backends:
     - name: gfx1151
       node: node-gfx1151

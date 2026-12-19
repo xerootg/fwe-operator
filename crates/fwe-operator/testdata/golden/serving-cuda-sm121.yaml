@@ -125,9 +125,9 @@ spec:
         - --slot-reserve
         - "1"
         - --expert-store
-        - /store/glm53flash-q2.k3xs
+        - /store/experts-q2.k3xs
         - --expert-snapshot
-        - /snapshot/glm53flash-q2.k3sn
+        - /snapshot/experts-q2.k3sn
         - --expert-bank-mib
         - "60000"
         - --expert-reserve-mib
@@ -161,8 +161,8 @@ spec:
         - name: FWE_API_KEY
           valueFrom:
             secretKeyRef:
-              key: LLAMA_API_KEY
-              name: glm-api-key
+              key: api-key
+              name: serving-api-key
               optional: false
         image: >-
           ghcr.io/xerootg/fwe-engine@sha256:1111111111111111111111111111111111111111111111111111111111111111
@@ -232,11 +232,11 @@ spec:
         value: present
       volumes:
       - hostPath:
-          path: /srv/glm-5.3-flash/q2
+          path: /var/lib/fwe/models/glm-q2
           type: Directory
         name: models
       - hostPath:
-          path: /srv/glm-5.3-flash/store
+          path: /var/lib/fwe/store
           type: Directory
         name: store
       - name: placement
@@ -261,11 +261,11 @@ spec:
           optional: false
         name: remote-config
       - hostPath:
-          path: /srv/glm-5.3-flash/snapshot
+          path: /var/lib/fwe/snapshot
           type: DirectoryOrCreate
         name: snapshot
       - hostPath:
-          path: /srv/glm-5.3-flash/prompt-cache
+          path: /var/lib/fwe/prompt-cache
           type: DirectoryOrCreate
         name: prompt-cache
       - name: client-classes
@@ -275,4 +275,4 @@ spec:
           - key: classes.txt
             path: classes.txt
           optional: false
-          secretName: glm53-client-classes
+          secretName: client-classes

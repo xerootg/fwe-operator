@@ -414,8 +414,8 @@ spec:
                     type: string
                   apiKeySecretKey:
                     description: >-
-                      Optional `.data` key inside `apiKeySecret` (defaults to `"LLAMA_API_KEY"` when
-                      empty or omitted).
+                      Optional `.data` key inside `apiKeySecret` (defaults to `"api-key"` when empty
+                      or omitted).
                     type: string
                   classesSecret:
                     description: Optional `Secret` mounted read-only (`0400`) at `/client-classes/classes.txt`.

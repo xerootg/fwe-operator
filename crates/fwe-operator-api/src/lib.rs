@@ -218,7 +218,7 @@ pub struct ServingClientsSpec {
     /// Optional `Secret` providing the server bearer API key via `secretKeyRef`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub api_key_secret: Option<String>,
-    /// Optional `.data` key inside `apiKeySecret` (defaults to `"LLAMA_API_KEY"` when empty or omitted).
+    /// Optional `.data` key inside `apiKeySecret` (defaults to `"api-key"` when empty or omitted).
     #[serde(
         default = "default_classes_secret_key",
         skip_serializing_if = "is_empty_str"
@@ -1462,15 +1462,15 @@ spec:
     - path: GLM-5.3-Flash-UD-Q2_K_XL-00001-of-00002.gguf
       sha256: 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
   store:
-    path: glm53flash-q2.k3xs
+    path: experts-q2.k3xs
     format: k3xs-v1
     sha256: fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210
   snapshot:
-    path: glm53flash-q2.k3sn
+    path: experts-q2.k3sn
   roots:
     - node: node-a
-      hostPath: /srv/models/glm-q2
-      storeHostPath: /srv/models/store
+      hostPath: /var/lib/fwe/models/glm-q2
+      storeHostPath: /var/lib/fwe/store
 "#
         );
         let mut model: FweModel = serde_saphyr::from_str(&yaml)?;
@@ -1487,7 +1487,7 @@ spec:
         assert_eq!(
             model.spec.store,
             Some(ModelStoreSpec {
-                path: "glm53flash-q2.k3xs".to_string(),
+                path: "experts-q2.k3xs".to_string(),
                 format: StoreFormat::K3xsV1,
                 sha256: "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210"
                     .to_string(),
@@ -1496,7 +1496,7 @@ spec:
         assert_eq!(
             model.spec.snapshot,
             Some(ModelSnapshotSpec {
-                path: "glm53flash-q2.k3sn".to_string(),
+                path: "experts-q2.k3sn".to_string(),
                 optional: true,
             })
         );
@@ -1504,8 +1504,8 @@ spec:
             model.spec.roots,
             vec![ModelNodeRootSpec {
                 node: "node-a".to_string(),
-                host_path: "/srv/models/glm-q2".to_string(),
-                store_host_path: Some("/srv/models/store".to_string()),
+                host_path: "/var/lib/fwe/models/glm-q2".to_string(),
+                store_host_path: Some("/var/lib/fwe/store".to_string()),
                 snapshot_host_path: None,
             }]
         );
@@ -1514,8 +1514,8 @@ spec:
             nodes: vec![ModelNodeVerificationStatus {
                 node: "node-a".to_string(),
                 verified: true,
-                host_path: Some("/srv/models/glm-q2".to_string()),
-                store_host_path: Some("/srv/models/store".to_string()),
+                host_path: Some("/var/lib/fwe/models/glm-q2".to_string()),
+                store_host_path: Some("/var/lib/fwe/store".to_string()),
                 snapshot_host_path: None,
                 verified_at: Some("2026-12-19T12:00:00Z".to_string()),
                 store_verify: Some(
@@ -1532,14 +1532,14 @@ spec:
                     mtime_unix: 1_766_145_600,
                 }],
                 store: Some(ModelFileMemo {
-                    path: "glm53flash-q2.k3xs".to_string(),
+                    path: "experts-q2.k3xs".to_string(),
                     sha256: "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210"
                         .to_string(),
                     size_bytes: 90_000_000_000,
                     mtime_unix: 1_766_145_600,
                 }),
                 snapshot: Some(ModelSnapshotStatus {
-                    path: "glm53flash-q2.k3sn".to_string(),
+                    path: "experts-q2.k3sn".to_string(),
                     present: false,
                     sha256: None,
                     size_bytes: None,
@@ -1749,13 +1749,13 @@ metadata:
 spec:
   phase: Canary
   router:
-    configMap: glm-router
+    configMap: inference-router
     backendOrder:
       - backend-b
       - backend-a
   clients:
-    classesSecret: glm53-client-classes
-    apiKeySecret: glm-api-key
+    classesSecret: client-classes
+    apiKeySecret: serving-api-key
   backends:
     - name: backend-a
       node: node-a
