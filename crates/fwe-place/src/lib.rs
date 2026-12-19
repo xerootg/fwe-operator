@@ -12,14 +12,14 @@ use fwe_core::expert_bank::BankError;
 use thiserror::Error;
 
 pub use model::{
-    GgufLayersReport, PartSource, RoutedLayer, ggml_expert_type_block, layers_from_gguf_shards,
-    layers_from_k3xs_json, pad_to, slice_bytes,
+    GgufLayersReport, PartSource, RoutedLayer, SliceBytesError, ggml_expert_type_block,
+    layers_from_gguf_shards, layers_from_k3xs_json, pad_to, slice_bytes,
 };
 pub use planner::{
     AssignedBox, CoverageSummary, DEFAULT_BANK_ALIGN_BYTES, F53Q_COMBOS, GIB, GroupKey, MIB,
     PlacementInput, PlacementPlan, PlanBoxSummary, PlanGroupSummary, PredictedBank, RemoteBoxSpec,
-    RoutingRank, assign, bank_slots, coverage, group_layers, make_plan, overlap_tail, predict_bank,
-    read_routing_csvs,
+    RoutingRank, assign, bank_slots, coverage, div_u128_to_f64, format_python_float, group_layers,
+    make_plan, overlap_tail, predict_bank, read_routing_csvs,
 };
 
 /// Errors returned by routed-expert placement parsing and planning.
@@ -160,8 +160,9 @@ mod tests {
 
     use super::{
         DEFAULT_BANK_ALIGN_BYTES, ExpertKey, MIB, PartSource, PlaceError, PlacementInput,
-        RemoteBoxSpec, RoutedLayer, RoutingRank, assign, bank_slots, format_set, group_layers,
-        layers_from_gguf_shards, layers_from_k3xs_json, make_plan, parse_set, read_routing_csvs,
+        RemoteBoxSpec, RoutedLayer, RoutingRank, SliceBytesError, assign, bank_slots,
+        div_u128_to_f64, format_python_float, format_set, group_layers, layers_from_gguf_shards,
+        layers_from_k3xs_json, make_plan, overlap_tail, parse_set, read_routing_csvs, slice_bytes,
     };
 
     const SHARD_1: &[u8] = include_bytes!("../testdata/m-00001-of-00002.gguf");
@@ -386,7 +387,15 @@ mod tests {
         let rec3 = layers[&3].record_bytes();
         let only: BTreeSet<u32> = [3, 4].into_iter().collect();
         let boxes = vec![RemoteBoxSpec::new("a", 1 << 30, None)?];
-        let input = PlacementInput::new(layers, counts, Some(&only), 4 * rec3 * 4, 4096, 0, boxes)?;
+        let input = PlacementInput::new(
+            layers.clone(),
+            counts.clone(),
+            Some(&only),
+            4 * rec3 * 4,
+            4096,
+            0,
+            boxes.clone(),
+        )?;
         let plan = make_plan(&input)?;
 
         assert_eq!(
@@ -396,6 +405,23 @@ mod tests {
         assert_eq!(
             plan.assigned_boxes()[0].set_text(),
             include_str!("../testdata/subset_decode_plus_prompt/a.set")
+        );
+
+        // Empty `only_layers` set behaves identically to `None`, matching Python `if only else True`.
+        let empty_only = BTreeSet::new();
+        let input_empty = PlacementInput::new(
+            layers.clone(),
+            counts.clone(),
+            Some(&empty_only),
+            4 * rec3 * 4,
+            4096,
+            0,
+            boxes.clone(),
+        )?;
+        let input_none = PlacementInput::new(layers, counts, None, 4 * rec3 * 4, 4096, 0, boxes)?;
+        assert_eq!(
+            make_plan(&input_empty)?.to_plan_json()?,
+            make_plan(&input_none)?.to_plan_json()?
         );
         Ok(())
     }
@@ -462,7 +488,8 @@ mod tests {
     }
 
     #[test]
-    fn gguf_reader_reports_unsized_layers_and_computes_expert_spans() -> Result<(), PlaceError> {
+    fn gguf_reader_handles_unsized_layers_large_strings_alignment_types_and_bad_names()
+    -> Result<(), PlaceError> {
         let report = layers_from_gguf_shards(&[SHARD_1, SHARD_2])?;
         assert!(report.skipped().is_empty());
         let lay3 = &report.layers()[&3];
@@ -470,12 +497,41 @@ mod tests {
         assert_eq!(spans[0].2 + spans[1].2 + spans[2].2, lay3.record_bytes());
         assert!(lay3.expert_spans(6).is_err());
 
-        // Synthetic GGUF v3 with one layer of unknown ggml type 99: skipped, not fatal.
+        assert_eq!(
+            slice_bytes(99, 256, 1),
+            Err(SliceBytesError::UnsupportedGgmlType(99))
+        );
+        assert_eq!(
+            slice_bytes(17, 100, 1),
+            Err(SliceBytesError::UnalignedRowElements(100))
+        );
+        assert_eq!(
+            slice_bytes(17, 256, u64::MAX),
+            Err(SliceBytesError::ArithmeticOverflow)
+        );
+
+        // Synthetic GGUF v3 with a >1 MiB discarded metadata string, INT32 general.alignment=64,
+        // and one layer of unknown ggml type 99: skipped, not fatal.
         let mut odd = Vec::new();
         odd.extend_from_slice(b"GGUF");
         odd.extend_from_slice(&3_u32.to_le_bytes());
         odd.extend_from_slice(&3_u64.to_le_bytes());
-        odd.extend_from_slice(&0_u64.to_le_bytes());
+        odd.extend_from_slice(&2_u64.to_le_bytes());
+        // KV 1: huge 1.5 MiB string skipped without rejecting
+        let big_key = b"tokenizer.huggingface.json";
+        odd.extend_from_slice(&(big_key.len() as u64).to_le_bytes());
+        odd.extend_from_slice(big_key);
+        odd.extend_from_slice(&8_u32.to_le_bytes());
+        let big_len = 1_572_864_usize;
+        odd.extend_from_slice(&(big_len as u64).to_le_bytes());
+        odd.resize(odd.len() + big_len, b'x');
+        // KV 2: INT32 general.alignment = 64
+        let align_key = b"general.alignment";
+        odd.extend_from_slice(&(align_key.len() as u64).to_le_bytes());
+        odd.extend_from_slice(align_key);
+        odd.extend_from_slice(&5_u32.to_le_bytes());
+        odd.extend_from_slice(&64_i32.to_le_bytes());
+
         for part in ["gate", "up", "down"] {
             let name = format!("blk.9.ffn_{part}_exps.weight");
             odd.extend_from_slice(&(name.len() as u64).to_le_bytes());
@@ -491,7 +547,85 @@ mod tests {
         assert!(odd_report.layers().is_empty());
         assert_eq!(odd_report.skipped().len(), 1);
         assert_eq!(odd_report.skipped()[0].0, 9);
-        assert!(odd_report.skipped()[0].1.contains("ggml type 99"));
+
+        // Malformed `blk.foo.ffn_gate_exps.weight` returns an error like Python's int(split[1]).
+        let mut bad_gate = Vec::new();
+        bad_gate.extend_from_slice(b"GGUF");
+        bad_gate.extend_from_slice(&3_u32.to_le_bytes());
+        bad_gate.extend_from_slice(&1_u64.to_le_bytes());
+        bad_gate.extend_from_slice(&0_u64.to_le_bytes());
+        let bad_name = b"blk.foo.ffn_gate_exps.weight";
+        bad_gate.extend_from_slice(&(bad_name.len() as u64).to_le_bytes());
+        bad_gate.extend_from_slice(bad_name);
+        bad_gate.extend_from_slice(&1_u32.to_le_bytes());
+        bad_gate.extend_from_slice(&256_u64.to_le_bytes());
+        bad_gate.extend_from_slice(&17_u32.to_le_bytes());
+        bad_gate.extend_from_slice(&0_u64.to_le_bytes());
+        assert!(matches!(
+            layers_from_gguf_shards(&[&bad_gate]),
+            Err(PlaceError::InvalidModel(_))
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn single_rounded_division_python_floats_ascii_escaping_and_assign_invariants()
+    -> Result<(), PlaceError> {
+        // Single-rounded u128 / u128 -> f64: numer = 3 * 2^58 - 49, denom = 3 * 2^35
+        // Double-rounding numer as f64 first gives 8_388_608.0; exact PyLong_TrueDivide gives < 8_388_608.0 (truncating to 8_388_607).
+        let numer: u128 = (3_u128 << 58) - 49;
+        let denom: u128 = 3_u128 << 35;
+        let q = div_u128_to_f64(numer, denom);
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let truncated = q as u64;
+        assert_eq!(truncated, 8_388_607);
+
+        // Python float formatting thresholds (-4 <= exp < 16 fixed-point, else e[+|-]dd).
+        assert_eq!(format_python_float(0.0)?, "0.0");
+        assert_eq!(format_python_float(78_000.0)?, "78000.0");
+        assert_eq!(format_python_float(1e-4)?, "0.0001");
+        assert_eq!(format_python_float(5e-5)?, "5e-05");
+        assert_eq!(format_python_float(6.103_515_625e-5)?, "6.103515625e-05");
+        assert_eq!(format_python_float(1e15)?, "1000000000000000.0");
+        assert_eq!(format_python_float(1e16)?, "1e+16");
+        assert_eq!(format_python_float(1.5e16)?, "1.5e+16");
+
+        // Empty group guard in bank_slots & overlap_tail.
+        let bad_group = vec![(([17, 17, 18], [10, 10, 10]), Vec::new())];
+        assert!(bank_slots(&bad_group, 4096, 4096).is_err());
+        let mut singleton_bank = BTreeSet::new();
+        singleton_bank.insert(ExpertKey::new(3, 0));
+        assert!(overlap_tail(&bad_group, &singleton_bank, &BTreeMap::new(), 4096).is_empty());
+
+        // Direct assign() deduplicates overlapping/duplicate tail entries and ignores out-of-range expert indices,
+        // and to_plan_json() escapes non-ASCII box names with \uXXXX (ensure_ascii=True) and formats <1e-4 floats.
+        let dummy = [PartSource::new(0, 0, 100); 3];
+        let mut layers = BTreeMap::new();
+        layers.insert(
+            3,
+            RoutedLayer::new(3, [17, 17, 18], [100, 100, 100], dummy, 2)?,
+        );
+        let mut counts = BTreeMap::new();
+        counts.insert(ExpertKey::new(3, 0), 19_999);
+        counts.insert(ExpertKey::new(3, 1), 1);
+        let boxes = vec![RemoteBoxSpec::new("box-\u{00e9}", 10_000, None)?];
+        let tail = [
+            ExpertKey::new(3, 0),
+            ExpertKey::new(3, 0),
+            ExpertKey::new(3, 99),
+        ];
+        let assigned = assign(&layers, &counts, &BTreeSet::new(), &boxes, &tail);
+        assert_eq!(
+            assigned[0].keys(),
+            &[ExpertKey::new(3, 0), ExpertKey::new(3, 1)]
+        );
+
+        let input = PlacementInput::new(layers, counts, None, 64, 64, 0, boxes)?;
+        let plan = make_plan(&input)?;
+        let json = plan.to_plan_json()?;
+        assert!(json.contains("\"bank_mib\": 6.103515625e-05"));
+        assert!(json.contains("\"box-\\u00e9\""));
+        assert!(json.contains("5e-05"));
         Ok(())
     }
 }

@@ -3,10 +3,12 @@
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
+use std::io;
 
 use fwe_core::expert_bank::{BankError, BankGeometry, BankGroupLayout, Routing};
 use serde::Serialize;
 use serde::ser::{SerializeMap, Serializer};
+use serde_json::ser::PrettyFormatter;
 
 use crate::model::RoutedLayer;
 use crate::{ExpertKey, PlaceError, format_set};
@@ -32,6 +34,273 @@ pub const F53Q_COMBOS: [(u32, u32); 11] = [
     (17, 23),
     (18, 23),
 ];
+
+/// Single-rounded IEEE-754 round-to-nearest-even division `numer / denom` (`denom > 0`),
+/// matching CPython's `PyLong_TrueDivide` without intermediate 53-bit double-rounding.
+#[must_use]
+pub fn div_u128_to_f64(numer: u128, denom: u128) -> f64 {
+    if numer == 0 || denom == 0 {
+        return 0.0;
+    }
+    let bn = (128 - numer.leading_zeros()) as i32;
+    let bd = (128 - denom.leading_zeros()) as i32;
+    let mut e = bn - bd;
+    // Compare normalized significands to determine exact floor(log2(numer / denom)).
+    let norm_ge = if e >= 0 {
+        numer >= (denom << (e as u32))
+    } else {
+        (numer << ((-e) as u32)) >= denom
+    };
+    if !norm_ge {
+        e -= 1;
+    }
+    // We want floor((numer * 2^shift) / denom) in [2^53, 2^54), where bit 0 is the 0.5-ULP guard bit.
+    let shift = 53 - e;
+    let (q, sticky) = if shift <= 0 {
+        // Here e >= 53, so bd + (-shift) = bd + e - 53 <= bn - 53 <= 75 < 128; denom << (-shift) never overflows.
+        let d_shifted = denom << ((-shift) as u32);
+        (numer / d_shifted, !numer.is_multiple_of(d_shifted))
+    } else {
+        let lshift = shift as u32;
+        let s0 = lshift.min(numer.leading_zeros());
+        let cur = numer << s0;
+        let rem_shifts = lshift - s0;
+        let mut q_acc = cur / denom;
+        let mut r = cur % denom;
+        for _ in 0..rem_shifts {
+            let hi = (r >> 127) != 0;
+            r <<= 1;
+            if hi || r >= denom {
+                r = r.wrapping_sub(denom);
+                q_acc = (q_acc << 1) | 1;
+            } else {
+                q_acc <<= 1;
+            }
+        }
+        (q_acc, r != 0)
+    };
+
+    let guard = (q & 1) != 0;
+    let mut sig53 = (q >> 1) as u64;
+    let lsb = (sig53 & 1) != 0;
+    if guard && (sticky || lsb) {
+        sig53 += 1;
+    }
+    if sig53 == (1_u64 << 53) {
+        sig53 >>= 1;
+        e += 1;
+    }
+    let biased_exp = ((e + 1023) as u64) << 52;
+    f64::from_bits(biased_exp | (sig53 & ((1_u64 << 52) - 1)))
+}
+
+/// Formats a finite `f64` identically to CPython's `json.dump` (`dtoa` shortest round-trip
+/// with `.0` on integer fixed-point values, fixed-point for `-4 <= exp10 < 16`, and
+/// `[d][.frac]e[+|-]dd` scientific notation otherwise).
+pub fn format_python_float(val: f64) -> Result<String, PlaceError> {
+    if !val.is_finite() {
+        return Err(PlaceError::JsonSerialize(format!(
+            "non-finite float {val} cannot be serialized to strict JSON"
+        )));
+    }
+    if val == 0.0 {
+        return Ok(if val.is_sign_negative() {
+            "-0.0".to_string()
+        } else {
+            "0.0".to_string()
+        });
+    }
+    let raw = serde_json::to_string(&val).map_err(|e| PlaceError::JsonSerialize(e.to_string()))?;
+    let (neg, body) = match raw.strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => (false, raw.as_str()),
+    };
+    let (mant, exp_part) = match body.split_once(['e', 'E']) {
+        Some((m, e)) => (m, e.parse::<i32>().unwrap_or(0)),
+        None => (body, 0),
+    };
+
+    // Extract significant digits (stripping leading/trailing zeros) and base-10 scientific exponent.
+    let mut digits = String::with_capacity(mant.len());
+    let mut first_nonzero_pos: Option<i32> = None;
+    let mut dot_index: i32 = i32::try_from(mant.len()).unwrap_or(0);
+    let mut seen_digits: i32 = 0;
+    for ch in mant.chars() {
+        if ch == '.' {
+            dot_index = seen_digits;
+        } else if ch.is_ascii_digit() {
+            if first_nonzero_pos.is_none() && ch != '0' {
+                first_nonzero_pos = Some(seen_digits);
+            }
+            if first_nonzero_pos.is_some() {
+                digits.push(ch);
+            }
+            seen_digits += 1;
+        }
+    }
+    while digits.len() > 1 && digits.ends_with('0') {
+        digits.pop();
+    }
+    let first_nz = first_nonzero_pos.unwrap_or(0);
+    let exp10 = exp_part + (dot_index - 1 - first_nz);
+
+    let mut out = String::with_capacity(digits.len() + 8);
+    if neg {
+        out.push('-');
+    }
+    if (-4..16).contains(&exp10) {
+        let point_pos = exp10 + 1;
+        if point_pos <= 0 {
+            out.push_str("0.");
+            for _ in 0..(-point_pos) {
+                out.push('0');
+            }
+            out.push_str(&digits);
+        } else {
+            let pp = point_pos as usize;
+            if pp >= digits.len() {
+                out.push_str(&digits);
+                for _ in 0..(pp - digits.len()) {
+                    out.push('0');
+                }
+                out.push_str(".0");
+            } else {
+                out.push_str(&digits[..pp]);
+                out.push('.');
+                out.push_str(&digits[pp..]);
+            }
+        }
+    } else {
+        out.push_str(&digits[..1]);
+        if digits.len() > 1 {
+            out.push('.');
+            out.push_str(&digits[1..]);
+        }
+        if exp10 < 0 {
+            let _ = write!(out, "e-{:02}", -exp10);
+        } else {
+            let _ = write!(out, "e+{exp10:02}");
+        }
+    }
+    Ok(out)
+}
+
+struct PythonIndentFormatter<'a> {
+    inner: PrettyFormatter<'a>,
+}
+
+impl<'a> PythonIndentFormatter<'a> {
+    fn new() -> Self {
+        Self {
+            inner: PrettyFormatter::with_indent(b" "),
+        }
+    }
+}
+
+impl serde_json::ser::Formatter for PythonIndentFormatter<'_> {
+    fn write_f64<W>(&mut self, writer: &mut W, value: f64) -> io::Result<()>
+    where
+        W: ?Sized + io::Write,
+    {
+        let formatted = format_python_float(value)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
+        writer.write_all(formatted.as_bytes())
+    }
+
+    fn write_string_fragment<W>(&mut self, writer: &mut W, fragment: &str) -> io::Result<()>
+    where
+        W: ?Sized + io::Write,
+    {
+        // Match Python json.dump(..., ensure_ascii=True).
+        let mut ascii_start = 0;
+        for (idx, ch) in fragment.char_indices() {
+            if !ch.is_ascii() {
+                if ascii_start < idx {
+                    writer.write_all(&fragment.as_bytes()[ascii_start..idx])?;
+                }
+                let mut utf16_buf = [0_u16; 2];
+                for unit in ch.encode_utf16(&mut utf16_buf) {
+                    write!(writer, "\\u{unit:04x}")?;
+                }
+                ascii_start = idx + ch.len_utf8();
+            }
+        }
+        if ascii_start < fragment.len() {
+            writer.write_all(&fragment.as_bytes()[ascii_start..])?;
+        }
+        Ok(())
+    }
+
+    fn begin_array<W>(&mut self, writer: &mut W) -> io::Result<()>
+    where
+        W: ?Sized + io::Write,
+    {
+        self.inner.begin_array(writer)
+    }
+
+    fn end_array<W>(&mut self, writer: &mut W) -> io::Result<()>
+    where
+        W: ?Sized + io::Write,
+    {
+        self.inner.end_array(writer)
+    }
+
+    fn begin_array_value<W>(&mut self, writer: &mut W, first: bool) -> io::Result<()>
+    where
+        W: ?Sized + io::Write,
+    {
+        self.inner.begin_array_value(writer, first)
+    }
+
+    fn end_array_value<W>(&mut self, writer: &mut W) -> io::Result<()>
+    where
+        W: ?Sized + io::Write,
+    {
+        self.inner.end_array_value(writer)
+    }
+
+    fn begin_object<W>(&mut self, writer: &mut W) -> io::Result<()>
+    where
+        W: ?Sized + io::Write,
+    {
+        self.inner.begin_object(writer)
+    }
+
+    fn end_object<W>(&mut self, writer: &mut W) -> io::Result<()>
+    where
+        W: ?Sized + io::Write,
+    {
+        self.inner.end_object(writer)
+    }
+
+    fn begin_object_key<W>(&mut self, writer: &mut W, first: bool) -> io::Result<()>
+    where
+        W: ?Sized + io::Write,
+    {
+        self.inner.begin_object_key(writer, first)
+    }
+
+    fn end_object_key<W>(&mut self, writer: &mut W) -> io::Result<()>
+    where
+        W: ?Sized + io::Write,
+    {
+        self.inner.end_object_key(writer)
+    }
+
+    fn begin_object_value<W>(&mut self, writer: &mut W) -> io::Result<()>
+    where
+        W: ?Sized + io::Write,
+    {
+        self.inner.begin_object_value(writer)
+    }
+
+    fn end_object_value<W>(&mut self, writer: &mut W) -> io::Result<()>
+    where
+        W: ?Sized + io::Write,
+    {
+        self.inner.end_object_value(writer)
+    }
+}
 
 /// Which routing selection counters rank experts and compute coverage shares.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -207,6 +476,19 @@ pub fn bank_slots(
     if groups.is_empty() {
         return Ok(Vec::new());
     }
+    for (_, ls) in groups {
+        if ls.is_empty() {
+            return Err(PlaceError::InvalidConfig(
+                "layout group cannot be empty".to_string(),
+            ));
+        }
+        let expected_rec = ls[0].record_bytes();
+        if ls.iter().any(|l| l.record_bytes() != expected_rec) {
+            return Err(PlaceError::InvalidConfig(
+                "layers within one layout group disagree on record_bytes".to_string(),
+            ));
+        }
+    }
     let first_n_expert = groups[0].1[0].n_expert();
     let max_layer = groups
         .iter()
@@ -238,8 +520,9 @@ pub fn bank_slots(
         Ok(geom) => Ok(geom.groups().iter().map(|g| g.n_slots()).collect()),
         Err(BankError::GroupTooSmall { .. }) => {
             // At least one group received 0 slots (uncached by the host bank, e.g. bank_bytes == 0
-            // or a tiny bank). Size each group individually through BankGeometry::plan at its
-            // byte share; BankError::GroupTooSmall reports the 0-slot count directly.
+            // or a small bank). Compute each group's exact byte share with single-rounded
+            // u128/u128 -> f64 division (matching f53place.py's int(bank_bytes * host[g] / total))
+            // and compensate if BankGeometry::plan's internal (budget * hb / hb) round-trips 1 ULP low.
             let mut group_host_bytes = Vec::with_capacity(groups.len());
             let mut total_host_bytes: u64 = 0;
             for (_, ls) in groups {
@@ -256,11 +539,22 @@ pub fn bank_slots(
 
             let mut out = Vec::with_capacity(groups.len());
             for (layout, hb) in layouts.into_iter().zip(group_host_bytes) {
-                #[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
-                #[allow(clippy::cast_sign_loss)]
-                let group_budget = (bank_bytes as f64 * hb as f64 / total_host_bytes as f64) as u64;
+                let numer = u128::from(bank_bytes) * u128::from(hb);
+                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                let target_budget = div_u128_to_f64(numer, u128::from(total_host_bytes)) as u64;
+                #[allow(
+                    clippy::cast_precision_loss,
+                    clippy::cast_possible_truncation,
+                    clippy::cast_sign_loss
+                )]
+                let roundtrip_budget = (target_budget as f64 * hb as f64 / hb as f64) as u64;
+                let adjusted_budget = if roundtrip_budget < target_budget {
+                    target_budget.saturating_add(1)
+                } else {
+                    target_budget
+                };
                 let single_slots =
-                    match BankGeometry::plan(group_budget, align_bytes, routing, vec![layout]) {
+                    match BankGeometry::plan(adjusted_budget, align_bytes, routing, vec![layout]) {
                         Ok(geom) => geom.groups()[0].n_slots(),
                         Err(BankError::GroupTooSmall { n_slots, .. }) => n_slots,
                         Err(other) => return Err(PlaceError::Bank(other)),
@@ -364,26 +658,42 @@ pub fn overlap_tail(
             ca.cmp(&cb).then_with(|| a.cmp(b))
         });
     }
-    let raw_total: u64 = per
-        .iter()
-        .enumerate()
-        .map(|(g_idx, ks)| (ks.len() as u64).saturating_mul(groups[g_idx].1[0].record_bytes()))
-        .sum();
-    let total = if raw_total == 0 { 1 } else { raw_total };
+    let mut raw_total: u128 = 0;
+    for (g_idx, ks) in per.iter().enumerate() {
+        if let Some(first_lay) = groups.get(g_idx).and_then(|(_, ls)| ls.first()) {
+            raw_total = raw_total
+                .saturating_add(u128::from(ks.len() as u64) * u128::from(first_lay.record_bytes()));
+        }
+    }
+    let total: u128 = if raw_total == 0 { 1 } else { raw_total };
 
     let mut tail: Vec<(f64, ExpertKey)> = Vec::new();
     for (g_idx, ks) in per.iter().enumerate() {
         if ks.is_empty() {
             continue;
         }
-        let rec = groups[g_idx].1[0].record_bytes();
-        let numer: u128 = u128::from(overlap_bytes) * u128::from(ks.len() as u64) * u128::from(rec);
-        #[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
-        #[allow(clippy::cast_sign_loss)]
-        let share_bytes = (numer as f64 / total as f64) as u64;
-        let n = ks
-            .len()
-            .min(usize::try_from(share_bytes / rec).unwrap_or(usize::MAX));
+        let Some(first_lay) = groups.get(g_idx).and_then(|(_, ls)| ls.first()) else {
+            continue;
+        };
+        let rec = first_lay.record_bytes();
+        if rec == 0 {
+            continue;
+        }
+        let group_bank_bytes = u128::from(ks.len() as u64) * u128::from(rec);
+        let n = match u128::from(overlap_bytes).checked_mul(group_bank_bytes) {
+            Some(numer) => {
+                let q_f64 = div_u128_to_f64(numer, total);
+                if q_f64 >= 18_446_744_073_709_551_616.0 {
+                    ks.len()
+                } else {
+                    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                    let share_bytes = q_f64 as u64;
+                    ks.len()
+                        .min(usize::try_from(share_bytes / rec).unwrap_or(usize::MAX))
+                }
+            }
+            None => ks.len(),
+        };
         #[allow(clippy::cast_precision_loss)]
         let denom = ks.len() as f64;
         for (i, &k) in ks.iter().take(n).enumerate() {
@@ -402,7 +712,7 @@ pub struct AssignedBox {
     name: String,
     budget_bytes: u64,
     used_bytes: u64,
-    pass_loads: [u64; 2],
+    pass_loads: [u128; 2],
     keys: Vec<ExpertKey>,
     passes: Vec<u8>,
 }
@@ -428,7 +738,7 @@ impl AssignedBox {
 
     /// Accumulated routing selection counts per assignment pass `[outside_bank, overlap_tail]`.
     #[must_use]
-    pub const fn pass_loads(&self) -> [u64; 2] {
+    pub const fn pass_loads(&self) -> [u128; 2] {
         self.pass_loads
     }
 
@@ -473,7 +783,7 @@ impl AssignedBox {
 
 /// Assigns experts disjointly across `boxes` in two passes:
 /// pass 0 places experts outside `bank` (hottest per record byte first),
-/// pass 1 places `tail` in its interleaved order.
+/// pass 1 places valid, unplaced entries from `tail` in order.
 #[must_use]
 pub fn assign(
     placeable_layers: &BTreeMap<u32, RoutedLayer>,
@@ -513,11 +823,15 @@ pub fn assign(
         })
         .collect();
 
+    let mut placed: BTreeSet<ExpertKey> = BTreeSet::new();
     for (pss, candidates) in [outside.as_slice(), tail].into_iter().enumerate() {
         for &k in candidates {
             let Some(lay) = placeable_layers.get(&k.layer()) else {
                 continue;
             };
+            if k.expert() >= lay.n_expert() || placed.contains(&k) {
+                continue;
+            }
             let mut best: Option<((f64, f64), usize)> = None;
             for (box_idx, b) in boxes.iter().enumerate() {
                 if !b.is_eligible(lay) || b.budget_bytes() == 0 {
@@ -530,12 +844,10 @@ pub fn assign(
                 if next_used > b.budget_bytes() {
                     continue;
                 }
-                #[allow(clippy::cast_precision_loss)]
-                let budget_f = b.budget_bytes() as f64;
-                #[allow(clippy::cast_precision_loss)]
+                let budget_u128 = u128::from(b.budget_bytes());
                 let key = (
-                    s.pass_loads[pss] as f64 / budget_f,
-                    s.used_bytes as f64 / budget_f,
+                    div_u128_to_f64(s.pass_loads[pss], budget_u128),
+                    div_u128_to_f64(u128::from(s.used_bytes), budget_u128),
                 );
                 let is_better = match best {
                     None => true,
@@ -550,9 +862,11 @@ pub fn assign(
                 }
             }
             if let Some((_, win_idx)) = best {
+                placed.insert(k);
                 let s = &mut state[win_idx];
                 s.used_bytes += lay.record_bytes();
-                s.pass_loads[pss] += counts.get(&k).copied().unwrap_or(0);
+                s.pass_loads[pss] = s.pass_loads[pss]
+                    .saturating_add(u128::from(counts.get(&k).copied().unwrap_or(0)));
                 s.keys.push(k);
                 s.passes.push(if pss == 0 { 0 } else { 1 });
             }
@@ -621,44 +935,37 @@ pub fn coverage(
     bank: &BTreeSet<ExpertKey>,
     assigned: &[AssignedBox],
 ) -> CoverageSummary {
-    let raw_total: u64 = counts
+    let raw_total: u128 = counts
         .iter()
         .filter(|(k, _)| bank_layers.contains_key(&k.layer()))
-        .map(|(_, &v)| v)
+        .map(|(_, &v)| u128::from(v))
         .sum();
-    let total = if raw_total == 0 { 1 } else { raw_total };
-    let b_sum: u64 = bank
+    let total: u128 = if raw_total == 0 { 1 } else { raw_total };
+    let b_sum: u128 = bank
         .iter()
-        .map(|k| counts.get(k).copied().unwrap_or(0))
+        .map(|k| u128::from(counts.get(k).copied().unwrap_or(0)))
         .sum();
-    let mut per_box: Vec<(String, u64)> = Vec::with_capacity(assigned.len());
-    let mut remote_sum: u64 = 0;
+    let mut per_box: Vec<(String, u128)> = Vec::with_capacity(assigned.len());
+    let mut remote_sum: u128 = 0;
     for box_state in assigned {
-        let s: u64 = box_state
+        let s: u128 = box_state
             .keys()
             .iter()
             .filter(|k| !bank.contains(k))
-            .map(|k| counts.get(k).copied().unwrap_or(0))
+            .map(|k| u128::from(counts.get(k).copied().unwrap_or(0)))
             .sum();
-        remote_sum += s;
+        remote_sum = remote_sum.saturating_add(s);
         per_box.push((box_state.name().to_string(), s));
     }
-    #[allow(clippy::cast_precision_loss)]
-    let denom = total as f64;
-    #[allow(clippy::cast_precision_loss)]
-    let bank_share = b_sum as f64 / denom;
+    let bank_share = div_u128_to_f64(b_sum, total);
     let boxes_share = OrderedMap(
         per_box
             .into_iter()
-            .map(|(n, v)| {
-                #[allow(clippy::cast_precision_loss)]
-                let share = v as f64 / denom;
-                (n, share)
-            })
+            .map(|(n, v)| (n, div_u128_to_f64(v, total)))
             .collect(),
     );
-    #[allow(clippy::cast_precision_loss)]
-    let nvme_share = (total.saturating_sub(b_sum).saturating_sub(remote_sum)) as f64 / denom;
+    let nvme_num = total.saturating_sub(b_sum).saturating_sub(remote_sum);
+    let nvme_share = div_u128_to_f64(nvme_num, total);
     CoverageSummary {
         bank: bank_share,
         boxes: boxes_share,
@@ -680,6 +987,9 @@ pub struct PlacementInput {
 
 impl PlacementInput {
     /// Constructs a validated placement input matching `f53place.py`'s `load_config` rules.
+    ///
+    /// An empty `only_layers` set (`Some(&BTreeSet::new())`) is treated identically to `None`,
+    /// matching Python's truthiness (`L in only if only else True`).
     pub fn new(
         every_layer: BTreeMap<u32, RoutedLayer>,
         counts: BTreeMap<ExpertKey, u64>,
@@ -702,11 +1012,12 @@ impl PlacementInput {
                 ));
             }
         }
+        let only_layers = only_layers.filter(|s| !s.is_empty());
         let routed: BTreeSet<u32> = counts.keys().map(|k| k.layer()).collect();
         let mut bank_layers = BTreeMap::new();
         let mut placeable_layers = BTreeMap::new();
         for (layer_id, lay) in every_layer {
-            let in_only = only_layers.is_some_and(|s| !s.is_empty() && s.contains(&layer_id));
+            let in_only = only_layers.is_some_and(|s| s.contains(&layer_id));
             if routed.contains(&layer_id) || in_only {
                 let allowed_by_filter = only_layers.is_none_or(|s| s.contains(&layer_id));
                 if lay.unplaceable_reason().is_none() && allowed_by_filter {
@@ -916,7 +1227,7 @@ impl PlacementPlan {
     /// Serializes `plan.json` matching Python `json.dump(plan, f, indent=1)` byte for byte.
     pub fn to_plan_json(&self) -> Result<String, PlaceError> {
         let mut buf = Vec::new();
-        let formatter = serde_json::ser::PrettyFormatter::with_indent(b" ");
+        let formatter = PythonIndentFormatter::new();
         let mut ser = serde_json::Serializer::with_formatter(&mut buf, formatter);
         self.doc
             .serialize(&mut ser)
@@ -991,8 +1302,8 @@ pub fn make_plan(input: &PlacementInput) -> Result<PlacementPlan, PlaceError> {
         .counts
         .iter()
         .filter(|(k, _)| input.bank_layers.contains_key(&k.layer()))
-        .map(|(_, &v)| v)
-        .sum();
+        .try_fold(0_u64, |acc, (_, &v)| acc.checked_add(v))
+        .ok_or(PlaceError::ArithmeticOverflow)?;
 
     let mut group_summaries = Vec::with_capacity(groups.len());
     for ((g_key, ls), &n_slots) in groups.iter().zip(&slots) {
@@ -1016,10 +1327,8 @@ pub fn make_plan(input: &PlacementInput) -> Result<PlacementPlan, PlaceError> {
             .collect(),
     );
 
-    #[allow(clippy::cast_precision_loss)]
-    let bank_mib = input.bank_bytes as f64 / MIB as f64;
-    #[allow(clippy::cast_precision_loss)]
-    let overlap_mib = input.overlap_bytes as f64 / MIB as f64;
+    let bank_mib = div_u128_to_f64(u128::from(input.bank_bytes), u128::from(MIB));
+    let overlap_mib = div_u128_to_f64(u128::from(input.overlap_bytes), u128::from(MIB));
 
     let doc = PlanJsonDoc {
         bank_mib,

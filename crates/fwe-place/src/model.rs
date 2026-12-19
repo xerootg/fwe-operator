@@ -1,14 +1,38 @@
 //! GGUF v2/v3 shard header and K3XS `.json` sidecar readers for routed-expert layer layouts.
 
 use std::collections::BTreeMap;
+use std::fmt;
 
 use serde::Deserialize;
 
 use crate::PlaceError;
 
 const GGUF_PARTS: [&str; 3] = ["gate", "up", "down"];
-const MAX_GGUF_STRING_BYTES: usize = 1024 * 1024;
-const MAX_GGUF_COUNT: u64 = 16 * 1024 * 1024;
+
+/// Typed failure modes when sizing a single routed-expert matrix slice.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SliceBytesError {
+    /// The GGML tensor storage type is not in [`ggml_expert_type_block`].
+    UnsupportedGgmlType(u32),
+    /// The inner row dimension (`ne0`) is not a multiple of 256 elements.
+    UnalignedRowElements(u64),
+    /// Multiplying blocks and rows overflowed `u64`.
+    ArithmeticOverflow,
+}
+
+impl fmt::Display for SliceBytesError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::UnsupportedGgmlType(ty) => write!(f, "ggml type {ty} has no block size here"),
+            Self::UnalignedRowElements(ne0) => {
+                write!(f, "row of {ne0} values is not whole 256-value blocks")
+            }
+            Self::ArithmeticOverflow => write!(f, "expert slice byte count overflowed u64"),
+        }
+    }
+}
+
+impl std::error::Error for SliceBytesError {}
 
 /// Rounds `value` up to the next multiple of `align` (`align > 0`).
 pub fn pad_to(value: u64, align: u64) -> Result<u64, PlaceError> {
@@ -48,19 +72,19 @@ pub const fn ggml_expert_type_block(ggml_type: u32) -> Option<(u64, u64)> {
 }
 
 /// Encoded byte size of one expert matrix slice (`ne1` rows of `ne0` elements, `ne0 % 256 == 0`).
-pub fn slice_bytes(ggml_type: u32, ne0: u64, ne1: u64) -> Result<u64, String> {
+pub fn slice_bytes(ggml_type: u32, ne0: u64, ne1: u64) -> Result<u64, SliceBytesError> {
     let Some((blk, hdr)) = ggml_expert_type_block(ggml_type) else {
-        return Err(format!("ggml type {ggml_type} has no block size here"));
+        return Err(SliceBytesError::UnsupportedGgmlType(ggml_type));
     };
     if !ne0.is_multiple_of(256) {
-        return Err(format!("row of {ne0} values is not whole 256-value blocks"));
+        return Err(SliceBytesError::UnalignedRowElements(ne0));
     }
     let blocks = ne0 / 256;
     blocks
         .checked_mul(blk)
         .and_then(|b| b.checked_add(hdr))
         .and_then(|row| row.checked_mul(ne1))
-        .ok_or_else(|| "expert slice byte count overflowed u64".to_string())
+        .ok_or(SliceBytesError::ArithmeticOverflow)
 }
 
 /// Source span metadata `(source_index, expert0_offset, expert_stride)` for one matrix part.
@@ -236,6 +260,10 @@ impl<'a> ByteCursor<'a> {
         Self { bytes, pos: 0 }
     }
 
+    const fn remaining(&self) -> usize {
+        self.bytes.len().saturating_sub(self.pos)
+    }
+
     fn take(&mut self, n: usize) -> Result<&'a [u8], PlaceError> {
         let end = self
             .pos
@@ -258,9 +286,34 @@ impl<'a> ByteCursor<'a> {
         Ok(())
     }
 
+    fn read_u8(&mut self) -> Result<u8, PlaceError> {
+        let b = self.take(1)?;
+        Ok(b[0])
+    }
+
+    fn read_i8(&mut self) -> Result<i8, PlaceError> {
+        let b = self.take(1)?;
+        Ok(i8::from_le_bytes([b[0]]))
+    }
+
+    fn read_u16(&mut self) -> Result<u16, PlaceError> {
+        let b = self.take(2)?;
+        Ok(u16::from_le_bytes([b[0], b[1]]))
+    }
+
+    fn read_i16(&mut self) -> Result<i16, PlaceError> {
+        let b = self.take(2)?;
+        Ok(i16::from_le_bytes([b[0], b[1]]))
+    }
+
     fn read_u32(&mut self) -> Result<u32, PlaceError> {
         let b = self.take(4)?;
         Ok(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+    }
+
+    fn read_i32(&mut self) -> Result<i32, PlaceError> {
+        let b = self.take(4)?;
+        Ok(i32::from_le_bytes([b[0], b[1], b[2], b[3]]))
     }
 
     fn read_u64(&mut self) -> Result<u64, PlaceError> {
@@ -270,18 +323,25 @@ impl<'a> ByteCursor<'a> {
         ]))
     }
 
+    fn read_i64(&mut self) -> Result<i64, PlaceError> {
+        let b = self.take(8)?;
+        Ok(i64::from_le_bytes([
+            b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
+        ]))
+    }
+
     fn read_string(&mut self) -> Result<String, PlaceError> {
         let len_u64 = self.read_u64()?;
         let len = usize::try_from(len_u64).map_err(|_| {
             PlaceError::InvalidModel("GGUF string length exceeds usize".to_string())
         })?;
-        if len > MAX_GGUF_STRING_BYTES {
-            return Err(PlaceError::InvalidModel(format!(
-                "GGUF string length {len} exceeds {MAX_GGUF_STRING_BYTES} byte cap"
-            )));
-        }
         let raw = self.take(len)?;
         Ok(String::from_utf8_lossy(raw).into_owned())
+    }
+
+    fn skip_string(&mut self) -> Result<(), PlaceError> {
+        let len = self.read_u64()?;
+        self.skip(len)
     }
 }
 
@@ -295,42 +355,52 @@ const fn gguf_scalar_width(val_type: u32) -> Option<u64> {
     }
 }
 
-fn read_gguf_value_u64(
-    cur: &mut ByteCursor<'_>,
-    val_type: u32,
-    depth: u8,
-) -> Result<Option<u64>, PlaceError> {
-    if depth > 4 {
+fn read_gguf_alignment_value(cur: &mut ByteCursor<'_>, val_type: u32) -> Result<u64, PlaceError> {
+    let signed_to_u64 = |v: i64| -> Result<u64, PlaceError> {
+        u64::try_from(v).map_err(|_| {
+            PlaceError::InvalidModel(format!("general.alignment cannot be negative ({v})"))
+        })
+    };
+    let raw = match val_type {
+        0 => u64::from(cur.read_u8()?),
+        1 => signed_to_u64(i64::from(cur.read_i8()?))?,
+        2 => u64::from(cur.read_u16()?),
+        3 => signed_to_u64(i64::from(cur.read_i16()?))?,
+        4 => u64::from(cur.read_u32()?),
+        5 => signed_to_u64(i64::from(cur.read_i32()?))?,
+        10 => cur.read_u64()?,
+        11 => signed_to_u64(cur.read_i64()?)?,
+        other => {
+            return Err(PlaceError::InvalidModel(format!(
+                "general.alignment has non-integer GGUF type {other}"
+            )));
+        }
+    };
+    Ok(if raw == 0 { 32 } else { raw })
+}
+
+fn skip_gguf_value(cur: &mut ByteCursor<'_>, val_type: u32, depth: u8) -> Result<(), PlaceError> {
+    if depth > 8 {
         return Err(PlaceError::InvalidModel(
-            "GGUF nested array depth exceeds 4".to_string(),
+            "GGUF nested array depth exceeds 8".to_string(),
         ));
     }
     match val_type {
-        4 => Ok(Some(u64::from(cur.read_u32()?))),
-        10 => Ok(Some(cur.read_u64()?)),
-        8 => {
-            let _ = cur.read_string()?;
-            Ok(None)
-        }
+        8 => cur.skip_string(),
         9 => {
             let elem_type = cur.read_u32()?;
             let count = cur.read_u64()?;
-            if count > MAX_GGUF_COUNT {
-                return Err(PlaceError::InvalidModel(format!(
-                    "GGUF array length {count} exceeds cap"
-                )));
-            }
             if let Some(width) = gguf_scalar_width(elem_type) {
                 let bytes = count.checked_mul(width).ok_or_else(|| {
                     PlaceError::InvalidModel("GGUF array byte overflow".to_string())
                 })?;
-                cur.skip(bytes)?;
+                cur.skip(bytes)
             } else {
                 for _ in 0..count {
-                    let _ = read_gguf_value_u64(cur, elem_type, depth + 1)?;
+                    skip_gguf_value(cur, elem_type, depth + 1)?;
                 }
+                Ok(())
             }
-            Ok(None)
         }
         other => {
             let Some(width) = gguf_scalar_width(other) else {
@@ -338,8 +408,7 @@ fn read_gguf_value_u64(
                     "unknown GGUF metadata value type {other}"
                 )));
             };
-            cur.skip(width)?;
-            Ok(None)
+            cur.skip(width)
         }
     }
 }
@@ -370,32 +439,30 @@ fn parse_gguf_header_tensors(
     }
     let tensor_count = cur.read_u64()?;
     let kv_count = cur.read_u64()?;
-    if tensor_count > 65_536 || kv_count > 65_536 {
-        return Err(PlaceError::InvalidModel(format!(
-            "shard {shard_index}: GGUF header counts exceed cap"
-        )));
-    }
 
     let mut alignment: u64 = 32;
     for _ in 0..kv_count {
         let key = cur.read_string()?;
         let val_type = cur.read_u32()?;
-        let maybe_u64 = read_gguf_value_u64(&mut cur, val_type, 0)?;
-        if key == "general.alignment"
-            && let Some(a) = maybe_u64
-            && a > 0
-        {
-            alignment = a;
+        if key == "general.alignment" {
+            alignment = read_gguf_alignment_value(&mut cur, val_type)?;
+        } else {
+            skip_gguf_value(&mut cur, val_type, 0)?;
         }
     }
 
-    let mut raw_tensors = Vec::with_capacity(usize::try_from(tensor_count).unwrap_or(0));
+    // Each tensor record requires at least 24 bytes in the directory (8 name len + 4 n_dims + 4 type + 8 offset).
+    let max_possible = cur.remaining() / 24;
+    let prealloc = usize::try_from(tensor_count)
+        .unwrap_or(max_possible)
+        .min(max_possible);
+    let mut raw_tensors = Vec::with_capacity(prealloc);
     for _ in 0..tensor_count {
         let name = cur.read_string()?;
         let n_dims = cur.read_u32()?;
-        if n_dims > 4 {
+        if n_dims > 8 {
             return Err(PlaceError::InvalidModel(format!(
-                "shard {shard_index}: tensor `{name}` has {n_dims} dims (max 4)"
+                "shard {shard_index}: tensor `{name}` has {n_dims} dims"
             )));
         }
         let mut dims = Vec::with_capacity(n_dims as usize);
@@ -457,20 +524,14 @@ impl GgufLayersReport {
 /// Extracts routed-expert layers from one or more GGUF v2/v3 shard byte slices.
 pub fn layers_from_gguf_shards(shards: &[&[u8]]) -> Result<GgufLayersReport, PlaceError> {
     let mut tensors: BTreeMap<String, GgufTensorEntry> = BTreeMap::new();
-    let mut gate_layer_order: Vec<u32> = Vec::new();
+    let mut gate_names: Vec<String> = Vec::new();
     for (idx, shard) in shards.iter().enumerate() {
         for (name, entry) in parse_gguf_header_tensors(idx, shard)? {
-            if let Some(rest) = name.strip_prefix("blk.")
-                && let Some(layer_str) = rest.strip_suffix(".ffn_gate_exps.weight")
-                && !layer_str.is_empty()
-                && layer_str.bytes().all(|b| b.is_ascii_digit())
+            if !tensors.contains_key(&name)
+                && name.starts_with("blk.")
+                && name.ends_with(".ffn_gate_exps.weight")
             {
-                let layer = layer_str.parse::<u32>().map_err(|err| {
-                    PlaceError::InvalidModel(format!("invalid layer index `{layer_str}`: {err}"))
-                })?;
-                if !gate_layer_order.contains(&layer) {
-                    gate_layer_order.push(layer);
-                }
+                gate_names.push(name.clone());
             }
             tensors.insert(name, entry);
         }
@@ -478,7 +539,21 @@ pub fn layers_from_gguf_shards(shards: &[&[u8]]) -> Result<GgufLayersReport, Pla
 
     let mut out = BTreeMap::new();
     let mut skipped = Vec::new();
-    for layer in gate_layer_order {
+    for gate_name in gate_names {
+        let Some(after_blk) = gate_name.strip_prefix("blk.") else {
+            continue;
+        };
+        let Some((layer_seg, _)) = after_blk.split_once('.') else {
+            continue;
+        };
+        if layer_seg.is_empty() || !layer_seg.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(PlaceError::InvalidModel(format!(
+                "invalid layer index `{layer_seg}` in tensor `{gate_name}`"
+            )));
+        }
+        let layer = layer_seg.parse::<u32>().map_err(|err| {
+            PlaceError::InvalidModel(format!("invalid layer index `{layer_seg}`: {err}"))
+        })?;
         let Some(gate) = tensors.get(&format!("blk.{layer}.ffn_{}_exps.weight", GGUF_PARTS[0]))
         else {
             continue;
@@ -515,9 +590,15 @@ pub fn layers_from_gguf_shards(shards: &[&[u8]]) -> Result<GgufLayersReport, Pla
         for (i, t) in parts.iter().enumerate() {
             match slice_bytes(t.ggml_type, t.dims[0], t.dims[1]) {
                 Ok(sz) => sizes[i] = sz,
-                Err(why) => {
-                    skip_why = Some(why);
+                Err(
+                    err @ (SliceBytesError::UnsupportedGgmlType(_)
+                    | SliceBytesError::UnalignedRowElements(_)),
+                ) => {
+                    skip_why = Some(err.to_string());
                     break;
+                }
+                Err(SliceBytesError::ArithmeticOverflow) => {
+                    return Err(PlaceError::ArithmeticOverflow);
                 }
             }
         }
