@@ -250,13 +250,25 @@ pub fn parse_proc_memtotal_bytes(meminfo: &str) -> Result<u64, NodeProbeError> {
 
 /// Parses a positive Kubernetes `Quantity` string (`Ki`..`Ei`, `m`, `k`..`E`, fractional, or scientific `e`/`E`) into bytes.
 ///
-/// Rejects zero, negative values, malformed strings, and values overflowing `u64`.
+/// Accepts an optional leading `'+'`; rejects zero, negative values, malformed strings, and values overflowing `u64`.
 #[must_use]
 pub fn parse_k8s_memory_quantity(raw: &str) -> Option<u64> {
-    let s = raw.trim();
-    if s.is_empty() || s.starts_with('-') || s.starts_with('+') {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.starts_with('-') {
         return None;
     }
+    let s = match trimmed.strip_prefix('+') {
+        Some(rest)
+            if rest
+                .bytes()
+                .next()
+                .is_some_and(|b| b.is_ascii_digit() || b == b'.') =>
+        {
+            rest
+        }
+        Some(_) => return None,
+        None => trimmed,
+    };
 
     let binary_suffixes: &[(&str, u128)] = &[
         ("Ki", 1024),
@@ -883,13 +895,13 @@ fn node_has_positive_allocatable(node: &Node, resource: &str) -> bool {
         .and_then(|s| s.allocatable.as_ref())
         .or_else(|| st.and_then(|s| s.capacity.as_ref()));
     map.and_then(|m| m.get(resource))
-        .is_some_and(|q| q.0.trim().parse::<u64>().is_ok_and(|n| n > 0))
+        .is_some_and(|q| parse_k8s_memory_quantity(&q.0).is_some())
 }
 
 fn node_has_gpu_hardware_capacity(node: &Node, resource: &str) -> bool {
     let check_map = |map: Option<&BTreeMap<String, Quantity>>| {
         map.and_then(|m| m.get(resource))
-            .is_some_and(|q| q.0.trim().parse::<u64>().is_ok_and(|n| n > 0))
+            .is_some_and(|q| parse_k8s_memory_quantity(&q.0).is_some())
     };
     let st = node.status.as_ref();
     check_map(st.and_then(|s| s.allocatable.as_ref()))
@@ -1139,6 +1151,31 @@ pub fn probe_job_name(node_name: &str) -> String {
     }
 }
 
+fn is_system_node_taint_key(key: &str) -> bool {
+    key.starts_with("node.kubernetes.io/") || key.starts_with("node.cloudprovider.kubernetes.io/")
+}
+
+fn cluster_node_is_schedulable_for_probe(cluster_node: Option<&Node>) -> bool {
+    let Some(node) = cluster_node else {
+        return true;
+    };
+    let Some(spec) = node.spec.as_ref() else {
+        return true;
+    };
+    if spec.unschedulable == Some(true) {
+        return false;
+    }
+    if let Some(taints) = spec.taints.as_ref()
+        && taints.iter().any(|t| {
+            is_system_node_taint_key(&t.key)
+                && matches!(t.effect.as_str(), "NoSchedule" | "NoExecute")
+        })
+    {
+        return false;
+    }
+    true
+}
+
 fn build_probe_tolerations(
     vendor: Option<GpuVendor>,
     cluster_node: Option<&Node>,
@@ -1149,12 +1186,13 @@ fn build_probe_tolerations(
         .and_then(|s| s.taints.as_ref())
     {
         for taint in taints {
-            if !matches!(taint.effect.as_str(), "NoSchedule" | "PreferNoSchedule") {
+            if !matches!(
+                taint.effect.as_str(),
+                "NoSchedule" | "PreferNoSchedule" | "NoExecute"
+            ) {
                 continue;
             }
-            if taint.key.starts_with("node.kubernetes.io/")
-                || taint.key.starts_with("node.cloudprovider.kubernetes.io/")
-            {
+            if is_system_node_taint_key(&taint.key) {
                 continue;
             }
             let tol = match &taint.value {
@@ -1188,14 +1226,14 @@ fn build_probe_tolerations(
     for &key in vendor_keys {
         let already_covered = out.iter().any(|t| {
             t.key.as_deref() == Some(key)
-                && t.effect.as_deref() == Some("NoSchedule")
+                && t.effect.is_none()
                 && t.operator.as_deref() == Some("Exists")
         });
         if !already_covered {
             out.push(Toleration {
                 key: Some(key.to_string()),
                 operator: Some("Exists".to_string()),
-                effect: Some("NoSchedule".to_string()),
+                effect: None,
                 ..Default::default()
             });
         }
@@ -1221,7 +1259,15 @@ pub fn build_node_probe_job(
     let mut annotations = BTreeMap::new();
     annotations.insert(format!("{API_GROUP}/node-name"), node_name.clone());
 
-    let (node_selector, affinity) = if is_valid_k8s_label_value(&node_name) {
+    let hostname_matches = cluster_node.is_none_or(|n| {
+        n.metadata
+            .labels
+            .as_ref()
+            .and_then(|l| l.get("kubernetes.io/hostname"))
+            .is_some_and(|v| v == &node_name)
+    });
+
+    let (node_selector, affinity) = if is_valid_k8s_label_value(&node_name) && hostname_matches {
         let mut sel = BTreeMap::new();
         sel.insert("kubernetes.io/hostname".to_string(), node_name.clone());
         (Some(sel), None)
@@ -1833,8 +1879,8 @@ async fn fetch_job_pod_log(
     };
     let log_params = LogParams {
         container: Some(PROBE_CONTAINER_NAME.to_string()),
-        tail_lines: Some(4096),
-        limit_bytes: Some(262_144),
+        tail_lines: Some(256),
+        limit_bytes: Some(1_048_576),
         ..Default::default()
     };
     match pods_api.logs(pod_name, &log_params).await {
@@ -1967,6 +2013,7 @@ pub async fn reconcile_fwenode(
                 if failure_cooldown_active(&baseline, now, config.probe_min_interval_secs)
                     || !fwe_node.spec.probe
                     || node_is_serving
+                    || !cluster_node_is_schedulable_for_probe(cluster_node.as_ref())
                 {
                     patch_fwenode_status_if_changed(
                         &fwenodes_api,
@@ -2074,6 +2121,7 @@ pub async fn reconcile_fwenode(
                 if failure_cooldown_active(&baseline, now, config.probe_min_interval_secs)
                     || !fwe_node.spec.probe
                     || node_is_serving
+                    || !cluster_node_is_schedulable_for_probe(cluster_node.as_ref())
                 {
                     patch_fwenode_status_if_changed(
                         &fwenodes_api,
@@ -2095,12 +2143,14 @@ pub async fn reconcile_fwenode(
 
     let previous_status = fwe_node.status.clone();
     fwe_node.status = Some(baseline.clone());
-    if should_schedule_probe_job(
-        &fwe_node,
-        node_is_serving,
-        now,
-        config.probe_min_interval_secs,
-    ) {
+    if cluster_node_is_schedulable_for_probe(cluster_node.as_ref())
+        && should_schedule_probe_job(
+            &fwe_node,
+            node_is_serving,
+            now,
+            config.probe_min_interval_secs,
+        )
+    {
         let job = build_node_probe_job(
             &config.probe_namespace,
             &fwe_node,
@@ -3450,6 +3500,69 @@ mod tests {
             NodeReconcileOutcome::ProbeCompleted {
                 job_name: "fwe-probe-node-g".to_string()
             }
+        );
+
+        // 7. Leading '+' Quantity, SI GPU slice quantities (`"1k"`), mismatched `kubernetes.io/hostname`
+        // fallback to `nodeAffinity`, custom `NoExecute` taint toleration, and cordoned / NotReady skip:
+        assert_eq!(
+            parse_k8s_memory_quantity("+64Gi"),
+            Some(64 * 1024_u64.pow(3))
+        );
+        let mut fqdn_cordoned = make_k8s_node(
+            "worker-1.internal",
+            "amd64",
+            &[("kubernetes.io/hostname", "worker-1")],
+            "64Gi",
+            Some(("amd.com/gpu", "1k")),
+        );
+        fqdn_cordoned.spec = Some(k8s_openapi::api::core::v1::NodeSpec {
+            unschedulable: Some(true),
+            taints: Some(vec![k8s_openapi::api::core::v1::Taint {
+                key: "dedicated.example.invalid/gpu".to_string(),
+                value: Some("true".to_string()),
+                effect: "NoExecute".to_string(),
+                time_added: None,
+            }]),
+            ..Default::default()
+        });
+        assert!(should_track_node(&fqdn_cordoned, &BTreeSet::new()));
+        let mut fn_cordoned = super::new_fwe_node("worker-1.internal");
+        fn_cordoned.spec = FweNodeSpec { probe: true };
+        let fqdn_job = super::build_node_probe_job(
+            "fwe-system",
+            &fn_cordoned,
+            Some(&fqdn_cordoned),
+            Some(GpuVendor::Amd),
+            Some("amd.com/gpu"),
+            Some(600),
+            &cfg.probe_image,
+        );
+        let fqdn_pod = fqdn_job
+            .spec
+            .as_ref()
+            .and_then(|s| s.template.spec.as_ref())
+            .ok_or("missing fqdn pod spec")?;
+        assert!(
+            fqdn_pod.node_selector.is_none() && fqdn_pod.affinity.is_some(),
+            "node whose kubernetes.io/hostname differs from metadata.name must use nodeAffinity"
+        );
+        assert!(
+            fqdn_pod
+                .tolerations
+                .as_ref()
+                .is_some_and(|ts| ts.iter().any(|t| {
+                    t.key.as_deref() == Some("dedicated.example.invalid/gpu")
+                        && t.effect.as_deref() == Some("NoExecute")
+                }))
+        );
+
+        server.seed("/api/v1/nodes", &fqdn_cordoned)?;
+        server.seed(&fwenodes_col, &fn_cordoned)?;
+        let out_cordoned = reconcile_fwenode(&client, &cfg, "worker-1.internal", false, t0).await?;
+        assert_eq!(
+            out_cordoned,
+            NodeReconcileOutcome::Idle,
+            "cordoned node must not schedule a doomed Pending probe Job"
         );
         Ok(())
     }
