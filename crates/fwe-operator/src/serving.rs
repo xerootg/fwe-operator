@@ -4,11 +4,12 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::fs;
+use std::net::{Ipv4Addr, Ipv6Addr};
 use std::path::{Path, PathBuf};
 
 use fwe_operator_api::{
-    API_GROUP, API_VERSION, ComputeKind, FweExpertPlacement, FweModel, FweNode, FweServing,
-    FweServingSpec, ModelNodeRootSpec, ServingBackendSpec, ServingPhase,
+    API_GROUP, API_VERSION, ComputeKind, ConditionStatus, FweExpertPlacement, FweModel, FweNode,
+    FweServing, FweServingSpec, GpuVendor, ModelNodeRootSpec, ServingBackendSpec, ServingPhase,
     ServingRemoteBoxEndpointSpec, ServingRemoteTierSpec, ServingTolerationSpec, all_crds,
 };
 use fwe_place::MIB;
@@ -28,7 +29,11 @@ use serde::Serialize;
 use serde_json::Value;
 use thiserror::Error;
 
-use crate::model::validate_fwemodel_spec;
+use crate::model::{
+    validate_absolute_host_path as validate_model_host_path, validate_fwemodel_spec,
+    validate_relative_artifact_path,
+};
+use crate::node::{CONDITION_PROBED, parse_k8s_cpu_millicores, parse_k8s_memory_quantity};
 use crate::placement::{
     placement_set_config_map_name, placement_set_data_key, sha256_hex, validate_placement_spec,
 };
@@ -151,6 +156,17 @@ pub enum ServingRenderError {
         /// Reported OS-visible RAM in bytes on `FweNode`.
         system_bytes: u64,
         /// Which memory budget exceeded `system_bytes`.
+        detail: String,
+    },
+
+    /// Backend `compute.kind` or `resources.gpu` disagrees with the target `FweNode` vendor or device resource.
+    #[error("backend `{backend}` hardware mismatch on FweNode `{node}`: {detail}")]
+    NodeHardwareMismatch {
+        /// Backend name.
+        backend: String,
+        /// Node name.
+        node: String,
+        /// Hardware mismatch explanation.
         detail: String,
     },
 
@@ -378,24 +394,8 @@ fn is_valid_order_id(s: &str) -> bool {
 }
 
 fn validate_absolute_host_path(path: &str, field: &str) -> Result<(), ServingRenderError> {
-    if !path.starts_with('/') {
-        return Err(ServingRenderError::InvalidSpec(format!(
-            "`{field}` `{path}` must be an absolute path starting with `/`"
-        )));
-    }
-    if path.bytes().any(|b| b < 0x20 || b == 0x7f) {
-        return Err(ServingRenderError::InvalidSpec(format!(
-            "`{field}` `{path}` must not contain control characters"
-        )));
-    }
-    for seg in path.split('/') {
-        if seg == "." || seg == ".." {
-            return Err(ServingRenderError::InvalidSpec(format!(
-                "`{field}` `{path}` must not contain `.` or `..` segments"
-            )));
-        }
-    }
-    Ok(())
+    validate_model_host_path(path)
+        .map_err(|err| ServingRenderError::InvalidSpec(format!("`{field}`: {err}")))
 }
 
 fn validate_tcp_endpoint_addr(addr: &str, field: &str) -> Result<(), ServingRenderError> {
@@ -408,29 +408,39 @@ fn validate_tcp_endpoint_addr(addr: &str, field: &str) -> Result<(), ServingRend
             "`{field}` `{addr}` must be a `<host>:<port>` endpoint without whitespace or `=`"
         )));
     }
-    let (host, port_str) = if let Some(rest) = addr.strip_prefix('[') {
+    let port_str = if let Some(rest) = addr.strip_prefix('[') {
         let Some((ipv6_host, after_bracket)) = rest.split_once("]:") else {
             return Err(ServingRenderError::InvalidSpec(format!(
                 "`{field}` `{addr}` has malformed bracketed IPv6 `<[addr]>:<port>` syntax"
             )));
         };
-        (ipv6_host, after_bracket)
+        if ipv6_host.parse::<Ipv6Addr>().is_err() {
+            return Err(ServingRenderError::InvalidSpec(format!(
+                "`{field}` `{addr}` bracketed host `{ipv6_host}` is not a valid IPv6 literal"
+            )));
+        }
+        after_bracket
     } else {
-        let Some((h, p)) = addr.rsplit_once(':') else {
+        let Some((host, after_colon)) = addr.rsplit_once(':') else {
             return Err(ServingRenderError::InvalidSpec(format!(
                 "`{field}` `{addr}` must include `:<port>`"
             )));
         };
-        if h.contains(':') {
+        if host.contains(':') {
             return Err(ServingRenderError::InvalidSpec(format!(
                 "`{field}` `{addr}` IPv6 literal must be bracketed as `[addr]:port`"
             )));
         }
-        (h, p)
+        if host.parse::<Ipv4Addr>().is_err() && !is_dns1123_subdomain(host) {
+            return Err(ServingRenderError::InvalidSpec(format!(
+                "`{field}` `{addr}` host `{host}` must be an IPv4 address or DNS-1123 hostname"
+            )));
+        }
+        after_colon
     };
-    if host.is_empty() {
+    if port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
         return Err(ServingRenderError::InvalidSpec(format!(
-            "`{field}` `{addr}` is missing host before `:<port>`"
+            "`{field}` `{addr}` port `{port_str}` must be unsigned base-10 digits in 1..=65535"
         )));
     }
     let port = port_str.parse::<u16>().map_err(|_| {
@@ -447,103 +457,28 @@ fn validate_tcp_endpoint_addr(addr: &str, field: &str) -> Result<(), ServingRend
 }
 
 fn parse_positive_k8s_memory_bytes(raw: &str, field: &str) -> Result<u64, ServingRenderError> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed != raw || trimmed.starts_with('-') {
+    if raw.is_empty() || raw != raw.trim() {
         return Err(ServingRenderError::InvalidSpec(format!(
             "`{field}` `{raw}` must be a positive trimmed Kubernetes memory quantity"
         )));
     }
-    let suffixes: &[(&str, u128)] = &[
-        ("Ki", 1_u128 << 10),
-        ("Mi", 1_u128 << 20),
-        ("Gi", 1_u128 << 30),
-        ("Ti", 1_u128 << 40),
-        ("Pi", 1_u128 << 50),
-        ("Ei", 1_u128 << 60),
-        ("k", 1_000),
-        ("M", 1_000_000),
-        ("G", 1_000_000_000),
-        ("T", 1_000_000_000_000),
-        ("P", 1_000_000_000_000_000),
-        ("E", 1_000_000_000_000_000_000),
-    ];
-    let (num_str, mult) = suffixes
-        .iter()
-        .find_map(|&(suf, m)| trimmed.strip_suffix(suf).map(|n| (n, m)))
-        .unwrap_or((trimmed, 1_u128));
-
-    let bytes_u128 = if let Some((whole_s, frac_s)) = num_str.split_once('.') {
-        if whole_s.is_empty() || frac_s.is_empty() || !frac_s.bytes().all(|b| b.is_ascii_digit()) {
-            return Err(ServingRenderError::InvalidSpec(format!(
-                "`{field}` `{raw}` is not a valid Kubernetes memory quantity"
-            )));
-        }
-        let whole = whole_s.parse::<u128>().map_err(|_| {
-            ServingRenderError::InvalidSpec(format!(
-                "`{field}` `{raw}` is not a valid Kubernetes memory quantity"
-            ))
-        })?;
-        let frac_digits = u32::try_from(frac_s.len()).unwrap_or(38);
-        let denom = 10_u128.checked_pow(frac_digits).ok_or_else(|| {
-            ServingRenderError::InvalidSpec(format!(
-                "`{field}` `{raw}` fractional precision overflow"
-            ))
-        })?;
-        let frac = frac_s.parse::<u128>().map_err(|_| {
-            ServingRenderError::InvalidSpec(format!(
-                "`{field}` `{raw}` is not a valid Kubernetes memory quantity"
-            ))
-        })?;
-        let whole_part = whole.checked_mul(mult).ok_or_else(|| {
-            ServingRenderError::InvalidSpec(format!("`{field}` `{raw}` overflows 64-bit bytes"))
-        })?;
-        let frac_part = frac.checked_mul(mult).ok_or_else(|| {
-            ServingRenderError::InvalidSpec(format!("`{field}` `{raw}` overflows 64-bit bytes"))
-        })? / denom;
-        whole_part.checked_add(frac_part).ok_or_else(|| {
-            ServingRenderError::InvalidSpec(format!("`{field}` `{raw}` overflows 64-bit bytes"))
-        })?
-    } else {
-        let n = num_str.parse::<u128>().map_err(|_| {
-            ServingRenderError::InvalidSpec(format!(
-                "`{field}` `{raw}` is not a valid Kubernetes memory quantity"
-            ))
-        })?;
-        n.checked_mul(mult).ok_or_else(|| {
-            ServingRenderError::InvalidSpec(format!("`{field}` `{raw}` overflows 64-bit bytes"))
-        })?
-    };
-
-    let bytes = u64::try_from(bytes_u128).map_err(|_| {
-        ServingRenderError::InvalidSpec(format!("`{field}` `{raw}` overflows 64-bit bytes"))
-    })?;
-    if bytes == 0 {
+    let Some(bytes) = parse_k8s_memory_quantity(raw) else {
         return Err(ServingRenderError::InvalidSpec(format!(
-            "`{field}` `{raw}` must be greater than zero bytes"
+            "`{field}` `{raw}` is not a valid positive Kubernetes memory quantity"
+        )));
+    };
+    if bytes > i64::MAX as u64 {
+        return Err(ServingRenderError::InvalidSpec(format!(
+            "`{field}` `{raw}` exceeds Kubernetes int64 Quantity limit"
         )));
     }
     Ok(bytes)
 }
 
 fn validate_positive_k8s_cpu_quantity(raw: &str, field: &str) -> Result<(), ServingRenderError> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed != raw || trimmed.starts_with('-') {
+    if raw.is_empty() || raw != raw.trim() || parse_k8s_cpu_millicores(raw).is_none() {
         return Err(ServingRenderError::InvalidSpec(format!(
-            "`{field}` `{raw}` must be a positive trimmed Kubernetes CPU quantity"
-        )));
-    }
-    let num_str = trimmed
-        .strip_suffix('m')
-        .or_else(|| trimmed.strip_suffix('k'))
-        .unwrap_or(trimmed);
-    let val = num_str.parse::<f64>().map_err(|_| {
-        ServingRenderError::InvalidSpec(format!(
-            "`{field}` `{raw}` is not a valid Kubernetes CPU quantity"
-        ))
-    })?;
-    if !val.is_finite() || val <= 0.0 {
-        return Err(ServingRenderError::InvalidSpec(format!(
-            "`{field}` `{raw}` must be strictly positive"
+            "`{field}` `{raw}` must be a valid positive Kubernetes CPU quantity (whole millicores)"
         )));
     }
     Ok(())
@@ -593,6 +528,24 @@ const fn compute_kind_cli_flag(kind: ComputeKind) -> &'static str {
         ComputeKind::Hip => "hip",
         ComputeKind::LevelZero => "level-zero",
         ComputeKind::Cpu => "cpu",
+    }
+}
+
+const fn expected_vendor_for_kind(kind: ComputeKind) -> Option<GpuVendor> {
+    match kind {
+        ComputeKind::Cuda => Some(GpuVendor::Nvidia),
+        ComputeKind::Hip => Some(GpuVendor::Amd),
+        ComputeKind::LevelZero => Some(GpuVendor::Intel),
+        ComputeKind::Cpu => None,
+    }
+}
+
+fn device_resource_matches_compute_kind(resource: &str, kind: ComputeKind) -> bool {
+    match kind {
+        ComputeKind::Cuda => resource == "nvidia.com/gpu" || resource.starts_with("nvidia.com/"),
+        ComputeKind::Hip => resource == "amd.com/gpu" || resource.starts_with("amd.com/"),
+        ComputeKind::LevelZero => resource.starts_with("gpu.intel.com/"),
+        ComputeKind::Cpu => false,
     }
 }
 
@@ -846,6 +799,11 @@ pub fn validate_fweserving_spec(spec: &FweServingSpec) -> Result<(), ServingRend
                 backend.model
             )));
         }
+        if let Some(mmproj_path) = backend.mmproj.as_deref() {
+            validate_relative_artifact_path(mmproj_path).map_err(|err| {
+                ServingRenderError::InvalidSpec(format!("backend `{b_name}` `mmproj`: {err}"))
+            })?;
+        }
         if let Some(alias) = backend.alias.as_deref()
             && (alias.is_empty()
                 || alias != alias.trim()
@@ -931,12 +889,41 @@ pub fn validate_fweserving_spec(spec: &FweServingSpec) -> Result<(), ServingRend
             }
         }
 
-        if let Some(bank) = backend.bank.as_ref()
-            && bank.lfu_half_life == Some(0)
-        {
-            return Err(ServingRenderError::InvalidSpec(format!(
-                "backend `{b_name}` `bank.lfuHalfLife` must be >= 1 when specified"
-            )));
+        if let Some(bank) = backend.bank.as_ref() {
+            if bank.host_mib == 0 {
+                return Err(ServingRenderError::InvalidSpec(format!(
+                    "backend `{b_name}` `bank.hostMiB` must be >= 1 when `bank` is configured"
+                )));
+            }
+            if backend.compute.kind == ComputeKind::Cpu && bank.hbm_mib > 0 {
+                return Err(ServingRenderError::InvalidSpec(format!(
+                    "backend `{b_name}` has `compute.kind: cpu` and cannot configure non-zero `bank.hbmMiB` ({})",
+                    bank.hbm_mib
+                )));
+            }
+            let total_host_mib = bank
+                .host_mib
+                .checked_add(bank.reserve_mib.unwrap_or(0))
+                .ok_or_else(|| {
+                    ServingRenderError::InvalidSpec(format!(
+                        "backend `{b_name}` `bank.hostMiB + bank.reserveMiB` overflows u64"
+                    ))
+                })?;
+            if total_host_mib.checked_mul(MIB).is_none() {
+                return Err(ServingRenderError::InvalidSpec(format!(
+                    "backend `{b_name}` `bank` host byte capacity overflows u64"
+                )));
+            }
+            if bank.hbm_mib.checked_mul(MIB).is_none() {
+                return Err(ServingRenderError::InvalidSpec(format!(
+                    "backend `{b_name}` `bank.hbmMiB` byte capacity overflows u64"
+                )));
+            }
+            if bank.lfu_half_life == Some(0) {
+                return Err(ServingRenderError::InvalidSpec(format!(
+                    "backend `{b_name}` `bank.lfuHalfLife` must be >= 1 when specified"
+                )));
+            }
         }
 
         if let Some(disk) = backend.prompt_cache_disk.as_ref() {
@@ -1203,9 +1190,7 @@ fn render_one_backend(
                 detail: "`spec.snapshot` requires `spec.store`".to_string(),
             });
         }
-        if let Some(bank) = backend.bank.as_ref()
-            && bank != &fwe_operator_api::ServingBankSpec::default()
-        {
+        if backend.bank.is_some() {
             return Err(ServingRenderError::InvalidSpec(format!(
                 "backend `{b_name}` configures expert `bank`, but FweModel `{model_name}` has no `spec.store`"
             )));
@@ -1217,24 +1202,83 @@ fn render_one_backend(
         }
     }
 
-    // Cross-validate against optional `FweNode` capabilities (`systemBytes` and `device.orderId`).
+    // Cross-validate against optional `FweNode` capabilities (`vendor`, `deviceResource`, `device.orderId`, `systemBytes`).
+    let mut node_adopted_device_resource: Option<String> = None;
     if let Some(fwe_node) = node
         && let Some(node_st) = fwe_node.status.as_ref()
     {
-        if let Some(node_order) = node_st
-            .device
-            .as_ref()
-            .and_then(|d| d.order_id.as_deref())
-            .filter(|s| !s.is_empty())
-            && node_order != backend.canary.order_id
-        {
-            return Err(ServingRenderError::OrderMismatch {
-                backend: b_name.to_string(),
-                node: backend.node.clone(),
-                canary_order_id: backend.canary.order_id.clone(),
-                node_order_id: node_order.to_string(),
-            });
+        if let Some(want_vendor) = expected_vendor_for_kind(backend.compute.kind) {
+            let node_is_probed = node_st
+                .conditions
+                .iter()
+                .any(|c| c.type_ == CONDITION_PROBED && c.status == ConditionStatus::True)
+                || node_st.driver.is_some();
+            match node_st.vendor {
+                Some(actual_vendor) if actual_vendor != want_vendor => {
+                    return Err(ServingRenderError::NodeHardwareMismatch {
+                        backend: b_name.to_string(),
+                        node: backend.node.clone(),
+                        detail: format!(
+                            "compute.kind `{}` requires vendor `{want_vendor:?}`, but FweNode reports `{actual_vendor:?}`",
+                            compute_kind_cli_flag(backend.compute.kind)
+                        ),
+                    });
+                }
+                None if node_is_probed => {
+                    return Err(ServingRenderError::NodeHardwareMismatch {
+                        backend: b_name.to_string(),
+                        node: backend.node.clone(),
+                        detail: format!(
+                            "compute.kind `{}` requires an accelerator, but probed FweNode reports no GPU vendor",
+                            compute_kind_cli_flag(backend.compute.kind)
+                        ),
+                    });
+                }
+                _ => {}
+            }
+
+            if let Some(node_res) = node_st.device_resource.as_deref().filter(|s| !s.is_empty()) {
+                if let Some(explicit_gpu) = backend.resources.gpu.as_ref() {
+                    if explicit_gpu.resource != node_res {
+                        return Err(ServingRenderError::NodeHardwareMismatch {
+                            backend: b_name.to_string(),
+                            node: backend.node.clone(),
+                            detail: format!(
+                                "`resources.gpu.resource` `{}` disagrees with FweNode `deviceResource` `{node_res}`",
+                                explicit_gpu.resource
+                            ),
+                        });
+                    }
+                } else if device_resource_matches_compute_kind(node_res, backend.compute.kind) {
+                    node_adopted_device_resource = Some(node_res.to_string());
+                } else {
+                    return Err(ServingRenderError::NodeHardwareMismatch {
+                        backend: b_name.to_string(),
+                        node: backend.node.clone(),
+                        detail: format!(
+                            "FweNode `deviceResource` `{node_res}` is incompatible with compute.kind `{}`",
+                            compute_kind_cli_flag(backend.compute.kind)
+                        ),
+                    });
+                }
+            }
+
+            if let Some(node_order) = node_st
+                .device
+                .as_ref()
+                .and_then(|d| d.order_id.as_deref())
+                .filter(|s| !s.is_empty())
+                && node_order != backend.canary.order_id
+            {
+                return Err(ServingRenderError::OrderMismatch {
+                    backend: b_name.to_string(),
+                    node: backend.node.clone(),
+                    canary_order_id: backend.canary.order_id.clone(),
+                    node_order_id: node_order.to_string(),
+                });
+            }
         }
+
         if let Some(mem) = node_st.memory.as_ref() {
             let req_mem_bytes = parse_positive_k8s_memory_bytes(
                 &backend.resources.memory,
@@ -1712,8 +1756,12 @@ fn render_one_backend(
 
     let resolved_gpu: Option<(String, u32)> = match backend.resources.gpu.as_ref() {
         Some(g) => Some((g.resource.clone(), g.count)),
-        None => default_device_resource_for_kind(backend.compute.kind)
-            .map(|res| (res.to_string(), 1_u32)),
+        None => node_adopted_device_resource
+            .map(|res| (res, 1_u32))
+            .or_else(|| {
+                default_device_resource_for_kind(backend.compute.kind)
+                    .map(|res| (res.to_string(), 1_u32))
+            }),
     };
     let mut requests = BTreeMap::new();
     requests.insert("cpu".to_string(), Quantity(backend.resources.cpu.clone()));
@@ -1895,10 +1943,10 @@ pub fn render_serving(
     bundle: &RenderBundle,
 ) -> Result<Vec<RenderedBackendResources>, ServingRenderError> {
     let serving_name = serving.name_any();
-    if serving_name.is_empty() {
-        return Err(ServingRenderError::InvalidSpec(
-            "`metadata.name` on FweServing must be non-empty".to_string(),
-        ));
+    if !is_dns1123_subdomain(&serving_name) {
+        return Err(ServingRenderError::InvalidSpec(format!(
+            "`metadata.name` `{serving_name}` on FweServing must be a valid DNS-1123 subdomain"
+        )));
     }
     let namespace = serving
         .metadata
@@ -1906,6 +1954,11 @@ pub fn render_serving(
         .as_deref()
         .filter(|s| !s.is_empty())
         .unwrap_or("default");
+    if !is_dns1123_label(namespace) {
+        return Err(ServingRenderError::InvalidSpec(format!(
+            "`metadata.namespace` `{namespace}` on FweServing must be a valid DNS-1123 label"
+        )));
+    }
 
     validate_fweserving_spec(&serving.spec)?;
 
@@ -1984,14 +2037,59 @@ pub fn format_rendered_resources_yaml(
     Ok(docs.join("---\n"))
 }
 
-fn verify_schema_known_fields(val: &Value, schema: &Value, field_path: &str) -> Result<(), String> {
+fn resolve_schema_ref<'a>(schema: &'a Value, root_schema: &'a Value) -> &'a Value {
+    let mut cur = schema;
+    for _ in 0..8 {
+        if let Some(ref_str) = cur.get("$ref").and_then(Value::as_str)
+            && let Some(def_name) = ref_str
+                .strip_prefix("#/$defs/")
+                .or_else(|| ref_str.strip_prefix("#/definitions/"))
+            && let Some(target) = root_schema
+                .get("$defs")
+                .and_then(|d| d.get(def_name))
+                .or_else(|| root_schema.get("definitions").and_then(|d| d.get(def_name)))
+        {
+            cur = target;
+            continue;
+        }
+        if let Some(all_of) = cur.get("allOf").and_then(Value::as_array)
+            && let Some(first_non_null) = all_of
+                .iter()
+                .find(|s| s.get("type") != Some(&Value::String("null".to_string())))
+        {
+            cur = first_non_null;
+            continue;
+        }
+        if let Some(any_of) = cur
+            .get("anyOf")
+            .or_else(|| cur.get("oneOf"))
+            .and_then(Value::as_array)
+            && let Some(non_null) = any_of
+                .iter()
+                .find(|s| s.get("type") != Some(&Value::String("null".to_string())))
+        {
+            cur = non_null;
+            continue;
+        }
+        break;
+    }
+    cur
+}
+
+fn verify_schema_known_fields(
+    val: &Value,
+    schema: &Value,
+    root_schema: &Value,
+    field_path: &str,
+) -> Result<(), String> {
+    let resolved = resolve_schema_ref(schema, root_schema);
     match val {
         Value::Object(map) => {
-            if let Some(props) = schema.get("properties").and_then(Value::as_object) {
-                let allow_additional = schema
+            if let Some(props) = resolved.get("properties").and_then(Value::as_object) {
+                let allow_additional = resolved
                     .get("additionalProperties")
                     .is_some_and(|ap| ap.as_bool() == Some(true) || ap.is_object());
-                let additional_schema = schema
+                let additional_schema = resolved
                     .get("additionalProperties")
                     .filter(|ap| ap.is_object());
                 for (k, child_val) in map {
@@ -2001,16 +2099,26 @@ fn verify_schema_known_fields(val: &Value, schema: &Value, field_path: &str) -> 
                         format!("{field_path}.{k}")
                     };
                     if let Some(prop_schema) = props.get(k) {
-                        verify_schema_known_fields(child_val, prop_schema, &next_path)?;
+                        verify_schema_known_fields(
+                            child_val,
+                            prop_schema,
+                            root_schema,
+                            &next_path,
+                        )?;
                     } else if allow_additional {
                         if let Some(add_sch) = additional_schema {
-                            verify_schema_known_fields(child_val, add_sch, &next_path)?;
+                            verify_schema_known_fields(
+                                child_val,
+                                add_sch,
+                                root_schema,
+                                &next_path,
+                            )?;
                         }
                     } else {
                         return Err(format!("unknown field `{k}` at `{field_path}`"));
                     }
                 }
-            } else if let Some(add_sch) = schema
+            } else if let Some(add_sch) = resolved
                 .get("additionalProperties")
                 .filter(|ap| ap.is_object())
             {
@@ -2020,16 +2128,16 @@ fn verify_schema_known_fields(val: &Value, schema: &Value, field_path: &str) -> 
                     } else {
                         format!("{field_path}.{k}")
                     };
-                    verify_schema_known_fields(child_val, add_sch, &next_path)?;
+                    verify_schema_known_fields(child_val, add_sch, root_schema, &next_path)?;
                 }
             }
             Ok(())
         }
         Value::Array(items) => {
-            if let Some(item_schema) = schema.get("items") {
+            if let Some(item_schema) = resolved.get("items") {
                 for (idx, item) in items.iter().enumerate() {
                     let next_path = format!("{field_path}[{idx}]");
-                    verify_schema_known_fields(item, item_schema, &next_path)?;
+                    verify_schema_known_fields(item, item_schema, root_schema, &next_path)?;
                 }
             }
             Ok(())
@@ -2038,7 +2146,7 @@ fn verify_schema_known_fields(val: &Value, schema: &Value, field_path: &str) -> 
     }
 }
 
-fn build_crd_schemas_by_kind() -> Result<BTreeMap<String, Value>, ServingRenderError> {
+fn build_crd_schemas_by_kind() -> Result<(BTreeMap<String, Value>, Value), ServingRenderError> {
     let mut out = BTreeMap::new();
     for crd in all_crds().into_values() {
         let kind = crd.spec.names.kind;
@@ -2053,12 +2161,44 @@ fn build_crd_schemas_by_kind() -> Result<BTreeMap<String, Value>, ServingRenderE
             out.insert(kind, val);
         }
     }
-    Ok(out)
+    let meta_schema = serde_json::to_value(schemars::schema_for!(ObjectMeta))
+        .map_err(|e| ServingRenderError::YamlSerialize(e.to_string()))?;
+    Ok((out, meta_schema))
+}
+
+fn validate_cr_identity(
+    file_path: &Path,
+    kind: &str,
+    name: &str,
+    namespace: Option<&str>,
+) -> Result<(), ServingRenderError> {
+    if name.is_empty() {
+        return Err(ServingRenderError::YamlParse {
+            path: file_path.to_path_buf(),
+            detail: format!("{kind} is missing `metadata.name`"),
+        });
+    }
+    if !is_dns1123_subdomain(name) {
+        return Err(ServingRenderError::YamlParse {
+            path: file_path.to_path_buf(),
+            detail: format!("{kind} `metadata.name` `{name}` is not a valid DNS-1123 subdomain"),
+        });
+    }
+    if let Some(ns) = namespace
+        && !is_dns1123_label(ns)
+    {
+        return Err(ServingRenderError::YamlParse {
+            path: file_path.to_path_buf(),
+            detail: format!("{kind} `metadata.namespace` `{ns}` is not a valid DNS-1123 label"),
+        });
+    }
+    Ok(())
 }
 
 fn ingest_yaml_file(
     file_path: &Path,
     crd_schemas: &BTreeMap<String, Value>,
+    object_meta_schema: &Value,
     bundle: &mut RenderBundle,
 ) -> Result<(), ServingRenderError> {
     let content = fs::read_to_string(file_path).map_err(|err| ServingRenderError::Io {
@@ -2076,61 +2216,84 @@ fn ingest_yaml_file(
         if doc.is_null() {
             continue;
         }
-        let Some(api_version) = doc.get("apiVersion").and_then(Value::as_str) else {
-            continue;
+        let Some(top_map) = doc.as_object() else {
+            return Err(ServingRenderError::YamlParse {
+                path: file_path.to_path_buf(),
+                detail: "YAML document must be a mapping".to_string(),
+            });
         };
-        if api_version != target_api_version {
-            if api_version.starts_with(&format!("{API_GROUP}/")) {
+        let kind_opt = top_map.get("kind").and_then(Value::as_str);
+        let is_fwe_kind = matches!(
+            kind_opt,
+            Some("FweServing" | "FweModel" | "FweExpertPlacement" | "FweNode")
+        );
+        let api_version_opt = top_map.get("apiVersion").and_then(Value::as_str);
+        let is_fwe_group = api_version_opt
+            .is_some_and(|av| av == API_GROUP || av.starts_with(&format!("{API_GROUP}/")));
+
+        if api_version_opt != Some(target_api_version.as_str()) {
+            if is_fwe_kind || is_fwe_group {
+                let found_av = top_map
+                    .get("apiVersion")
+                    .map_or_else(|| "<missing>".to_string(), ToString::to_string);
                 return Err(ServingRenderError::YamlParse {
                     path: file_path.to_path_buf(),
                     detail: format!(
-                        "unsupported apiVersion `{api_version}`; expected `{target_api_version}`"
+                        "unsupported or missing apiVersion {found_av} for kind `{}`; expected `{target_api_version}`",
+                        kind_opt.unwrap_or("<missing>")
                     ),
                 });
             }
             continue;
         }
-        if let Some(top_map) = doc.as_object() {
-            for top_key in top_map.keys() {
-                if !matches!(
-                    top_key.as_str(),
-                    "apiVersion" | "kind" | "metadata" | "spec" | "status"
-                ) {
-                    return Err(ServingRenderError::YamlParse {
-                        path: file_path.to_path_buf(),
-                        detail: format!("unknown top-level field `{top_key}`"),
-                    });
-                }
+
+        for top_key in top_map.keys() {
+            if !matches!(
+                top_key.as_str(),
+                "apiVersion" | "kind" | "metadata" | "spec" | "status"
+            ) {
+                return Err(ServingRenderError::YamlParse {
+                    path: file_path.to_path_buf(),
+                    detail: format!("unknown top-level field `{top_key}`"),
+                });
             }
         }
-        let kind = doc
-            .get("kind")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_string();
+        let kind = kind_opt.unwrap_or("").to_string();
+
+        if let Some(meta_val) = doc.get("metadata") {
+            verify_schema_known_fields(
+                meta_val,
+                object_meta_schema,
+                object_meta_schema,
+                "metadata",
+            )
+            .map_err(|detail| ServingRenderError::YamlParse {
+                path: file_path.to_path_buf(),
+                detail,
+            })?;
+        }
 
         if let Some(crd_schema) = crd_schemas.get(&kind) {
             if let Some(spec_val) = doc.get("spec")
                 && let Some(spec_schema) = crd_schema.get("properties").and_then(|p| p.get("spec"))
             {
-                verify_schema_known_fields(spec_val, spec_schema, "spec").map_err(|detail| {
-                    ServingRenderError::YamlParse {
+                verify_schema_known_fields(spec_val, spec_schema, crd_schema, "spec").map_err(
+                    |detail| ServingRenderError::YamlParse {
                         path: file_path.to_path_buf(),
                         detail,
-                    }
-                })?;
+                    },
+                )?;
             }
             if let Some(status_val) = doc.get("status")
                 && !status_val.is_null()
                 && let Some(status_schema) =
                     crd_schema.get("properties").and_then(|p| p.get("status"))
             {
-                verify_schema_known_fields(status_val, status_schema, "status").map_err(
-                    |detail| ServingRenderError::YamlParse {
+                verify_schema_known_fields(status_val, status_schema, crd_schema, "status")
+                    .map_err(|detail| ServingRenderError::YamlParse {
                         path: file_path.to_path_buf(),
                         detail,
-                    },
-                )?;
+                    })?;
             }
         }
 
@@ -2142,18 +2305,13 @@ fn ingest_yaml_file(
                         detail: err.to_string(),
                     })?;
                 let name = obj.name_any();
-                if name.is_empty() {
-                    return Err(ServingRenderError::YamlParse {
-                        path: file_path.to_path_buf(),
-                        detail: "FweServing is missing `metadata.name`".to_string(),
-                    });
-                }
                 let ns = obj
                     .metadata
                     .namespace
                     .clone()
                     .filter(|s| !s.is_empty())
                     .unwrap_or_else(|| "default".to_string());
+                validate_cr_identity(file_path, &kind, &name, Some(&ns))?;
                 obj.metadata.namespace = Some(ns.clone());
                 if bundle
                     .servings
@@ -2174,18 +2332,13 @@ fn ingest_yaml_file(
                         detail: err.to_string(),
                     })?;
                 let name = obj.name_any();
-                if name.is_empty() {
-                    return Err(ServingRenderError::YamlParse {
-                        path: file_path.to_path_buf(),
-                        detail: "FweModel is missing `metadata.name`".to_string(),
-                    });
-                }
                 let ns = obj
                     .metadata
                     .namespace
                     .clone()
                     .filter(|s| !s.is_empty())
                     .unwrap_or_else(|| "default".to_string());
+                validate_cr_identity(file_path, &kind, &name, Some(&ns))?;
                 obj.metadata.namespace = Some(ns.clone());
                 if bundle
                     .models
@@ -2206,18 +2359,13 @@ fn ingest_yaml_file(
                         detail: err.to_string(),
                     })?;
                 let name = obj.name_any();
-                if name.is_empty() {
-                    return Err(ServingRenderError::YamlParse {
-                        path: file_path.to_path_buf(),
-                        detail: "FweExpertPlacement is missing `metadata.name`".to_string(),
-                    });
-                }
                 let ns = obj
                     .metadata
                     .namespace
                     .clone()
                     .filter(|s| !s.is_empty())
                     .unwrap_or_else(|| "default".to_string());
+                validate_cr_identity(file_path, &kind, &name, Some(&ns))?;
                 obj.metadata.namespace = Some(ns.clone());
                 if bundle
                     .placements
@@ -2238,12 +2386,7 @@ fn ingest_yaml_file(
                         detail: err.to_string(),
                     })?;
                 let name = obj.name_any();
-                if name.is_empty() {
-                    return Err(ServingRenderError::YamlParse {
-                        path: file_path.to_path_buf(),
-                        detail: "FweNode is missing `metadata.name`".to_string(),
-                    });
-                }
+                validate_cr_identity(file_path, &kind, &name, None)?;
                 if bundle.nodes.insert(name.clone(), obj).is_some() {
                     return Err(ServingRenderError::DuplicateManifest {
                         kind,
@@ -2269,11 +2412,11 @@ pub fn load_render_bundle(from_path: &Path) -> Result<RenderBundle, ServingRende
         path: from_path.to_path_buf(),
         detail: err.to_string(),
     })?;
-    let crd_schemas = build_crd_schemas_by_kind()?;
+    let (crd_schemas, object_meta_schema) = build_crd_schemas_by_kind()?;
     let mut bundle = RenderBundle::default();
 
     if meta.is_file() {
-        ingest_yaml_file(from_path, &crd_schemas, &mut bundle)?;
+        ingest_yaml_file(from_path, &crd_schemas, &object_meta_schema, &mut bundle)?;
         return Ok(bundle);
     }
 
@@ -2287,18 +2430,18 @@ pub fn load_render_bundle(from_path: &Path) -> Result<RenderBundle, ServingRende
             detail: err.to_string(),
         })?;
         let path = entry.path();
-        let ft = entry.file_type().map_err(|err| ServingRenderError::Io {
-            path: path.clone(),
-            detail: err.to_string(),
-        })?;
-        if !ft.is_file() {
-            continue;
-        }
         if path
             .file_name()
             .and_then(|n| n.to_str())
             .is_some_and(|n| n.starts_with('.'))
         {
+            continue;
+        }
+        let target_meta = fs::metadata(&path).map_err(|err| ServingRenderError::Io {
+            path: path.clone(),
+            detail: err.to_string(),
+        })?;
+        if !target_meta.is_file() {
             continue;
         }
         let is_yaml = path
@@ -2312,7 +2455,7 @@ pub fn load_render_bundle(from_path: &Path) -> Result<RenderBundle, ServingRende
     yaml_files.sort();
 
     for file_path in &yaml_files {
-        ingest_yaml_file(file_path, &crd_schemas, &mut bundle)?;
+        ingest_yaml_file(file_path, &crd_schemas, &object_meta_schema, &mut bundle)?;
     }
     Ok(bundle)
 }
@@ -2705,9 +2848,9 @@ metadata:
         let mut cpu_with_bank =
             cpu_bundle.servings[&("inference".to_string(), "qwen4-cpu".to_string())].clone();
         cpu_with_bank.spec.backends[0].bank = Some(fwe_operator_api::ServingBankSpec {
-            host_mib: 0,
+            host_mib: 1024,
             hbm_mib: 0,
-            reserve_mib: Some(1024),
+            reserve_mib: Some(512),
             lfu_half_life: None,
             second_chance: None,
         });
@@ -2740,6 +2883,218 @@ metadata:
         ));
         let disambiguated = render_serving_from_path(tmp_ns.path(), "qwen4-cpu", Some("ns-b"))?;
         assert!(disambiguated.contains("namespace: ns-b"));
+        Ok(())
+    }
+
+    #[test]
+    fn enforces_node_vendor_device_resource_cpu_on_gpu_node_metadata_schema_symlinks_and_quantities()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use fwe_operator_api::{ComputeKind, GpuVendor};
+
+        use super::validate_fweserving_spec;
+
+        // 1. Cross-vendor mismatch (AMD `hip` backend targeting Intel `level-zero` FweNode that shares `ieee-lane32@v1`).
+        let mut l0_bundle = load_render_bundle(&testdata_dir().join("render/level-zero"))?;
+        let mut hip_on_intel =
+            l0_bundle.servings[&("inference".to_string(), "qwen4-l0".to_string())].clone();
+        hip_on_intel.spec.backends[0].compute.kind = ComputeKind::Hip;
+        assert!(matches!(
+            render_serving(&hip_on_intel, &l0_bundle),
+            Err(ServingRenderError::NodeHardwareMismatch { .. })
+        ));
+
+        // 2. `LevelZero` adopts `gpu.intel.com/xe` automatically from `FweNode.status.deviceResource`,
+        // while explicit `resources.gpu.resource: gpu.intel.com/i915` on an `xe` node is rejected.
+        if let Some(st) = l0_bundle
+            .nodes
+            .get_mut("node-l0")
+            .and_then(|n| n.status.as_mut())
+        {
+            st.device_resource = Some("gpu.intel.com/xe".to_string());
+        }
+        let l0_srv = l0_bundle.servings[&("inference".to_string(), "qwen4-l0".to_string())].clone();
+        let xe_rendered = render_serving(&l0_srv, &l0_bundle)?;
+        let xe_reqs = xe_rendered[0]
+            .deployment
+            .spec
+            .as_ref()
+            .and_then(|s| s.template.spec.as_ref())
+            .and_then(|p| p.containers[0].resources.as_ref())
+            .and_then(|r| r.requests.as_ref())
+            .ok_or("missing requests")?;
+        assert_eq!(
+            xe_reqs.get("gpu.intel.com/xe").map(|q| q.0.as_str()),
+            Some("1")
+        );
+
+        let mut mismatch_gpu_res = l0_srv.clone();
+        mismatch_gpu_res.spec.backends[0].resources.gpu =
+            Some(fwe_operator_api::ServingGpuResourceSpec {
+                resource: "gpu.intel.com/i915".to_string(),
+                count: 1,
+            });
+        assert!(matches!(
+            render_serving(&mismatch_gpu_res, &l0_bundle),
+            Err(ServingRenderError::NodeHardwareMismatch { .. })
+        ));
+
+        // 3. `compute.kind: cpu` (`ggml-cpu-neon@...`) pinned to a node that ALSO has a probed GPU `FweNode`
+        // succeeds (while still checking `systemBytes`!), without false `OrderMismatch` against the GPU `orderId`.
+        let mut cpu_on_gpu_node = l0_srv;
+        cpu_on_gpu_node.spec.backends[0].compute = fwe_operator_api::ComputeSpec {
+            kind: ComputeKind::Cpu,
+            arch: None,
+        };
+        cpu_on_gpu_node.spec.backends[0].canary.order_id = "ggml-cpu-neon@028082ef8".to_string();
+        let cpu_ok = render_serving(&cpu_on_gpu_node, &l0_bundle)?;
+        assert!(
+            cpu_ok[0]
+                .deployment
+                .spec
+                .as_ref()
+                .and_then(|s| s.template.spec.as_ref())
+                .and_then(|p| p.containers[0].resources.as_ref())
+                .and_then(|r| r.limits.as_ref())
+                .is_none()
+        );
+        // Probed node with `vendor: None` rejects accelerator backends.
+        if let Some(st) = l0_bundle
+            .nodes
+            .get_mut("node-l0")
+            .and_then(|n| n.status.as_mut())
+        {
+            st.vendor = None;
+            st.device_resource = None;
+        }
+        assert!(matches!(
+            render_serving(&hip_on_intel, &l0_bundle),
+            Err(ServingRenderError::NodeHardwareMismatch { .. })
+        ));
+        let _ = GpuVendor::Intel;
+
+        // 4. `metadata.namspace` typo, missing/wrong `apiVersion` on FWE kinds, and symlinked YAML files.
+        let tmp_meta = tempfile::tempdir()?;
+        fs::write(
+            tmp_meta.path().join("meta-typo.yaml"),
+            format!(
+                r#"apiVersion: {API_GROUP}/{API_VERSION}
+kind: FweModel
+metadata:
+  name: m
+  namspace: production
+spec:
+  family: qwen4
+  quant: Q4_K_M
+  files:
+    - path: a.gguf
+      sha256: "444444444444444444444444444444444444444444444444444444444444444c"
+"#
+            ),
+        )?;
+        let meta_err = load_render_bundle(tmp_meta.path());
+        assert!(
+            matches!(meta_err, Err(ServingRenderError::YamlParse { ref detail, .. }) if detail.contains("namspace")),
+            "expected metadata.namspace rejection, got {meta_err:?}"
+        );
+
+        let tmp_kind = tempfile::tempdir()?;
+        fs::write(
+            tmp_kind.path().join("bad-group.yaml"),
+            r"apiVersion: fwe.example.invalid/v1alpha1
+kind: FweServing
+metadata:
+  name: bad
+",
+        )?;
+        assert!(matches!(
+            load_render_bundle(tmp_kind.path()),
+            Err(ServingRenderError::YamlParse { .. })
+        ));
+
+        #[cfg(unix)]
+        {
+            let tmp_sym_src = tempfile::tempdir()?;
+            let tmp_sym_dir = tempfile::tempdir()?;
+            let target_file = testdata_dir().join("render/cpu/manifests.yaml");
+            let copied = tmp_sym_src.path().join("real.yaml");
+            fs::copy(&target_file, &copied)?;
+            std::os::unix::fs::symlink(&copied, tmp_sym_dir.path().join("linked.yaml"))?;
+            let sym_rendered = render_serving_from_path(tmp_sym_dir.path(), "qwen4-cpu", None)?;
+            assert_eq!(
+                sym_rendered,
+                fs::read_to_string(testdata_dir().join("golden/serving-cpu.yaml"))?
+            );
+        }
+
+        // 5. Quantity, `hostPath`, standalone `mmproj`, `addr`, and `bank` validation guards.
+        let sm90_bundle = load_render_bundle(&testdata_dir().join("render/cuda-sm90"))?;
+        let sm90_srv =
+            sm90_bundle.servings[&("inference".to_string(), "glm-flash-sm90".to_string())].clone();
+
+        for bad_cpu in ["1e3m", "0.1m", "1e300", "0", "-1"] {
+            let mut s = sm90_srv.clone();
+            s.spec.backends[0].resources.cpu = bad_cpu.to_string();
+            assert!(
+                validate_fweserving_spec(&s.spec).is_err(),
+                "expected bad cpu `{bad_cpu}` to fail"
+            );
+        }
+        for ok_mem in ["48e9", ".5Gi", "48.500000000000000000000000000000Gi"] {
+            let mut s = sm90_srv.clone();
+            s.spec.backends[0].resources.memory = ok_mem.to_string();
+            assert!(
+                validate_fweserving_spec(&s.spec).is_ok(),
+                "expected valid K8s memory quantity `{ok_mem}` to pass"
+            );
+        }
+        for bad_path in ["/", "///", "/srv/cache/"] {
+            let mut s = sm90_srv.clone();
+            if let Some(d) = s.spec.backends[0].prompt_cache_disk.as_mut() {
+                d.host_path = bad_path.to_string();
+            }
+            assert!(
+                validate_fweserving_spec(&s.spec).is_err(),
+                "expected bad hostPath `{bad_path}` to fail"
+            );
+        }
+        for bad_mmproj in ["", "../escape.gguf", "/abs.gguf"] {
+            let mut s = sm90_srv.clone();
+            s.spec.backends[0].mmproj = Some(bad_mmproj.to_string());
+            assert!(
+                validate_fweserving_spec(&s.spec).is_err(),
+                "expected bad mmproj `{bad_mmproj}` to fail standalone validation"
+            );
+        }
+        let sm121_bundle = load_render_bundle(&testdata_dir().join("render/cuda-sm121"))?;
+        let sm121_srv =
+            sm121_bundle.servings[&("inference".to_string(), "glm-flash".to_string())].clone();
+        for bad_addr in ["192.0.2.11:+9600", "[not-ipv6]:9600", "box#comment:9600"] {
+            let mut s = sm121_srv.clone();
+            if let Some(rt) = s.spec.backends[0].remote_tier.as_mut() {
+                rt.boxes[0].addr = bad_addr.to_string();
+            }
+            assert!(
+                validate_fweserving_spec(&s.spec).is_err(),
+                "expected bad addr `{bad_addr}` to fail"
+            );
+        }
+        let mut zero_host_bank = sm90_srv.clone();
+        if let Some(b) = zero_host_bank.spec.backends[0].bank.as_mut() {
+            b.host_mib = 0;
+        }
+        assert!(validate_fweserving_spec(&zero_host_bank.spec).is_err());
+
+        let mut overflow_bank = sm90_srv.clone();
+        if let Some(b) = overflow_bank.spec.backends[0].bank.as_mut() {
+            b.host_mib = u64::MAX;
+        }
+        assert!(validate_fweserving_spec(&overflow_bank.spec).is_err());
+
+        let mut cpu_hbm = sm90_srv;
+        cpu_hbm.spec.backends[0].compute.kind = ComputeKind::Cpu;
+        cpu_hbm.spec.backends[0].resources.gpu = None;
+        assert!(validate_fweserving_spec(&cpu_hbm.spec).is_err());
+
         Ok(())
     }
 }

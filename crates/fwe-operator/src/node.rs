@@ -309,6 +309,111 @@ pub fn parse_k8s_memory_quantity(raw: &str) -> Option<u64> {
     eval_decimal_significand(s, 1, 0)
 }
 
+/// Parses a positive Kubernetes CPU `Quantity` string (for example `"500m"`, `"12"`, `"0.5"`, `"2k"`)
+/// into exact integer millicores (`1..=i64::MAX as u64`), rejecting zero, negative, sub-millicore
+/// fractions (`"0.1m"`, `"0.0001"`), and invalid combinations such as `"1e3m"`.
+#[must_use]
+pub fn parse_k8s_cpu_millicores(raw: &str) -> Option<u64> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.starts_with('-') {
+        return None;
+    }
+    let s = match trimmed.strip_prefix('+') {
+        Some(rest)
+            if rest
+                .bytes()
+                .next()
+                .is_some_and(|b| b.is_ascii_digit() || b == b'.') =>
+        {
+            rest
+        }
+        Some(_) => return None,
+        None => trimmed,
+    };
+
+    let binary_suffixes: &[(&str, u128)] = &[
+        ("Ki", 1024),
+        ("Mi", 1024_u128.pow(2)),
+        ("Gi", 1024_u128.pow(3)),
+        ("Ti", 1024_u128.pow(4)),
+        ("Pi", 1024_u128.pow(5)),
+        ("Ei", 1024_u128.pow(6)),
+    ];
+    let (num_part, binary_mult, exp10) = if let Some((n, mult)) = binary_suffixes
+        .iter()
+        .find_map(|&(suf, m)| s.strip_suffix(suf).map(|n| (n, m)))
+    {
+        (n, mult, 3_i32)
+    } else {
+        let decimal_suffixes: &[(&str, i32)] = &[
+            ("m", -3),
+            ("k", 3),
+            ("M", 6),
+            ("G", 9),
+            ("T", 12),
+            ("P", 15),
+            ("E", 18),
+        ];
+        if let Some((n, suf_exp)) = decimal_suffixes
+            .iter()
+            .find_map(|&(suf, e)| s.strip_suffix(suf).map(|n| (n, e)))
+        {
+            (n, 1_u128, suf_exp.checked_add(3)?)
+        } else if let Some((n, exp_part)) = s.split_once(['e', 'E']) {
+            let parsed_exp = exp_part.parse::<i32>().ok()?;
+            (n, 1_u128, parsed_exp.checked_add(3)?)
+        } else {
+            (s, 1_u128, 3_i32)
+        }
+    };
+
+    let millis = eval_exact_decimal_significand(num_part, binary_mult, exp10)?;
+    (millis <= i64::MAX as u64).then_some(millis)
+}
+
+fn eval_exact_decimal_significand(num_part: &str, binary_mult: u128, exp10: i32) -> Option<u64> {
+    if num_part.is_empty() {
+        return None;
+    }
+    let (int_str, frac_str) = match num_part.split_once('.') {
+        Some((i, f)) => (i, f),
+        None => (num_part, ""),
+    };
+    if int_str.is_empty() && frac_str.is_empty() {
+        return None;
+    }
+    if !int_str.bytes().all(|b| b.is_ascii_digit()) || !frac_str.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    let frac_trimmed = frac_str.trim_end_matches('0');
+    let frac_len = i32::try_from(frac_trimmed.len()).ok()?;
+    let combined_digits = format!("{int_str}{frac_trimmed}");
+    let trimmed_digits = combined_digits.trim_start_matches('0');
+    if trimmed_digits.is_empty() {
+        return None;
+    }
+    let significand = trimmed_digits.parse::<u128>().ok()?;
+    let net_exp10 = exp10.checked_sub(frac_len)?;
+    let scaled = significand.checked_mul(binary_mult)?;
+    let val_u128 = if net_exp10 >= 0 {
+        let pow = u32::try_from(net_exp10).ok()?;
+        let factor = 10_u128.checked_pow(pow)?;
+        scaled.checked_mul(factor)?
+    } else {
+        let pow = u32::try_from(net_exp10.checked_neg()?).ok()?;
+        let divisor = 10_u128.checked_pow(pow)?;
+        if !scaled.is_multiple_of(divisor) {
+            return None;
+        }
+        scaled / divisor
+    };
+    if val_u128 == 0 {
+        return None;
+    }
+    u64::try_from(val_u128).ok()
+}
+
 fn eval_decimal_significand(num_part: &str, binary_mult: u128, exp10: i32) -> Option<u64> {
     if num_part.is_empty() {
         return None;

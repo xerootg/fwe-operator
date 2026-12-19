@@ -190,8 +190,7 @@ pub enum CanaryResult {
 pub struct ServingRouterSpec {
     /// Name of the `llm-router` `ConfigMap` in the same namespace.
     pub config_map: String,
-    /// Ordered backend preference list applied once backends reach `Serving`.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    /// Non-empty ordered backend preference list applied once backends reach `Serving`.
     pub backend_order: Vec<String>,
 }
 
@@ -245,11 +244,11 @@ pub struct ServingSlotsSpec {
 }
 
 /// Host and HBM expert bank sizing and eviction parameters for one backend.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct ServingBankSpec {
-    /// Host RAM expert bank capacity in MiB (`--expert-bank-mib`).
-    #[serde(rename = "hostMiB", default)]
+    /// Host RAM expert bank capacity in MiB (`--expert-bank-mib`, must be `>= 1`).
+    #[serde(rename = "hostMiB")]
     pub host_mib: u64,
     /// Device HBM hot-tier bank capacity in MiB (`--expert-bank-hbm-mib`, `0` when disabled).
     #[serde(rename = "hbmMiB", default)]

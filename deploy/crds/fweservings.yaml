@@ -52,8 +52,7 @@ spec:
                           minimum: 0.0
                           type: integer
                         hostMiB:
-                          default: 0
-                          description: Host RAM expert bank capacity in MiB (`--expert-bank-mib`).
+                          description: Host RAM expert bank capacity in MiB (`--expert-bank-mib`, must be `>= 1`).
                           format: uint64
                           minimum: 0.0
                           type: integer
@@ -79,6 +78,8 @@ spec:
                           minimum: 0.0
                           nullable: true
                           type: integer
+                      required:
+                      - hostMiB
                       type: object
                     canary:
                       description: Canary gold table, arithmetic `orderId`, and soak requirement for this backend.
@@ -439,7 +440,7 @@ spec:
                 nullable: true
                 properties:
                   backendOrder:
-                    description: Ordered backend preference list applied once backends reach `Serving`.
+                    description: Non-empty ordered backend preference list applied once backends reach `Serving`.
                     items:
                       type: string
                     type: array
@@ -447,6 +448,7 @@ spec:
                     description: Name of the `llm-router` `ConfigMap` in the same namespace.
                     type: string
                 required:
+                - backendOrder
                 - configMap
                 type: object
             required:
