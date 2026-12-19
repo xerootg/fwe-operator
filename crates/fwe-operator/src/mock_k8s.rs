@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 use http::{Method, Request, Response, StatusCode};
 use k8s_openapi::api::batch::v1::{Job, JobCondition, JobStatus};
 use k8s_openapi::api::core::v1::{Pod, PodStatus};
-use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
+use k8s_openapi::apimachinery::pkg::apis::meta::v1::{ObjectMeta, OwnerReference};
 use kube::client::Body;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -98,8 +98,6 @@ impl MockApiserver {
     ) -> Result<(), serde_json::Error> {
         let jobs_col = format!("/apis/batch/v1/namespaces/{namespace}/jobs");
         let pods_col = format!("/api/v1/namespaces/{namespace}/pods");
-        let pod_name = format!("{job_name}-pod-0");
-
         let mut job: Job = {
             let guard = self.lock();
             let existing = guard
@@ -129,6 +127,13 @@ impl MockApiserver {
             ..Default::default()
         });
         self.seed(&jobs_col, &job)?;
+        let stored_job: Job = self.get_stored(&jobs_col, job_name).unwrap_or(job);
+        let job_uid = stored_job.metadata.uid.clone().unwrap_or_default();
+        let pod_name = if job_uid.is_empty() {
+            format!("{job_name}-pod-0")
+        } else {
+            format!("{job_name}-{job_uid}-pod-0")
+        };
 
         let mut labels = BTreeMap::new();
         labels.insert(
@@ -136,11 +141,29 @@ impl MockApiserver {
             job_name.to_string(),
         );
         labels.insert("job-name".to_string(), job_name.to_string());
+        let owner_references = if job_uid.is_empty() {
+            None
+        } else {
+            labels.insert(
+                "batch.kubernetes.io/controller-uid".to_string(),
+                job_uid.clone(),
+            );
+            labels.insert("controller-uid".to_string(), job_uid.clone());
+            Some(vec![OwnerReference {
+                api_version: "batch/v1".to_string(),
+                kind: "Job".to_string(),
+                name: job_name.to_string(),
+                uid: job_uid,
+                controller: Some(true),
+                block_owner_deletion: Some(true),
+            }])
+        };
         let pod = Pod {
             metadata: ObjectMeta {
                 name: Some(pod_name.clone()),
                 namespace: Some(namespace.to_string()),
                 labels: Some(labels),
+                owner_references,
                 ..Default::default()
             },
             status: Some(PodStatus {
@@ -197,19 +220,43 @@ impl MockApiserver {
         self.seed(&jobs_col, &job)?;
 
         if let Some(stdout) = pod_stdout {
+            let stored_job: Job = self.get_stored(&jobs_col, job_name).unwrap_or(job);
+            let job_uid = stored_job.metadata.uid.clone().unwrap_or_default();
             let pods_col = format!("/api/v1/namespaces/{namespace}/pods");
-            let pod_name = format!("{job_name}-pod-0");
+            let pod_name = if job_uid.is_empty() {
+                format!("{job_name}-pod-0")
+            } else {
+                format!("{job_name}-{job_uid}-pod-0")
+            };
             let mut labels = BTreeMap::new();
             labels.insert(
                 "batch.kubernetes.io/job-name".to_string(),
                 job_name.to_string(),
             );
             labels.insert("job-name".to_string(), job_name.to_string());
+            let owner_references = if job_uid.is_empty() {
+                None
+            } else {
+                labels.insert(
+                    "batch.kubernetes.io/controller-uid".to_string(),
+                    job_uid.clone(),
+                );
+                labels.insert("controller-uid".to_string(), job_uid.clone());
+                Some(vec![OwnerReference {
+                    api_version: "batch/v1".to_string(),
+                    kind: "Job".to_string(),
+                    name: job_name.to_string(),
+                    uid: job_uid,
+                    controller: Some(true),
+                    block_owner_deletion: Some(true),
+                }])
+            };
             let pod = Pod {
                 metadata: ObjectMeta {
                     name: Some(pod_name.clone()),
                     namespace: Some(namespace.to_string()),
                     labels: Some(labels),
+                    owner_references,
                     ..Default::default()
                 },
                 status: Some(PodStatus {
