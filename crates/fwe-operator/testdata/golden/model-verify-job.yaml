@@ -1,0 +1,120 @@
+apiVersion: batch/v1
+kind: Job
+metadata:
+  annotations:
+    fwe.xerootg.github.io/model-name: glm-5-3-flash-q2
+    fwe.xerootg.github.io/node-name: node-a
+    fwe.xerootg.github.io/spec-digest: cb76eae6039f139e
+  labels:
+    app.kubernetes.io/component: model-verify
+    app.kubernetes.io/managed-by: fwe-operator
+    fwe.xerootg.github.io/model: glm-5-3-flash-q2
+    fwe.xerootg.github.io/node: node-a
+  name: fwe-verify-glm-5-3-flash-q2-node-a-1cb41332e6893484
+  namespace: inference
+  ownerReferences:
+  - apiVersion: fwe.xerootg.github.io/v1alpha1
+    blockOwnerDeletion: true
+    controller: true
+    kind: FweModel
+    name: glm-5-3-flash-q2
+    uid: 00000000-0000-0000-0000-000000000001
+spec:
+  activeDeadlineSeconds: 3600
+  backoffLimit: 0
+  template:
+    metadata:
+      annotations:
+        fwe.xerootg.github.io/model-name: glm-5-3-flash-q2
+        fwe.xerootg.github.io/node-name: node-a
+        fwe.xerootg.github.io/spec-digest: cb76eae6039f139e
+      labels:
+        app.kubernetes.io/component: model-verify
+        app.kubernetes.io/managed-by: fwe-operator
+        fwe.xerootg.github.io/model: glm-5-3-flash-q2
+        fwe.xerootg.github.io/node: node-a
+    spec:
+      automountServiceAccountToken: false
+      containers:
+      - command:
+        - /bin/sh
+        - -c
+        - |
+          set -eu
+          json_str() {
+            printf '%s' "$1" | awk 'BEGIN { ORS=""; for (n = 1; n < 32; n++) ctrl[sprintf("%c", n)] = sprintf("\\u%04x", n); ctrl["\b"] = "\\b"; ctrl["\f"] = "\\f"; ctrl["\r"] = "\\r"; ctrl["\t"] = "\\t"; print "\"" } { if (NR > 1) print "\\n"; for (i = 1; i <= length($0); i++) { c = substr($0, i, 1); if (c == "\\") print "\\\\"; else if (c == "\"") print "\\\""; else if (c in ctrl) print ctrl[c]; else print c } } END { print "\"" }'
+          }
+          verify_file() {
+            rel="$1"; full="$2"; want="$3"; memo_sz="$4"; memo_mt="$5"; memo_sha="$6"
+            if [ ! -f "$full" ]; then
+              echo "missing regular file: $full" >&2
+              exit 1
+            fi
+            st="$(stat -Lc '%s %Y' "$full")"
+            sz="${st%% *}"
+            mt="${st#* }"
+            if [ -n "$memo_sha" ] && [ "$sz" = "$memo_sz" ] && [ "$mt" = "$memo_mt" ] && [ "$memo_sha" = "$want" ]; then
+              got="$memo_sha"
+            else
+              got="$(sha256sum "$full" | awk '{print tolower($1)}')"
+            fi
+            if [ "$got" != "$want" ]; then
+              echo "sha256 mismatch for $rel: expected $want, got $got" >&2
+              exit 1
+            fi
+            printf '{"path":"%s","sha256":"%s","sizeBytes":%s,"mtimeUnix":%s}' "$rel" "$got" "$sz" "$mt"
+          }
+          gguf_out="$(fwe inspect-gguf "$FWE_MODEL_DIR/"'GLM-5.3-Flash-UD-Q2_K_XL-00001-of-00002.gguf')"
+          store_out="$(fwe verify-store "$FWE_STORE_DIR/"'glm53flash-q2.k3xs' "$FWE_MODEL_DIR/"'GLM-5.3-Flash-UD-Q2_K_XL-00001-of-00002.gguf')"
+          store_json="$(verify_file 'glm53flash-q2.k3xs' "$FWE_STORE_DIR/"'glm53flash-q2.k3xs' '3333333333333333333333333333333333333333333333333333333333333333' '' '' '')"
+          files_json=""
+          item_json="$(verify_file 'GLM-5.3-Flash-UD-Q2_K_XL-00001-of-00002.gguf' "$FWE_MODEL_DIR/"'GLM-5.3-Flash-UD-Q2_K_XL-00001-of-00002.gguf' '1111111111111111111111111111111111111111111111111111111111111111' '' '' '')"
+          if [ -z "$files_json" ]; then files_json="$item_json"; else files_json="$files_json,$item_json"; fi
+          item_json="$(verify_file 'GLM-5.3-Flash-UD-Q2_K_XL-00002-of-00002.gguf' "$FWE_MODEL_DIR/"'GLM-5.3-Flash-UD-Q2_K_XL-00002-of-00002.gguf' '2222222222222222222222222222222222222222222222222222222222222222' '' '' '')"
+          if [ -z "$files_json" ]; then files_json="$item_json"; else files_json="$files_json,$item_json"; fi
+          snap_full="$FWE_SNAPSHOT_DIR/"'glm53flash-q2.k3sn'
+          if [ -f "$snap_full" ]; then
+            snap_st="$(stat -Lc '%s %Y' "$snap_full")"
+            snap_json="$(printf '{"path":"%s","present":true,"sizeBytes":%s,"mtimeUnix":%s}' 'glm53flash-q2.k3sn' "${snap_st%% *}" "${snap_st#* }")"
+          else
+            snap_json='{"path":"glm53flash-q2.k3sn","present":false}'
+          fi
+          printf '{"node":%s,"files":[%s],"store":%s,"snapshot":%s,"inspectGgufStdout":%s,"verifyStoreStdout":%s}\n' "$(json_str "$FWE_NODE_NAME")" "$files_json" "$store_json" "$snap_json" "$(json_str "$gguf_out")" "$(json_str "$store_out")"
+        env:
+        - name: FWE_NODE_NAME
+          value: node-a
+        - name: FWE_MODEL_DIR
+          value: /models
+        - name: FWE_STORE_DIR
+          value: /store
+        - name: FWE_SNAPSHOT_DIR
+          value: /snapshot
+        image: >-
+          ghcr.io/xerootg/fwe-engine@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+        name: verify-model
+        volumeMounts:
+        - mountPath: /models
+          name: models
+          readOnly: true
+        - mountPath: /store
+          name: store
+          readOnly: true
+        - mountPath: /snapshot
+          name: snapshot
+          readOnly: true
+      nodeSelector:
+        kubernetes.io/hostname: node-a
+      restartPolicy: Never
+      volumes:
+      - hostPath:
+          path: /srv/models/glm-5-3-flash/q2
+          type: Directory
+        name: models
+      - hostPath:
+          path: /srv/models/glm-5-3-flash/store
+          type: Directory
+        name: store
+      - hostPath:
+          path: /srv/models/glm-5-3-flash/store
+          type: Directory
+        name: snapshot

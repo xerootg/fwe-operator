@@ -17,7 +17,7 @@ All crates forbid `unsafe` code at compile time (`unsafe_code = "forbid"`).
 
 - [`crates/fwe-place`](crates/fwe-place): Pure routed-expert placement planner (`f53place` port calling `fwe_core::expert_bank` for bank slot arithmetic) and `.set` / `.idx` / `plan.json` encoders. Carries zero Kubernetes, filesystem, or network I/O dependencies.
 - [`crates/fwe-operator-api`](crates/fwe-operator-api): Custom Resource Definition types (`FweModel`, `FweServing`, `FweExpertPlacement`, `FweNode`) under API group `fwe.xerootg.github.io/v1alpha1`, OpenAPI v3 schema emission, and the `crdgen` binary writing [`deploy/crds/`](deploy/crds). Depends only on `kube`'s `derive` surface with no HTTP client, TLS stack, or controller runtime.
-- [`crates/fwe-operator`](crates/fwe-operator): The `fwe-operator` CLI binary (`fwe-operator crds`) and Kubernetes controller runtime boundary (`FweNode` NFD label snapshotting, sysfs/NVML/`fwe probe-node` capability parsing, and opt-in probe `Job` scheduling).
+- [`crates/fwe-operator`](crates/fwe-operator): The `fwe-operator` CLI binary (`fwe-operator crds`) and Kubernetes controller runtime boundary (`FweModel` verification `Job` scheduling with `(sizeBytes, mtimeUnix)` SHA-256 memoisation, `fwe inspect-gguf` / `fwe verify-store` parsing, and single-Job-per-node arbitration; `FweNode` NFD label snapshotting, sysfs/NVML/`fwe probe-node` capability parsing, and opt-in probe `Job` scheduling).
 
 ## Regenerating CRDs
 

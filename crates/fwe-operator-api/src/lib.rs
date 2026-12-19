@@ -157,10 +157,187 @@ pub enum ServingPhase {
     Serving,
 }
 
+/// Packed expert store binary container format (`k3xs-v1`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+pub enum StoreFormat {
+    /// K3XS version 1 packed MoE expert store (`k3xs-v1`).
+    #[serde(rename = "k3xs-v1")]
+    K3xsV1,
+}
+
+const fn default_true() -> bool {
+    true
+}
+
+/// One GGUF shard (or auxiliary projection GGUF) declared in [`FweModelSpec`].
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelFileSpec {
+    /// Relative file path inside the node's model `hostPath` directory.
+    pub path: String,
+    /// Expected 64-character hexadecimal SHA-256 digest of the file.
+    pub sha256: String,
+}
+
+/// Optional packed MoE expert store declared alongside the GGUF shards in [`FweModelSpec`].
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelStoreSpec {
+    /// Relative store file path inside the node's `storeHostPath` directory.
+    pub path: String,
+    /// Packed expert store format (`k3xs-v1`).
+    pub format: StoreFormat,
+    /// Expected 64-character hexadecimal SHA-256 digest of the store file.
+    pub sha256: String,
+}
+
+/// Warm-restore snapshot file metadata declared in [`FweModelSpec`].
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelSnapshotSpec {
+    /// Relative snapshot file path inside the node's `snapshotHostPath` (or `storeHostPath` / `hostPath`).
+    pub path: String,
+    /// When `true` (the default), absence of the snapshot file on disk does not fail model verification.
+    #[serde(default = "default_true")]
+    pub optional: bool,
+}
+
+/// Per-node local storage roots where [`FweModelSpec`] files reside.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelNodeRootSpec {
+    /// Target Kubernetes `Node` name holding this local copy of the model.
+    pub node: String,
+    /// Absolute host directory containing `spec.files` (mounted read-only at `/models` during verification).
+    pub host_path: String,
+    /// Absolute host directory containing `spec.store` (required when `spec.store` is present).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub store_host_path: Option<String>,
+    /// Optional absolute host directory containing `spec.snapshot` (defaults to `storeHostPath` or `hostPath`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot_host_path: Option<String>,
+}
+
+/// Recorded `(sha256, sizeBytes, mtimeUnix)` verification memo for one file on one node.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelFileMemo {
+    /// Relative file path matching [`ModelFileSpec::path`] or [`ModelStoreSpec::path`].
+    pub path: String,
+    /// Verified 64-character lowercase hexadecimal SHA-256 digest.
+    pub sha256: String,
+    /// File size in bytes observed by `stat` when the digest was verified.
+    pub size_bytes: u64,
+    /// File modification timestamp in Unix epoch seconds observed by `stat` when verified.
+    pub mtime_unix: i64,
+}
+
+/// Observed warm-restore snapshot status on a node.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelSnapshotStatus {
+    /// Relative snapshot file path matching [`ModelSnapshotSpec::path`].
+    pub path: String,
+    /// Whether the snapshot file exists as a regular file on the node.
+    pub present: bool,
+    /// Optional verified 64-character lowercase hexadecimal SHA-256 digest when present.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
+    /// File size in bytes when present.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size_bytes: Option<u64>,
+    /// File modification timestamp in Unix epoch seconds when present.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mtime_unix: Option<i64>,
+}
+
+/// Per-layer routed MoE expert matrix types and slice sizes recorded for [`FweExpertPlacement`].
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelRoutedLayerLayout {
+    /// Zero-based transformer layer index.
+    pub layer: u32,
+    /// Total number of routed experts in this layer.
+    pub n_experts: u32,
+    /// GGML storage type id of `ffn_gate_exps.weight`.
+    pub gate_type: u32,
+    /// GGML storage type id of `ffn_up_exps.weight`.
+    pub up_type: u32,
+    /// GGML storage type id of `ffn_down_exps.weight`.
+    pub down_type: u32,
+    /// Byte size of one expert's `gate` matrix slice.
+    pub gate_bytes: u64,
+    /// Byte size of one expert's `up` matrix slice.
+    pub up_bytes: u64,
+    /// Byte size of one expert's `down` matrix slice.
+    pub down_bytes: u64,
+}
+
+/// Per-node verification state recorded in [`FweModelStatus`].
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelNodeVerificationStatus {
+    /// Kubernetes `Node` name corresponding to [`ModelNodeRootSpec::node`].
+    pub node: String,
+    /// Whether all declared files, store, and required snapshot passed verification on this node.
+    pub verified: bool,
+    /// Verified model `hostPath` directory corresponding to [`ModelNodeRootSpec::host_path`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_path: Option<String>,
+    /// Verified store `storeHostPath` directory corresponding to [`ModelNodeRootSpec::store_host_path`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub store_host_path: Option<String>,
+    /// Verified snapshot `snapshotHostPath` directory corresponding to [`ModelNodeRootSpec::snapshot_host_path`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot_host_path: Option<String>,
+    /// Controller-stamped RFC 3339 timestamp when this node most recently passed verification.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verified_at: Option<String>,
+    /// Parsed `fwe verify-store` summary line when `spec.store` is configured.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub store_verify: Option<String>,
+    /// Parsed `fwe inspect-gguf` summary / tensor-type line.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gguf_types: Option<String>,
+    /// Per-file `(sha256, sizeBytes, mtimeUnix)` memos avoiding 100 GB shard re-hashes when unchanged.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<ModelFileMemo>,
+    /// Packed expert store `(sha256, sizeBytes, mtimeUnix)` memo when `spec.store` is configured.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub store: Option<ModelFileMemo>,
+    /// Observed warm-restore snapshot presence, size, and mtime when `spec.snapshot` is configured.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot: Option<ModelSnapshotStatus>,
+    /// `.metadata.generation` of the [`FweModel`] evaluated by the last completed or failed verify Job.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observed_generation: Option<i64>,
+    /// Controller-stamped RFC 3339 timestamp of the last terminal verification attempt (pass or fail).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_checked_at: Option<String>,
+    /// FNV-1a digest of the observed node file `(size, mtime)` snapshot evaluated by the last check.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_checked_stats_digest: Option<String>,
+    /// Kubernetes `metadata.uid` of the last terminal verify `Job` ingested for this node.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_verify_job_uid: Option<String>,
+    /// Diagnostic reason when verification on this node is pending, queued, or failed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+}
+
 /// Observed status subresource for [`FweModel`].
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct FweModelStatus {
+    /// Per-node verification status entries ordered to match `spec.roots`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub nodes: Vec<ModelNodeVerificationStatus>,
+    /// Optional routed-expert layer geometry extracted for [`FweExpertPlacement`] planning.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub routed_layers: Vec<ModelRoutedLayerLayout>,
+    /// Arithmetic reference order identifiers (`orderId`) for which canary gold ConfigMaps exist.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub gold_order_ids: Vec<String>,
     /// Reconciled model verification conditions (`Verified`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub conditions: Vec<Condition>,
@@ -312,7 +489,7 @@ mod crds {
 
     use super::{
         FweExpertPlacementStatus, FweModelStatus, FweNodeStatus, FweServingStatus, ModelFamily,
-        ServingPhase,
+        ModelFileSpec, ModelNodeRootSpec, ModelSnapshotSpec, ModelStoreSpec, ServingPhase,
     };
 
     fwe_custom_resource! {
@@ -321,13 +498,26 @@ mod crds {
             namespaced,
             status = "FweModelStatus"
         );
-        /// Declares a model architecture family and quantisation label tracked by `fwe-operator`.
+        /// Declares model weight files, optional K3XS expert store, optional warm-restore snapshot,
+        /// and per-node storage roots verified by `fwe-operator`.
         #[serde(rename_all = "camelCase")]
         pub struct FweModelSpec {
             /// Validated `fwe-engine` model architecture family.
             pub family: ModelFamily,
             /// Quantisation label (for example `UD-Q2_K_XL`).
             pub quant: String,
+            /// Ordered GGUF shards (first entry is the primary shard passed to `inspect-gguf` / `verify-store`)
+            /// plus any auxiliary projection files, each with its expected SHA-256 digest.
+            pub files: Vec<ModelFileSpec>,
+            /// Optional packed MoE expert store (`k3xs-v1`) verified against the primary GGUF shard.
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            pub store: Option<ModelStoreSpec>,
+            /// Optional warm-restore `.k3sn` snapshot file specification.
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            pub snapshot: Option<ModelSnapshotSpec>,
+            /// Per-node host directories where the model bytes reside on local storage.
+            #[serde(default, skip_serializing_if = "Vec::is_empty")]
+            pub roots: Vec<ModelNodeRootSpec>,
         }
     }
 
@@ -520,8 +710,11 @@ mod tests {
     use kube::Resource;
 
     use super::{
-        API_GROUP, API_VERSION, ApiError, FweExpertPlacement, FweModel, FweNode, FweServing,
-        all_crds, parse_crdgen_args, render_crds, sync_crd_dir, workspace_crd_dir,
+        API_GROUP, API_VERSION, ApiError, Condition, ConditionStatus, FweExpertPlacement, FweModel,
+        FweModelStatus, FweNode, FweServing, ModelFamily, ModelFileMemo, ModelFileSpec,
+        ModelNodeRootSpec, ModelNodeVerificationStatus, ModelRoutedLayerLayout, ModelSnapshotSpec,
+        ModelSnapshotStatus, ModelStoreSpec, StoreFormat, all_crds, parse_crdgen_args, render_crds,
+        sync_crd_dir, workspace_crd_dir,
     };
 
     #[test]
@@ -662,6 +855,138 @@ mod tests {
                 "committed deploy/crds/{filename} is out of date; regenerate with `cargo run -p fwe-operator-api --bin crdgen`"
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn fwemodel_spec_and_status_round_trip_yaml_and_defaults()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let yaml = format!(
+            r#"apiVersion: {API_GROUP}/{API_VERSION}
+kind: FweModel
+metadata:
+  name: glm-5-3-flash-q2
+  namespace: inference
+spec:
+  family: glm5
+  quant: UD-Q2_K_XL
+  files:
+    - path: GLM-5.3-Flash-UD-Q2_K_XL-00001-of-00002.gguf
+      sha256: 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+  store:
+    path: glm53flash-q2.k3xs
+    format: k3xs-v1
+    sha256: fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210
+  snapshot:
+    path: glm53flash-q2.k3sn
+  roots:
+    - node: node-a
+      hostPath: /srv/models/glm-q2
+      storeHostPath: /srv/models/store
+"#
+        );
+        let mut model: FweModel = serde_saphyr::from_str(&yaml)?;
+        assert_eq!(model.spec.family, ModelFamily::Glm5);
+        assert_eq!(model.spec.quant, "UD-Q2_K_XL");
+        assert_eq!(
+            model.spec.files,
+            vec![ModelFileSpec {
+                path: "GLM-5.3-Flash-UD-Q2_K_XL-00001-of-00002.gguf".to_string(),
+                sha256: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+                    .to_string(),
+            }]
+        );
+        assert_eq!(
+            model.spec.store,
+            Some(ModelStoreSpec {
+                path: "glm53flash-q2.k3xs".to_string(),
+                format: StoreFormat::K3xsV1,
+                sha256: "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210"
+                    .to_string(),
+            })
+        );
+        assert_eq!(
+            model.spec.snapshot,
+            Some(ModelSnapshotSpec {
+                path: "glm53flash-q2.k3sn".to_string(),
+                optional: true,
+            })
+        );
+        assert_eq!(
+            model.spec.roots,
+            vec![ModelNodeRootSpec {
+                node: "node-a".to_string(),
+                host_path: "/srv/models/glm-q2".to_string(),
+                store_host_path: Some("/srv/models/store".to_string()),
+                snapshot_host_path: None,
+            }]
+        );
+
+        model.status = Some(FweModelStatus {
+            nodes: vec![ModelNodeVerificationStatus {
+                node: "node-a".to_string(),
+                verified: true,
+                host_path: Some("/srv/models/glm-q2".to_string()),
+                store_host_path: Some("/srv/models/store".to_string()),
+                snapshot_host_path: None,
+                verified_at: Some("2026-12-19T12:00:00Z".to_string()),
+                store_verify: Some(
+                    "verify-store OK: layout equals the GGUF plan; 10752 records in 42 layers byte-equal (90000000000 bytes)".to_string(),
+                ),
+                gguf_types: Some(
+                    "GGUF v3 (2 shard(s)): 774 tensors (0 IQ4_XS), payload=103942.4 MiB".to_string(),
+                ),
+                files: vec![ModelFileMemo {
+                    path: "GLM-5.3-Flash-UD-Q2_K_XL-00001-of-00002.gguf".to_string(),
+                    sha256: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+                        .to_string(),
+                    size_bytes: 53_687_091_200,
+                    mtime_unix: 1_766_145_600,
+                }],
+                store: Some(ModelFileMemo {
+                    path: "glm53flash-q2.k3xs".to_string(),
+                    sha256: "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210"
+                        .to_string(),
+                    size_bytes: 90_000_000_000,
+                    mtime_unix: 1_766_145_600,
+                }),
+                snapshot: Some(ModelSnapshotStatus {
+                    path: "glm53flash-q2.k3sn".to_string(),
+                    present: false,
+                    sha256: None,
+                    size_bytes: None,
+                    mtime_unix: None,
+                }),
+                observed_generation: Some(1),
+                last_checked_at: Some("2026-12-19T12:00:00Z".to_string()),
+                last_checked_stats_digest: None,
+                last_verify_job_uid: Some("uid-1".to_string()),
+                message: None,
+            }],
+            routed_layers: vec![ModelRoutedLayerLayout {
+                layer: 3,
+                n_experts: 256,
+                gate_type: 17,
+                up_type: 17,
+                down_type: 18,
+                gate_bytes: 2_424_832,
+                up_bytes: 2_424_832,
+                down_bytes: 3_211_264,
+            }],
+            gold_order_ids: vec!["ieee-lane32@v1".to_string()],
+            conditions: vec![Condition {
+                type_: "Verified".to_string(),
+                status: ConditionStatus::True,
+                reason: "AllRootsVerified".to_string(),
+                message: "Verified 1 node root(s)".to_string(),
+                observed_generation: Some(1),
+                last_transition_time: Some("2026-12-19T12:00:00Z".to_string()),
+            }],
+        });
+
+        let encoded = serde_json::to_string(&model)?;
+        let decoded: FweModel = serde_json::from_str(&encoded)?;
+        assert_eq!(decoded, model);
         Ok(())
     }
 }
