@@ -1,0 +1,27 @@
+{
+  "arch": "amd64",
+  "vendor": "amd",
+  "driver": "amdgpu",
+  "pci_id": "1002:1586",
+  "device_name": "gfx1151",
+  "order_id": "ieee-lane32@v1",
+  "system_memory_bytes": 65712160768,
+  "vram_bytes": 137438953472,
+  "gtt_bytes": 33285996544,
+  "page_size_bytes": 4096,
+  "gpu_bandwidth_gbps": 241.5,
+  "cpu_bandwidth_gbps": 118.2,
+  "on_chip_sram_bytes": 65536,
+  "supported_formats": [
+    "Q8_0",
+    "Q4_K",
+    "Q5_K",
+    "Q6_K",
+    "Q2_K",
+    "Q3_K",
+    "IQ2_XS",
+    "IQ3_XXS",
+    "IQ4_XS"
+  ],
+  "measured_at": "2026-12-19T00:00:00Z"
+}

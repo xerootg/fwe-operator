@@ -184,10 +184,121 @@ pub struct FweExpertPlacementStatus {
     pub conditions: Vec<Condition>,
 }
 
-/// Observed status subresource for [`FweNode`].
+/// Node CPU instruction-set architecture reported by Kubernetes (`kubernetes.io/arch`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum NodeArch {
+    /// 64-bit x86 (`x86_64` / `amd64`).
+    Amd64,
+    /// 64-bit Arm (`aarch64` / `arm64`).
+    Arm64,
+}
+
+/// GPU hardware vendor discovered from NFD labels or a node probe.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum GpuVendor {
+    /// AMD GPU or unified APU (`1002:*`).
+    Amd,
+    /// Intel discrete or integrated GPU (`8086:*`).
+    Intel,
+    /// NVIDIA discrete or Grace-Hopper GPU (`10de:*`).
+    Nvidia,
+}
+
+/// Kernel GPU driver probed on a cluster node (`amdgpu`, `xe`, or `nvidia`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum GpuDriver {
+    /// Linux `amdgpu` DRM/KFD kernel driver.
+    Amdgpu,
+    /// Linux `xe` DRM kernel driver for Intel GPUs.
+    Xe,
+    /// NVIDIA proprietary/open kernel driver queried via NVML.
+    Nvidia,
+}
+
+/// Probed accelerator device identity and declared `fwe-engine` reference arithmetic order.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
+pub struct NodeDeviceInfo {
+    /// Normalized `<vendor>:<device>` lowercase hex PCI identifier (for example `1002:1586`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pci_id: Option<String>,
+    /// Hardware architecture or model name (for example `gfx1151`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// Backend arithmetic order identifier reported by `fwe probe-node` (for example `ieee-lane32@v1`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub order_id: Option<String>,
+}
+
+/// Node system memory, accelerator memory pools, and OS page size in bytes.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct NodeMemoryInfo {
+    /// Total OS-visible host RAM in bytes (`/proc/meminfo` `MemTotal` or Node capacity).
+    pub system_bytes: u64,
+    /// Device VRAM pool (or BIOS GPU carve-out on unified AMD APUs) in bytes; absent on shared-memory Intel `xe` iGPUs and unified-memory NVIDIA GPUs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vram_bytes: Option<u64>,
+    /// AMD `mem_info_gtt_total` GTT aperture in bytes; absent on `xe` and `nvidia`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gtt_bytes: Option<u64>,
+    /// Kernel virtual memory page size in bytes (for example `4096` or `65536`), set once probed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub page_size: Option<u64>,
+}
+
+/// Sustained streaming read bandwidth measured by an opt-in node probe Job.
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct NodeBandwidthInfo {
+    /// Sustained accelerator streaming read bandwidth in GB/s (`0.0` before measurement).
+    #[serde(rename = "gpuGBps")]
+    pub gpu_gbps: f64,
+    /// Sustained host CPU streaming read bandwidth in GB/s (`0.0` before measurement).
+    #[serde(rename = "cpuGBps")]
+    pub cpu_gbps: f64,
+    /// RFC 3339 timestamp of the bandwidth measurement (`None` when unmeasured).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub measured_at: Option<String>,
+}
+
+/// Observed status subresource for [`FweNode`].
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
 pub struct FweNodeStatus {
+    /// Node CPU architecture (`amd64` or `arm64`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub arch: Option<NodeArch>,
+    /// GPU hardware vendor (`amd`, `intel`, or `nvidia`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vendor: Option<GpuVendor>,
+    /// Probed kernel GPU driver (`amdgpu`, `xe`, or `nvidia`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub driver: Option<GpuDriver>,
+    /// Probed accelerator PCI id, device name, and `fwe-engine` arithmetic order id.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device: Option<NodeDeviceInfo>,
+    /// Host RAM, VRAM/GTT pools, and OS page size in bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory: Option<NodeMemoryInfo>,
+    /// Measured GPU and CPU memory bandwidth (`0.0` / `measuredAt: null` until probed).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bandwidth: Option<NodeBandwidthInfo>,
+    /// Kubernetes extended device resource advertised on the node (for example `amd.com/gpu`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_resource: Option<String>,
+    /// Required pod `runtimeClassName` when applicable (`nvidia` for NVIDIA, `None` otherwise).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime_class_name: Option<String>,
+    /// Controller-stamped RFC 3339 timestamp when the last successful probe was ingested.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_probed_at: Option<String>,
+    /// Kubernetes `metadata.uid` of the last terminal probe `Job` ingested or recorded by the operator.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_probe_job_uid: Option<String>,
     /// Reconciled node capability probe conditions (`Probed`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub conditions: Vec<Condition>,

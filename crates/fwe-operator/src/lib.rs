@@ -5,6 +5,10 @@ use std::io;
 use fwe_operator_api::{ApiError, render_crd_stream};
 use thiserror::Error;
 
+#[cfg(test)]
+pub(crate) mod mock_k8s;
+pub mod node;
+
 /// Top-level error type for `fwe-operator` commands and reconciliation.
 #[derive(Debug, Error)]
 pub enum OperatorError {
@@ -23,6 +27,10 @@ pub enum OperatorError {
     /// Kubernetes client or API server error.
     #[error("kubernetes client error: {0}")]
     Kube(#[source] Box<kube::Error>),
+
+    /// Controller reconciliation invariant or resource ownership conflict.
+    #[error("reconciliation error: {0}")]
+    Reconcile(String),
 }
 
 impl From<kube::Error> for OperatorError {

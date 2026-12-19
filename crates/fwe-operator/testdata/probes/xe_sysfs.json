@@ -1,0 +1,17 @@
+{
+  "arch": "amd64",
+  "page_size_bytes": 4096,
+  "proc_meminfo": "MemTotal:       65536000 kB\nMemFree:        58120000 kB\nMemAvailable:   60400000 kB\n",
+  "drm_uevent": "DRIVER=xe\nPCI_CLASS=30000\nPCI_ID=8086:7D51\nPCI_SUBSYS_ID=8086:2212\nPCI_SLOT_NAME=0000:00:02.0\n",
+  "drm_vendor": "0x8086\n",
+  "drm_device": "0x7d51\n",
+  "drm_entries": [
+    "vendor",
+    "device",
+    "uevent",
+    "tile0/gt0",
+    "tile0/gt1",
+    "numa_node",
+    "local_cpulist"
+  ]
+}

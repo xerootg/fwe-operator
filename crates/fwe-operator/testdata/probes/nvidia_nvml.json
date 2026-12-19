@@ -1,0 +1,11 @@
+{
+  "arch": "arm64",
+  "page_size_bytes": 65536,
+  "proc_meminfo": "MemTotal:       462422016 kB\nMemFree:        440100000 kB\nMemAvailable:   448200000 kB\n",
+  "nvml_device": {
+    "pci_id": "0x234210DE",
+    "name": "NVIDIA Hopper HBM3",
+    "memory_total_bytes": 103079215104,
+    "driver_version": "580.105.08"
+  }
+}
