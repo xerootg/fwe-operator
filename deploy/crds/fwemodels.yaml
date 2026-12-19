@@ -16,9 +16,9 @@ spec:
         description: Auto-generated derived type for FweModelSpec via `CustomResource`
         properties:
           spec:
-            description: >-
-              Declares a model architecture family and quantisation label tracked by
-              `fwe-operator`.
+            description: |-
+              Declares model weight files, optional K3XS expert store, optional warm-restore snapshot,
+              and per-node storage roots verified by `fwe-operator`.
             properties:
               family:
                 description: Validated `fwe-engine` model architecture family.
@@ -27,11 +27,100 @@ spec:
                 - qwen35
                 - qwen4
                 type: string
+              files:
+                description: |-
+                  Ordered GGUF shards (first entry is the primary shard passed to `inspect-gguf` / `verify-store`)
+                  plus any auxiliary projection files, each with its expected SHA-256 digest.
+                items:
+                  description: One GGUF shard (or auxiliary projection GGUF) declared in [`FweModelSpec`].
+                  properties:
+                    path:
+                      description: Relative file path inside the node's model `hostPath` directory.
+                      type: string
+                    sha256:
+                      description: Expected 64-character hexadecimal SHA-256 digest of the file.
+                      type: string
+                  required:
+                  - path
+                  - sha256
+                  type: object
+                type: array
               quant:
                 description: Quantisation label (for example `UD-Q2_K_XL`).
                 type: string
+              roots:
+                description: Per-node host directories where the model bytes reside on local storage.
+                items:
+                  description: Per-node local storage roots where [`FweModelSpec`] files reside.
+                  properties:
+                    hostPath:
+                      description: >-
+                        Absolute host directory containing `spec.files` (mounted read-only at `/models`
+                        during verification).
+                      type: string
+                    node:
+                      description: Target Kubernetes `Node` name holding this local copy of the model.
+                      type: string
+                    snapshotHostPath:
+                      description: >-
+                        Optional absolute host directory containing `spec.snapshot` (defaults to
+                        `storeHostPath` or `hostPath`).
+                      nullable: true
+                      type: string
+                    storeHostPath:
+                      description: >-
+                        Absolute host directory containing `spec.store` (required when `spec.store` is
+                        present).
+                      nullable: true
+                      type: string
+                  required:
+                  - hostPath
+                  - node
+                  type: object
+                type: array
+              snapshot:
+                description: Optional warm-restore `.k3sn` snapshot file specification.
+                nullable: true
+                properties:
+                  optional:
+                    default: true
+                    description: >-
+                      When `true` (the default), absence of the snapshot file on disk does not fail
+                      model verification.
+                    type: boolean
+                  path:
+                    description: >-
+                      Relative snapshot file path inside the node's `snapshotHostPath` (or
+                      `storeHostPath` / `hostPath`).
+                    type: string
+                required:
+                - path
+                type: object
+              store:
+                description: >-
+                  Optional packed MoE expert store (`k3xs-v1`) verified against the primary GGUF
+                  shard.
+                nullable: true
+                properties:
+                  format:
+                    description: Packed expert store format (`k3xs-v1`).
+                    enum:
+                    - k3xs-v1
+                    type: string
+                  path:
+                    description: Relative store file path inside the node's `storeHostPath` directory.
+                    type: string
+                  sha256:
+                    description: Expected 64-character hexadecimal SHA-256 digest of the store file.
+                    type: string
+                required:
+                - format
+                - path
+                - sha256
+                type: object
             required:
             - family
+            - files
             - quant
             type: object
           status:
@@ -73,6 +162,221 @@ spec:
                   - reason
                   - status
                   - type
+                  type: object
+                type: array
+              goldOrderIds:
+                description: >-
+                  Arithmetic reference order identifiers (`orderId`) for which canary gold
+                  ConfigMaps exist.
+                items:
+                  type: string
+                type: array
+              nodes:
+                description: Per-node verification status entries ordered to match `spec.roots`.
+                items:
+                  description: Per-node verification state recorded in [`FweModelStatus`].
+                  properties:
+                    files:
+                      description: >-
+                        Per-file `(sha256, sizeBytes, mtimeUnix)` memos avoiding 100 GB shard re-hashes
+                        when unchanged.
+                      items:
+                        description: >-
+                          Recorded `(sha256, sizeBytes, mtimeUnix)` verification memo for one file on one
+                          node.
+                        properties:
+                          mtimeUnix:
+                            description: >-
+                              File modification timestamp in Unix epoch seconds observed by `stat` when
+                              verified.
+                            format: int64
+                            type: integer
+                          path:
+                            description: Relative file path matching [`ModelFileSpec::path`] or [`ModelStoreSpec::path`].
+                            type: string
+                          sha256:
+                            description: Verified 64-character lowercase hexadecimal SHA-256 digest.
+                            type: string
+                          sizeBytes:
+                            description: File size in bytes observed by `stat` when the digest was verified.
+                            format: uint64
+                            minimum: 0.0
+                            type: integer
+                        required:
+                        - mtimeUnix
+                        - path
+                        - sha256
+                        - sizeBytes
+                        type: object
+                      type: array
+                    ggufTypes:
+                      description: Parsed `fwe inspect-gguf` summary / tensor-type line.
+                      nullable: true
+                      type: string
+                    lastCheckedAt:
+                      description: >-
+                        Controller-stamped RFC 3339 timestamp of the last terminal verification attempt
+                        (pass or fail).
+                      nullable: true
+                      type: string
+                    lastVerifyJobUid:
+                      description: >-
+                        Kubernetes `metadata.uid` of the last terminal verify `Job` ingested for this
+                        node.
+                      nullable: true
+                      type: string
+                    message:
+                      description: Diagnostic reason when verification on this node is pending, queued, or failed.
+                      nullable: true
+                      type: string
+                    node:
+                      description: Kubernetes `Node` name corresponding to [`ModelNodeRootSpec::node`].
+                      type: string
+                    observedGeneration:
+                      description: "`.metadata.generation` of the [`FweModel`] evaluated by the last completed or failed verify Job."
+                      format: int64
+                      nullable: true
+                      type: integer
+                    snapshot:
+                      description: >-
+                        Observed warm-restore snapshot presence, size, and mtime when `spec.snapshot`
+                        is configured.
+                      nullable: true
+                      properties:
+                        mtimeUnix:
+                          description: File modification timestamp in Unix epoch seconds when present.
+                          format: int64
+                          nullable: true
+                          type: integer
+                        path:
+                          description: Relative snapshot file path matching [`ModelSnapshotSpec::path`].
+                          type: string
+                        present:
+                          description: Whether the snapshot file exists as a regular file on the node.
+                          type: boolean
+                        sha256:
+                          description: >-
+                            Optional verified 64-character lowercase hexadecimal SHA-256 digest when
+                            present.
+                          nullable: true
+                          type: string
+                        sizeBytes:
+                          description: File size in bytes when present.
+                          format: uint64
+                          minimum: 0.0
+                          nullable: true
+                          type: integer
+                      required:
+                      - path
+                      - present
+                      type: object
+                    store:
+                      description: >-
+                        Packed expert store `(sha256, sizeBytes, mtimeUnix)` memo when `spec.store` is
+                        configured.
+                      nullable: true
+                      properties:
+                        mtimeUnix:
+                          description: >-
+                            File modification timestamp in Unix epoch seconds observed by `stat` when
+                            verified.
+                          format: int64
+                          type: integer
+                        path:
+                          description: Relative file path matching [`ModelFileSpec::path`] or [`ModelStoreSpec::path`].
+                          type: string
+                        sha256:
+                          description: Verified 64-character lowercase hexadecimal SHA-256 digest.
+                          type: string
+                        sizeBytes:
+                          description: File size in bytes observed by `stat` when the digest was verified.
+                          format: uint64
+                          minimum: 0.0
+                          type: integer
+                      required:
+                      - mtimeUnix
+                      - path
+                      - sha256
+                      - sizeBytes
+                      type: object
+                    storeVerify:
+                      description: Parsed `fwe verify-store` summary line when `spec.store` is configured.
+                      nullable: true
+                      type: string
+                    verified:
+                      description: >-
+                        Whether all declared files, store, and required snapshot passed verification on
+                        this node.
+                      type: boolean
+                    verifiedAt:
+                      description: >-
+                        Controller-stamped RFC 3339 timestamp when this node most recently passed
+                        verification.
+                      nullable: true
+                      type: string
+                  required:
+                  - node
+                  - verified
+                  type: object
+                type: array
+              routedLayers:
+                description: >-
+                  Optional routed-expert layer geometry extracted for [`FweExpertPlacement`]
+                  planning.
+                items:
+                  description: >-
+                    Per-layer routed MoE expert matrix types and slice sizes recorded for
+                    [`FweExpertPlacement`].
+                  properties:
+                    downBytes:
+                      description: Byte size of one expert's `down` matrix slice.
+                      format: uint64
+                      minimum: 0.0
+                      type: integer
+                    downType:
+                      description: GGML storage type id of `ffn_down_exps.weight`.
+                      format: uint32
+                      minimum: 0.0
+                      type: integer
+                    gateBytes:
+                      description: Byte size of one expert's `gate` matrix slice.
+                      format: uint64
+                      minimum: 0.0
+                      type: integer
+                    gateType:
+                      description: GGML storage type id of `ffn_gate_exps.weight`.
+                      format: uint32
+                      minimum: 0.0
+                      type: integer
+                    layer:
+                      description: Zero-based transformer layer index.
+                      format: uint32
+                      minimum: 0.0
+                      type: integer
+                    nExperts:
+                      description: Total number of routed experts in this layer.
+                      format: uint32
+                      minimum: 0.0
+                      type: integer
+                    upBytes:
+                      description: Byte size of one expert's `up` matrix slice.
+                      format: uint64
+                      minimum: 0.0
+                      type: integer
+                    upType:
+                      description: GGML storage type id of `ffn_up_exps.weight`.
+                      format: uint32
+                      minimum: 0.0
+                      type: integer
+                  required:
+                  - downBytes
+                  - downType
+                  - gateBytes
+                  - gateType
+                  - layer
+                  - nExperts
+                  - upBytes
+                  - upType
                   type: object
                 type: array
             type: object

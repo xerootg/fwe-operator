@@ -7,6 +7,7 @@ use thiserror::Error;
 
 #[cfg(test)]
 pub(crate) mod mock_k8s;
+pub mod model;
 pub mod node;
 
 /// Top-level error type for `fwe-operator` commands and reconciliation.

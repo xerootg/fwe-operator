@@ -345,16 +345,16 @@ impl MockApiserver {
         let guard = self.lock();
         if is_collection_path(base_path) {
             let selector = parse_label_selector(query);
-            let items: Vec<Value> = guard
-                .collections
-                .get(base_path)
-                .map(|m| {
-                    m.values()
-                        .filter(|obj| matches_label_selector(obj, &selector))
-                        .cloned()
-                        .collect()
-                })
-                .unwrap_or_default();
+            let mut items: Vec<Value> = Vec::new();
+            for (stored_col, map) in &guard.collections {
+                if collection_matches_list_path(stored_col, base_path) {
+                    items.extend(
+                        map.values()
+                            .filter(|obj| matches_label_selector(obj, &selector))
+                            .cloned(),
+                    );
+                }
+            }
             let list = json!({
                 "apiVersion": list_api_version(base_path),
                 "kind": "List",
@@ -751,6 +751,21 @@ fn is_collection_path(path: &str) -> bool {
             | ["apis", _, _, _]
             | ["apis", _, _, "namespaces", _, _]
     )
+}
+
+fn collection_matches_list_path(stored_col: &str, requested_col: &str) -> bool {
+    if stored_col == requested_col {
+        return true;
+    }
+    let req_segs: Vec<&str> = requested_col.trim_start_matches('/').split('/').collect();
+    let st_segs: Vec<&str> = stored_col.trim_start_matches('/').split('/').collect();
+    match (req_segs.as_slice(), st_segs.as_slice()) {
+        (["api", "v1", plural], ["api", "v1", "namespaces", _, s_plural]) => plural == s_plural,
+        (["apis", g, v, plural], ["apis", sg, sv, "namespaces", _, s_plural]) => {
+            g == sg && v == sv && plural == s_plural
+        }
+        _ => false,
+    }
 }
 
 fn split_item_path(path: &str) -> Option<(&str, &str)> {
