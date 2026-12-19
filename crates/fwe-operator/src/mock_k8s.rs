@@ -433,6 +433,9 @@ impl MockApiserver {
                 &format!("{name} not found"),
             );
         };
+        if let Some(err_resp) = check_resource_version_conflict(existing, &incoming, name) {
+            return err_resp;
+        }
 
         if is_status {
             if let Some(new_status) = incoming.get("status").cloned()
@@ -528,6 +531,9 @@ impl MockApiserver {
                 &format!("{name} not found"),
             );
         };
+        if let Some(err_resp) = check_resource_version_conflict(existing, &patch_val, name) {
+            return err_resp;
+        }
 
         if is_status {
             if let Some(patch_status) = patch_val.get("status") {
@@ -646,6 +652,34 @@ fn ensure_object_metadata(val: &mut Value, id: u64) {
                 m.insert("generation".to_string(), json!(1));
             }
         }
+    }
+}
+
+fn check_resource_version_conflict(
+    existing: &Value,
+    incoming: &Value,
+    name: &str,
+) -> Option<Response<Body>> {
+    let incoming_rv = incoming
+        .get("metadata")
+        .and_then(|m| m.get("resourceVersion"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())?;
+    let existing_rv = existing
+        .get("metadata")
+        .and_then(|m| m.get("resourceVersion"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    if incoming_rv != existing_rv {
+        Some(status_response(
+            StatusCode::CONFLICT,
+            "Conflict",
+            &format!(
+                "the object `{name}` has been modified (expected resourceVersion {incoming_rv}, current {existing_rv})"
+            ),
+        ))
+    } else {
+        None
     }
 }
 

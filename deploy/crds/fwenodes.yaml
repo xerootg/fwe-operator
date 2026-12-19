@@ -130,6 +130,18 @@ spec:
                 - nvidia
                 nullable: true
                 type: string
+              lastProbeJobUid:
+                description: >-
+                  Kubernetes `metadata.uid` of the last terminal probe `Job` ingested or recorded
+                  by the operator.
+                nullable: true
+                type: string
+              lastProbedAt:
+                description: >-
+                  Controller-stamped RFC 3339 timestamp when the last successful probe was
+                  ingested.
+                nullable: true
+                type: string
               memory:
                 description: Host RAM, VRAM/GTT pools, and OS page size in bytes.
                 nullable: true

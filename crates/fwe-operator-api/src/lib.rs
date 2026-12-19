@@ -293,6 +293,12 @@ pub struct FweNodeStatus {
     /// Required pod `runtimeClassName` when applicable (`nvidia` for NVIDIA, `None` otherwise).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub runtime_class_name: Option<String>,
+    /// Controller-stamped RFC 3339 timestamp when the last successful probe was ingested.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_probed_at: Option<String>,
+    /// Kubernetes `metadata.uid` of the last terminal probe `Job` ingested or recorded by the operator.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_probe_job_uid: Option<String>,
     /// Reconciled node capability probe conditions (`Probed`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub conditions: Vec<Condition>,
