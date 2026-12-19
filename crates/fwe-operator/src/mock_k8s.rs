@@ -306,7 +306,7 @@ impl MockApiserver {
         {
             let maybe_log = self.lock().pod_logs.get(&(ns, pod_name)).cloned();
             return match maybe_log {
-                Some(text) => text_response(StatusCode::OK, &text),
+                Some(text) => text_response(StatusCode::OK, &apply_pod_log_params(&text, &query)),
                 None => status_response(StatusCode::NOT_FOUND, "NotFound", "pod log not found"),
             };
         }
@@ -695,6 +695,41 @@ fn extract_name(val: &Value) -> Option<String> {
         .as_str()
         .filter(|s| !s.is_empty())
         .map(ToString::to_string)
+}
+
+fn apply_pod_log_params(text: &str, query: &str) -> String {
+    let mut tail_lines: Option<usize> = None;
+    let mut limit_bytes: Option<usize> = None;
+    for pair in query.split('&') {
+        if let Some(v) = pair.strip_prefix("tailLines=") {
+            tail_lines = v.parse::<usize>().ok();
+        } else if let Some(v) = pair.strip_prefix("limitBytes=") {
+            limit_bytes = v.parse::<usize>().ok();
+        }
+    }
+    let mut sliced = match tail_lines {
+        Some(n) => {
+            let has_trailing_nl = text.ends_with('\n');
+            let lines: Vec<&str> = text.lines().collect();
+            let start = lines.len().saturating_sub(n);
+            let mut out = lines[start..].join("\n");
+            if has_trailing_nl && !lines[start..].is_empty() {
+                out.push('\n');
+            }
+            out
+        }
+        None => text.to_string(),
+    };
+    if let Some(max_b) = limit_bytes
+        && sliced.len() > max_b
+    {
+        let mut end = max_b;
+        while end > 0 && !sliced.is_char_boundary(end) {
+            end -= 1;
+        }
+        sliced.truncate(end);
+    }
+    sliced
 }
 
 fn parse_pod_log_path(path: &str) -> Option<(String, String)> {

@@ -1789,7 +1789,13 @@ fn classify_job(job: &Job) -> JobPhase {
             .unwrap_or_else(|| "probe Job failed".to_string());
         return JobPhase::Failed(msg);
     }
-    if st.failed.unwrap_or(0) > 0 {
+    let backoff_limit = job
+        .spec
+        .as_ref()
+        .and_then(|s| s.backoff_limit)
+        .unwrap_or(6)
+        .max(0);
+    if st.active.unwrap_or(0) == 0 && st.failed.unwrap_or(0) > backoff_limit {
         return JobPhase::Failed("probe Job pod exited non-zero".to_string());
     }
     JobPhase::Running
@@ -1827,7 +1833,7 @@ async fn fetch_job_pod_log(
     };
     let log_params = LogParams {
         container: Some(PROBE_CONTAINER_NAME.to_string()),
-        tail_lines: Some(64),
+        tail_lines: Some(4096),
         limit_bytes: Some(262_144),
         ..Default::default()
     };
@@ -3379,7 +3385,7 @@ mod tests {
             .get_stored(&fwenodes_col, "node-f")
             .ok_or("missing FweNode node-f")?;
         let desired_st = current_f.status.clone().ok_or("missing status")?;
-        let fwenodes_api: kube::Api<FweNode> = kube::Api::all(client);
+        let fwenodes_api: kube::Api<FweNode> = kube::Api::all(client.clone());
         let stale_patch = super::patch_fwenode_status_if_changed(
             &fwenodes_api,
             "node-f",
@@ -3389,6 +3395,62 @@ mod tests {
         )
         .await;
         assert!(stale_patch.is_err());
+
+        // 6. Retrying manual Job (`backoffLimit: 2`, `failed: 1, active: 1`) stays `ProbeRunning`
+        // without poisoning `last_probe_job_uid`, then succeeds when retry pod #2 completes with
+        // >100 trailing driver teardown stderr lines!
+        let mut fn_g = super::new_fwe_node("node-g");
+        fn_g.spec = FweNodeSpec { probe: true };
+        server.seed(&fwenodes_col, &fn_g)?;
+        let mut retrying_job = super::build_node_probe_job(
+            "fwe-system",
+            &fn_g,
+            None,
+            Some(GpuVendor::Amd),
+            None,
+            Some(600),
+            &cfg.probe_image,
+        );
+        if let Some(spec) = retrying_job.spec.as_mut() {
+            spec.backoff_limit = Some(2);
+        }
+        retrying_job.status = Some(k8s_openapi::api::batch::v1::JobStatus {
+            active: Some(1),
+            failed: Some(1),
+            succeeded: Some(0),
+            ..Default::default()
+        });
+        server.seed(jobs_col, &retrying_job)?;
+
+        let out_retrying = reconcile_fwenode(&client, &cfg, "node-g", false, t0).await?;
+        assert_eq!(
+            out_retrying,
+            NodeReconcileOutcome::ProbeRunning {
+                job_name: "fwe-probe-node-g".to_string()
+            },
+            "retrying Job with active=1, failed=1 <= backoffLimit must stay ProbeRunning"
+        );
+
+        let amd_compact: serde_json::Value = serde_json::from_str(&amd_stdout)?;
+        let mut verbose_teardown_log = format!("{}\n", serde_json::to_string(&amd_compact)?);
+        for i in 0..100 {
+            verbose_teardown_log.push_str(&format!("driver teardown diagnostic line {i}\n"));
+        }
+        server.complete_job_with_log("fwe-system", "fwe-probe-node-g", &verbose_teardown_log)?;
+        let out_retry_done = reconcile_fwenode(
+            &client,
+            &cfg,
+            "node-g",
+            false,
+            t0 + jiff::SignedDuration::from_secs(10),
+        )
+        .await?;
+        assert_eq!(
+            out_retry_done,
+            NodeReconcileOutcome::ProbeCompleted {
+                job_name: "fwe-probe-node-g".to_string()
+            }
+        );
         Ok(())
     }
 }
