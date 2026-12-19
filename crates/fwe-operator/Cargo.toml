@@ -1,0 +1,22 @@
+[package]
+name = "fwe-operator"
+edition.workspace = true
+license.workspace = true
+version.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+clap.workspace = true
+fwe-operator-api.workspace = true
+fwe-place.workspace = true
+kube = { workspace = true, features = ["client", "runtime", "rustls-tls", "ring"] }
+thiserror.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+k8s-openapi.workspace = true
+serde-saphyr.workspace = true
