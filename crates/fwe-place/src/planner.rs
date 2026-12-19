@@ -694,11 +694,9 @@ pub fn overlap_tail(
             }
             None => ks.len(),
         };
-        #[allow(clippy::cast_precision_loss)]
-        let denom = ks.len() as f64;
+        let denom = u128::from(ks.len() as u64);
         for (i, &k) in ks.iter().take(n).enumerate() {
-            #[allow(clippy::cast_precision_loss)]
-            let rank = ((i + 1) as f64) / denom;
+            let rank = div_u128_to_f64(u128::from((i + 1) as u64), denom);
             tail.push((rank, k));
         }
     }
@@ -802,12 +800,14 @@ pub fn assign(
         }
     }
     outside.sort_by(|a, b| {
-        #[allow(clippy::cast_precision_loss)]
-        let da = (counts.get(a).copied().unwrap_or(0) as f64)
-            / (placeable_layers[&a.layer()].record_bytes() as f64);
-        #[allow(clippy::cast_precision_loss)]
-        let db = (counts.get(b).copied().unwrap_or(0) as f64)
-            / (placeable_layers[&b.layer()].record_bytes() as f64);
+        let da = div_u128_to_f64(
+            u128::from(counts.get(a).copied().unwrap_or(0)),
+            u128::from(placeable_layers[&a.layer()].record_bytes()),
+        );
+        let db = div_u128_to_f64(
+            u128::from(counts.get(b).copied().unwrap_or(0)),
+            u128::from(placeable_layers[&b.layer()].record_bytes()),
+        );
         db.total_cmp(&da).then_with(|| a.cmp(b))
     });
 

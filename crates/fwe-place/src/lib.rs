@@ -626,6 +626,27 @@ mod tests {
         assert!(json.contains("\"bank_mib\": 6.103515625e-05"));
         assert!(json.contains("\"box-\\u00e9\""));
         assert!(json.contains("5e-05"));
+
+        // Single-rounded density ordering in assign pass 0 (>2^53 counts):
+        // (738 * 2^50 - 63) / 738 = 2^50 - 0.125 < (246 * 2^50) / 246 = 2^50, so (4, 0) sorts ahead of (3, 0).
+        let mut big_layers = BTreeMap::new();
+        big_layers.insert(
+            3,
+            RoutedLayer::new(3, [17, 17, 18], [222, 222, 294], dummy, 1)?,
+        );
+        big_layers.insert(
+            4,
+            RoutedLayer::new(4, [17, 17, 18], [74, 74, 98], dummy, 1)?,
+        );
+        let mut big_counts = BTreeMap::new();
+        big_counts.insert(ExpertKey::new(3, 0), 738 * (1_u64 << 50) - 63);
+        big_counts.insert(ExpertKey::new(4, 0), 246 * (1_u64 << 50));
+        let big_box = vec![RemoteBoxSpec::new("a", 10_000, None)?];
+        let big_assigned = assign(&big_layers, &big_counts, &BTreeSet::new(), &big_box, &[]);
+        assert_eq!(
+            big_assigned[0].keys(),
+            &[ExpertKey::new(4, 0), ExpertKey::new(3, 0)]
+        );
         Ok(())
     }
 }
