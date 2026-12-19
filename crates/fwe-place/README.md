@@ -1,8 +1,9 @@
 # fwe-place
 
-Pure routed-expert placement planner and `.set` parser/formatter for `fwe-operator`.
+Pure routed-expert placement planner (`f53place` port) and `.set` / `.idx` / `plan.json` encoder for `fwe-operator`.
 
 ## Firewall and Licence
 
-- Zero Kubernetes, HTTP, or async runtime dependencies; all inputs and outputs are slices, strings, and deterministic value types.
-- Licensed under `AGPL-3.0-only` (see the workspace root [`LICENSE`](../../LICENSE)). Linking `GPL-3.0-only` crates from `fwe-engine` (`fwe-core`, `fwe-formats`) is permitted under GPLv3 section 13.
+- Depends only on `fwe-core` (pinned to `xerootg/fwe-engine` `main` for `fwe_core::expert_bank` slot sizing), `serde`, `serde_json`, and `thiserror`.
+- Zero Kubernetes, HTTP, async runtime, or filesystem I/O dependencies; all inputs are `&[u8]` GGUF headers, `&str` K3XS sidecar JSON, `&str` routing CSVs, and validated configuration structs.
+- Licensed under `AGPL-3.0-only` (see the workspace root [`LICENSE`](../../LICENSE)). Linking `GPL-3.0-only` `fwe-core` into this `AGPL-3.0-only` workspace is permitted under GPLv3 section 13.

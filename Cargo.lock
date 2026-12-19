@@ -549,6 +549,11 @@ dependencies = [
 ]
 
 [[package]]
+name = "fwe-core"
+version = "0.1.0"
+source = "git+https://github.com/xerootg/fwe-engine?rev=15c475c6b29f524afa478028cc6b02b4c79e66e8#15c475c6b29f524afa478028cc6b02b4c79e66e8"
+
+[[package]]
 name = "fwe-operator"
 version = "0.1.0"
 dependencies = [
@@ -580,6 +585,9 @@ dependencies = [
 name = "fwe-place"
 version = "0.1.0"
 dependencies = [
+ "fwe-core",
+ "serde",
+ "serde_json",
  "thiserror",
 ]
 
