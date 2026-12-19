@@ -1,0 +1,41 @@
+apiVersion: fwe.xerootg.github.io/v1alpha1
+kind: FweModel
+metadata:
+  name: qwen4-q4
+  namespace: inference
+spec:
+  family: qwen4
+  quant: Q4_K_M
+  files:
+    - path: Qwen4-27B-Q4_K_M.gguf
+      sha256: "444444444444444444444444444444444444444444444444444444444444444c"
+  roots:
+    - node: node-cpu
+      hostPath: /srv/models/qwen4
+---
+apiVersion: fwe.xerootg.github.io/v1alpha1
+kind: FweServing
+metadata:
+  name: qwen4-cpu
+  namespace: inference
+spec:
+  phase: Parked
+  backends:
+    - name: cpu
+      node: node-cpu
+      model: qwen4-q4
+      image: ghcr.io/xerootg/fwe-engine@sha256:1111111111111111111111111111111111111111111111111111111111111111
+      compute:
+        kind: cpu
+      threads: 16
+      slots:
+        count: 2
+        ctxPerSlot: 32768
+        reserve: 0
+      resources:
+        cpu: "16"
+        memory: 40Gi
+      canary:
+        orderId: ggml-cpu-neon@028082ef8
+        golds: qwen4-cpu-golds
+        soakHours: 1

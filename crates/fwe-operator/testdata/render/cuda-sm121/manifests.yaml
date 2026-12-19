@@ -1,0 +1,142 @@
+apiVersion: fwe.xerootg.github.io/v1alpha1
+kind: FweModel
+metadata:
+  name: glm-5-3-flash-q2
+  namespace: inference
+spec:
+  family: glm5
+  quant: UD-Q2_K_XL
+  files:
+    - path: GLM-5.3-Flash-UD-Q2_K_XL-00001-of-00004.gguf
+      sha256: 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+    - path: mmproj-BF16.gguf
+      sha256: 89abcdef0123456789abcdef0123456789abcdef0123456789abcdef01234567
+  store:
+    path: glm53flash-q2.k3xs
+    format: k3xs-v1
+    sha256: fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210
+  snapshot:
+    path: glm53flash-q2.k3sn
+    optional: true
+  roots:
+    - node: node-sm121
+      hostPath: /srv/glm-5.3-flash/q2
+      storeHostPath: /srv/glm-5.3-flash/store
+      snapshotHostPath: /srv/glm-5.3-flash/snapshot
+---
+apiVersion: fwe.xerootg.github.io/v1alpha1
+kind: FweExpertPlacement
+metadata:
+  name: glm-flash-boxes
+  namespace: inference
+spec:
+  model: glm-5-3-flash-q2
+  routing:
+    csv:
+      configMap: glm-flash-routing-csv
+    rank: decode
+  bank:
+    mib: 60000
+    alignMiB: 2
+    overlapMiB: 0
+  boxes:
+    - name: box-a
+      node: node-box-a
+      budgetGiB: 49.3
+    - name: box-b
+      node: node-box-b
+      budgetGiB: 49.3
+---
+apiVersion: fwe.xerootg.github.io/v1alpha1
+kind: FweNode
+metadata:
+  name: node-sm121
+spec:
+  probe: true
+status:
+  arch: arm64
+  vendor: nvidia
+  driver: nvidia
+  device:
+    pciId: "10de:2e12"
+    name: sm_121
+    orderId: cuda-mmvq-fourwarp-fastmath@028082ef8
+  memory:
+    systemBytes: 137438953472
+    pageSize: 4096
+  deviceResource: nvidia.com/gpu
+  runtimeClassName: nvidia
+---
+apiVersion: fwe.xerootg.github.io/v1alpha1
+kind: FweServing
+metadata:
+  name: glm-flash
+  namespace: inference
+  uid: serving-uid-sm121
+spec:
+  phase: Serving
+  autoPromote: true
+  router:
+    configMap: glm-router
+    backendOrder:
+      - sm90
+      - sm121
+  clients:
+    classesSecret: glm53-client-classes
+    apiKeySecret: glm-api-key
+    apiKeySecretKey: LLAMA_API_KEY
+  backends:
+    - name: sm121
+      node: node-sm121
+      model: glm-5-3-flash-q2
+      mmproj: mmproj-BF16.gguf
+      alias: glm-5.3-flash
+      image: ghcr.io/xerootg/fwe-engine@sha256:1111111111111111111111111111111111111111111111111111111111111111
+      compute:
+        kind: cuda
+        arch: sm_121
+      threads: 8
+      slots:
+        count: 5
+        perSlotCtx:
+          - 1048576
+          - 204800
+          - 204800
+          - 204800
+          - 204800
+        reserve: 1
+      bank:
+        hostMiB: 60000
+        hbmMiB: 0
+        reserveMiB: 6144
+        lfuHalfLife: 262144
+        secondChance: 3
+      promptCacheRamMiB: 0
+      promptCacheDisk:
+        hostPath: /srv/glm-5.3-flash/prompt-cache
+        maxMiB: 409600
+        minFreePct: 20
+        queue: 1
+      expertPlacement: glm-flash-boxes
+      remoteTier:
+        deadlineUs: 3000
+        rows: 8
+        boxes:
+          - name: box-a
+            addr: "192.0.2.11:9600"
+          - name: box-b
+            addr: "192.0.2.12:9600"
+      resources:
+        cpu: "12"
+        memory: 48Gi
+        gpu:
+          resource: nvidia.com/gpu
+          count: 1
+      runtimeClassName: nvidia
+      podLabels:
+        inference.example.invalid/backend-pool: active
+      terminationGracePeriodSeconds: 300
+      canary:
+        orderId: cuda-mmvq-fourwarp-fastmath@028082ef8
+        golds: glm-flash-cuda-q2-golds
+        soakHours: 24

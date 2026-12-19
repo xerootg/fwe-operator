@@ -1,0 +1,96 @@
+apiVersion: fwe.xerootg.github.io/v1alpha1
+kind: FweModel
+metadata:
+  name: glm-5-3-flash-q4
+  namespace: inference
+spec:
+  family: glm5
+  quant: UD-Q4_K_XL
+  files:
+    - path: GLM-5.3-Flash-UD-Q4_K_XL-00001-of-00004.gguf
+      sha256: "222222222222222222222222222222222222222222222222222222222222222a"
+    - path: mmproj-BF16.gguf
+      sha256: "89abcdef0123456789abcdef0123456789abcdef0123456789abcdef01234567"
+  store:
+    path: glm53flash-q4.k3xs
+    format: k3xs-v1
+    sha256: "333333333333333333333333333333333333333333333333333333333333333b"
+  snapshot:
+    path: glm53flash-q4.k3sn
+    optional: true
+  roots:
+    - node: node-sm90
+      hostPath: /srv/glm-5.3-flash/q4
+      storeHostPath: /srv/glm-5.3-flash/store-q4
+      snapshotHostPath: /srv/glm-5.3-flash/snapshot-q4
+---
+apiVersion: fwe.xerootg.github.io/v1alpha1
+kind: FweNode
+metadata:
+  name: node-sm90
+spec:
+  probe: true
+status:
+  arch: arm64
+  vendor: nvidia
+  driver: nvidia
+  device:
+    pciId: "10de:2342"
+    name: sm_90
+    orderId: cuda-mmvq-fourwarp-fastmath@028082ef8
+  memory:
+    systemBytes: 473520177152
+    vramBytes: 103079215104
+    pageSize: 65536
+  deviceResource: nvidia.com/gpu
+  runtimeClassName: nvidia
+---
+apiVersion: fwe.xerootg.github.io/v1alpha1
+kind: FweServing
+metadata:
+  name: glm-flash-sm90
+  namespace: inference
+  uid: serving-uid-sm90
+spec:
+  phase: Canary
+  router:
+    configMap: glm-router
+    backendOrder:
+      - sm90
+      - sm121
+  clients:
+    classesSecret: glm53-client-classes
+    apiKeySecret: glm-api-key
+  backends:
+    - name: sm90
+      node: node-sm90
+      model: glm-5-3-flash-q4
+      mmproj: mmproj-BF16.gguf
+      alias: glm-5.3-flash
+      image: ghcr.io/xerootg/fwe-engine@sha256:1111111111111111111111111111111111111111111111111111111111111111
+      compute:
+        kind: cuda
+        arch: sm_90
+      threads: 32
+      slots:
+        count: 5
+        ctxPerSlot: 1048576
+        reserve: 1
+      bank:
+        hostMiB: 189360
+        hbmMiB: 48000
+        lfuHalfLife: 262144
+        secondChance: 3
+      promptCacheRamMiB: 65536
+      promptCacheDisk:
+        hostPath: /srv/glm-5.3-flash/prompt-cache
+        maxMiB: 409600
+        minFreePct: 20
+        queue: 1
+      resources:
+        cpu: "32"
+        memory: 256Gi
+      canary:
+        orderId: cuda-mmvq-fourwarp-fastmath@028082ef8
+        golds: glm-flash-cuda-q4-golds
+        soakHours: 24

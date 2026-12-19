@@ -1,0 +1,219 @@
+apiVersion: v1
+kind: Service
+metadata:
+  annotations:
+    fwe.xerootg.github.io/backend-name: sm90
+    fwe.xerootg.github.io/serving-name: glm-flash-sm90
+  labels:
+    app.kubernetes.io/component: serving-backend
+    app.kubernetes.io/managed-by: fwe-operator
+    app.kubernetes.io/name: fwe-glm-flash-sm90-sm90
+    fwe.xerootg.github.io/backend: sm90
+    fwe.xerootg.github.io/serving: glm-flash-sm90
+  name: fwe-glm-flash-sm90-sm90
+  namespace: inference
+  ownerReferences:
+  - apiVersion: fwe.xerootg.github.io/v1alpha1
+    blockOwnerDeletion: true
+    controller: true
+    kind: FweServing
+    name: glm-flash-sm90
+    uid: serving-uid-sm90
+spec:
+  ports:
+  - name: http
+    port: 8080
+    protocol: TCP
+    targetPort: http
+  selector:
+    app.kubernetes.io/name: fwe-glm-flash-sm90-sm90
+    fwe.xerootg.github.io/backend: sm90
+    fwe.xerootg.github.io/serving: glm-flash-sm90
+  type: ClusterIP
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  annotations:
+    fwe.xerootg.github.io/backend-name: sm90
+    fwe.xerootg.github.io/serving-name: glm-flash-sm90
+  labels:
+    app.kubernetes.io/component: serving-backend
+    app.kubernetes.io/managed-by: fwe-operator
+    app.kubernetes.io/name: fwe-glm-flash-sm90-sm90
+    fwe.xerootg.github.io/backend: sm90
+    fwe.xerootg.github.io/serving: glm-flash-sm90
+  name: fwe-glm-flash-sm90-sm90
+  namespace: inference
+  ownerReferences:
+  - apiVersion: fwe.xerootg.github.io/v1alpha1
+    blockOwnerDeletion: true
+    controller: true
+    kind: FweServing
+    name: glm-flash-sm90
+    uid: serving-uid-sm90
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: fwe-glm-flash-sm90-sm90
+      fwe.xerootg.github.io/backend: sm90
+      fwe.xerootg.github.io/serving: glm-flash-sm90
+  strategy:
+    type: Recreate
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/component: serving-backend
+        app.kubernetes.io/managed-by: fwe-operator
+        app.kubernetes.io/name: fwe-glm-flash-sm90-sm90
+        fwe.xerootg.github.io/backend: sm90
+        fwe.xerootg.github.io/serving: glm-flash-sm90
+    spec:
+      containers:
+      - args:
+        - serve
+        - /models/GLM-5.3-Flash-UD-Q4_K_XL-00001-of-00004.gguf
+        - --mmproj
+        - /models/mmproj-BF16.gguf
+        - --alias
+        - glm-5.3-flash
+        - --host
+        - "0.0.0.0"
+        - --port
+        - "8080"
+        - --compute
+        - cuda
+        - --arch
+        - sm_90
+        - --threads
+        - "32"
+        - --parallel
+        - "5"
+        - --ctx-per-slot
+        - "1048576"
+        - --slot-reserve
+        - "1"
+        - --expert-store
+        - /store/glm53flash-q4.k3xs
+        - --expert-snapshot
+        - /snapshot/glm53flash-q4.k3sn
+        - --expert-bank-mib
+        - "189360"
+        - --expert-bank-hbm-mib
+        - "48000"
+        - --expert-lfu-half-life
+        - "262144"
+        - --expert-second-chance
+        - "3"
+        - --cache-ram-mib
+        - "65536"
+        - --prompt-cache-dir
+        - /prompt-cache
+        - --prompt-cache-mib
+        - "409600"
+        - --prompt-cache-min-free-pct
+        - "20"
+        - --prompt-cache-queue
+        - "1"
+        - --client-classes
+        - /client-classes/classes.txt
+        - --api-key-env
+        - FWE_API_KEY
+        command:
+        - /bin/sh
+        - -c
+        - ulimit -c 0 && exec fwe "$@"
+        - fwe
+        env:
+        - name: FWE_API_KEY
+          valueFrom:
+            secretKeyRef:
+              key: LLAMA_API_KEY
+              name: glm-api-key
+              optional: false
+        image: >-
+          ghcr.io/xerootg/fwe-engine@sha256:1111111111111111111111111111111111111111111111111111111111111111
+        imagePullPolicy: IfNotPresent
+        lifecycle:
+          preStop:
+            exec:
+              command:
+              - /bin/sh
+              - -c
+              - kill -INT 1; while kill -0 1 2>/dev/null; do sleep 1; done
+        name: fwe-engine
+        ports:
+        - containerPort: 8080
+          name: http
+          protocol: TCP
+        readinessProbe:
+          httpGet:
+            path: /health
+            port: http
+          periodSeconds: 15
+        resources:
+          limits:
+            nvidia.com/gpu: "1"
+          requests:
+            cpu: "32"
+            memory: 256Gi
+            nvidia.com/gpu: "1"
+        securityContext:
+          capabilities:
+            add:
+            - IPC_LOCK
+        startupProbe:
+          failureThreshold: 120
+          httpGet:
+            path: /health
+            port: http
+          periodSeconds: 30
+        volumeMounts:
+        - mountPath: /models
+          name: models
+          readOnly: true
+        - mountPath: /store
+          name: store
+          readOnly: true
+        - mountPath: /snapshot
+          name: snapshot
+        - mountPath: /prompt-cache
+          name: prompt-cache
+        - mountPath: /client-classes
+          name: client-classes
+          readOnly: true
+      nodeSelector:
+        kubernetes.io/hostname: node-sm90
+      runtimeClassName: nvidia
+      terminationGracePeriodSeconds: 300
+      tolerations:
+      - effect: NoSchedule
+        key: nvidia.com/gpu
+        operator: Equal
+        value: present
+      volumes:
+      - hostPath:
+          path: /srv/glm-5.3-flash/q4
+          type: Directory
+        name: models
+      - hostPath:
+          path: /srv/glm-5.3-flash/store-q4
+          type: Directory
+        name: store
+      - hostPath:
+          path: /srv/glm-5.3-flash/snapshot-q4
+          type: DirectoryOrCreate
+        name: snapshot
+      - hostPath:
+          path: /srv/glm-5.3-flash/prompt-cache
+          type: DirectoryOrCreate
+        name: prompt-cache
+      - name: client-classes
+        secret:
+          defaultMode: 256
+          items:
+          - key: classes.txt
+            path: classes.txt
+          optional: false
+          secretName: glm53-client-classes

@@ -1,0 +1,68 @@
+apiVersion: fwe.xerootg.github.io/v1alpha1
+kind: FweModel
+metadata:
+  name: glm-5-3-flash-q2-resident
+  namespace: inference
+spec:
+  family: glm5
+  quant: UD-Q2_K_XL
+  files:
+    - path: GLM-5.3-Flash-UD-Q2_K_XL-00001-of-00004.gguf
+      sha256: 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+  roots:
+    - node: node-gfx1151
+      hostPath: /srv/glm-5.3-flash/q2
+---
+apiVersion: fwe.xerootg.github.io/v1alpha1
+kind: FweNode
+metadata:
+  name: node-gfx1151
+spec:
+  probe: true
+status:
+  arch: amd64
+  vendor: amd
+  driver: amdgpu
+  device:
+    pciId: "1002:1586"
+    name: gfx1151
+    orderId: ieee-lane32@v1
+  memory:
+    systemBytes: 65498251264
+    vramBytes: 137438953472
+    gttBytes: 33285996544
+    pageSize: 4096
+  deviceResource: amd.com/gpu
+---
+apiVersion: fwe.xerootg.github.io/v1alpha1
+kind: FweServing
+metadata:
+  name: glm-flash-hip
+  namespace: inference
+  uid: serving-uid-hip
+spec:
+  phase: Canary
+  clients:
+    classesSecret: glm53-client-classes
+    apiKeySecret: glm-api-key
+  backends:
+    - name: gfx1151
+      node: node-gfx1151
+      model: glm-5-3-flash-q2-resident
+      alias: glm-5.3-flash
+      image: ghcr.io/xerootg/fwe-engine@sha256:1111111111111111111111111111111111111111111111111111111111111111
+      compute:
+        kind: hip
+        arch: gfx1151
+      threads: 16
+      slots:
+        count: 4
+        ctxPerSlot: 204800
+        reserve: 1
+      resources:
+        cpu: "16"
+        memory: 48Gi
+      canary:
+        orderId: ieee-lane32@v1
+        golds: glm-flash-ieee-q2-golds
+        soakHours: 24

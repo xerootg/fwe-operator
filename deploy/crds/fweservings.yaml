@@ -16,8 +16,417 @@ spec:
         description: Auto-generated derived type for FweServingSpec via `CustomResource`
         properties:
           spec:
-            description: Declares a logical serving resource and its target rollout phase.
+            description: |-
+              Declares one or more hardware-pinned `fwe-engine` serving backends, their exactness
+              canaries (`canary.orderId`), router membership order, and target rollout `phase`.
             properties:
+              autoPromote:
+                default: true
+                description: >-
+                  Whether the operator automatically promotes `Soaking` backends to `Serving`
+                  once `soakHours` elapse (default `true`).
+                type: boolean
+              backends:
+                description: Hardware-pinned `fwe-engine` backends managed by this `FweServing` resource.
+                items:
+                  description: >-
+                    One hardware-pinned `fwe-engine` serving backend Deployment specification
+                    within `FweServingSpec`.
+                  properties:
+                    alias:
+                      description: >-
+                        Optional OpenAI/Anthropic model alias (`--alias`; defaults to `model` when
+                        omitted).
+                      nullable: true
+                      type: string
+                    bank:
+                      description: Optional host and HBM expert bank sizing and LFU parameters.
+                      nullable: true
+                      properties:
+                        hbmMiB:
+                          default: 0
+                          description: >-
+                            Device HBM hot-tier bank capacity in MiB (`--expert-bank-hbm-mib`, `0` when
+                            disabled).
+                          format: uint64
+                          minimum: 0.0
+                          type: integer
+                        hostMiB:
+                          description: Host RAM expert bank capacity in MiB (`--expert-bank-mib`, must be `>= 1`).
+                          format: uint64
+                          minimum: 0.0
+                          type: integer
+                        lfuHalfLife:
+                          description: >-
+                            Optional decaying-LFU counter half-life in expert selections
+                            (`--expert-lfu-half-life`).
+                          format: uint64
+                          minimum: 0.0
+                          nullable: true
+                          type: integer
+                        reserveMiB:
+                          description: >-
+                            Optional host free-memory floor in MiB preserved by the elastic KV memory valve
+                            (`--expert-reserve-mib`).
+                          format: uint64
+                          minimum: 0.0
+                          nullable: true
+                          type: integer
+                        secondChance:
+                          description: Optional LFU eviction second-chance counter (`--expert-second-chance`).
+                          format: uint32
+                          minimum: 0.0
+                          nullable: true
+                          type: integer
+                      required:
+                      - hostMiB
+                      type: object
+                    canary:
+                      description: Canary gold table, arithmetic `orderId`, and soak requirement for this backend.
+                      properties:
+                        golds:
+                          description: >-
+                            Name of the `ConfigMap` in the same namespace holding the prompt -> expected
+                            digest gold table.
+                          type: string
+                        orderId:
+                          description: >-
+                            Reference arithmetic order identifier expected from `/props` and matched
+                            against `golds` (for example `ieee-lane32@v1`).
+                          type: string
+                        soakHours:
+                          default: 24
+                          description: >-
+                            Hours of zero-5xx, zero-restart spill traffic required in `Soaking` before
+                            promotion to `Serving` (default `24`).
+                          format: uint32
+                          minimum: 0.0
+                          type: integer
+                      required:
+                      - golds
+                      - orderId
+                      type: object
+                    compute:
+                      description: >-
+                        Hardware compute backend (`cuda`, `hip`, `level-zero`, or `cpu`) and target
+                        microarchitecture.
+                      properties:
+                        arch:
+                          description: >-
+                            Optional target microarchitecture identifier (for example `sm_90`, `sm_121`,
+                            `gfx1151`).
+                          nullable: true
+                          type: string
+                        kind:
+                          description: Accelerator backend family (`cuda`, `hip`, `level-zero`, or `cpu`).
+                          enum:
+                          - cuda
+                          - hip
+                          - level-zero
+                          - cpu
+                          type: string
+                      required:
+                      - kind
+                      type: object
+                    expertPlacement:
+                      description: >-
+                        Optional `FweExpertPlacement` in the same namespace supplying `<box>.set`
+                        `ConfigMap`s.
+                      nullable: true
+                      type: string
+                    image:
+                      description: Immutable container image reference (digest-pinned in production) running `fwe`.
+                      type: string
+                    mmproj:
+                      description: >-
+                        Optional multimodal projector GGUF path (must match an entry in
+                        `FweModel.spec.files`).
+                      nullable: true
+                      type: string
+                    model:
+                      description: >-
+                        Name of the `FweModel` in the same namespace providing verified shards, store,
+                        and snapshot paths.
+                      type: string
+                    name:
+                      description: >-
+                        Unique backend identifier within this `FweServing` (used in
+                        `Deployment`/`Service` names and `router.backendOrder`).
+                      type: string
+                    node:
+                      description: >-
+                        Target Kubernetes `Node` hostname (`kubernetes.io/hostname` selector and
+                        `FweModel.spec.roots` lookup key).
+                      type: string
+                    podLabels:
+                      additionalProperties:
+                        type: string
+                      description: >-
+                        Optional extra labels added to the Deployment's pod template metadata (for
+                        example existing `Service` selectors).
+                      type: object
+                    promptCacheDisk:
+                      description: Optional local NVMe disk prompt-cache tier configuration.
+                      nullable: true
+                      properties:
+                        hostPath:
+                          description: Absolute host directory mounted at `/prompt-cache` (`DirectoryOrCreate`).
+                          type: string
+                        maxMiB:
+                          description: Maximum on-disk prompt-cache size in MiB (`--prompt-cache-mib`).
+                          format: uint64
+                          minimum: 0.0
+                          type: integer
+                        minFreePct:
+                          default: 20
+                          description: >-
+                            Minimum filesystem free-space floor percentage (`--prompt-cache-min-free-pct`,
+                            default `20`).
+                          format: uint32
+                          minimum: 0.0
+                          type: integer
+                        queue:
+                          default: 1
+                          description: >-
+                            Maximum concurrent background slot serialization writes
+                            (`--prompt-cache-queue`, default `1`).
+                          format: uint32
+                          minimum: 0.0
+                          type: integer
+                      required:
+                      - hostPath
+                      - maxMiB
+                      type: object
+                    promptCacheRamMiB:
+                      description: Optional in-RAM prompt cache capacity in MiB (`--cache-ram-mib`).
+                      format: uint64
+                      minimum: 0.0
+                      nullable: true
+                      type: integer
+                    remoteTier:
+                      description: >-
+                        Optional remote expert box tier configuration (`remote.conf` `ConfigMap` +
+                        `/placement` mount).
+                      nullable: true
+                      properties:
+                        boxes:
+                          description: Ordered remote expert boxes written to `remote.conf`.
+                          items:
+                            description: >-
+                              One remote expert box endpoint entry rendered into the backend's `remote.conf`
+                              `ConfigMap`.
+                            properties:
+                              addr:
+                                description: "`<ip-or-dns>:<port>` TCP endpoint of the remote expert server."
+                                type: string
+                              deadlineUs:
+                                description: Optional per-box RPC deadline override in microseconds.
+                                format: uint64
+                                minimum: 0.0
+                                nullable: true
+                                type: integer
+                              name:
+                                description: >-
+                                  Box identifier matching `<box>.set` (and `FweExpertPlacement.spec.boxes[].name`
+                                  when paired).
+                                type: string
+                              rows:
+                                description: Optional per-box maximum late rows per layer override.
+                                format: uint32
+                                minimum: 0.0
+                                nullable: true
+                                type: integer
+                              weight:
+                                description: Optional per-box scheduling weight override.
+                                format: uint32
+                                minimum: 0.0
+                                nullable: true
+                                type: integer
+                            required:
+                            - addr
+                            - name
+                            type: object
+                          type: array
+                        deadlineUs:
+                          description: >-
+                            Default per-layer remote response deadline in microseconds (`defaults
+                            deadline_us=...`).
+                          format: uint64
+                          minimum: 0.0
+                          type: integer
+                        rows:
+                          description: Optional default maximum late rows per box per layer (`defaults ... rows=...`).
+                          format: uint32
+                          minimum: 0.0
+                          nullable: true
+                          type: integer
+                        setHostPath:
+                          description: >-
+                            Optional read-only `hostPath` directory containing `<box>.set` files; when
+                            omitted, `/placement` projects `FweExpertPlacement` set `ConfigMap`s.
+                          nullable: true
+                          type: string
+                      required:
+                      - boxes
+                      - deadlineUs
+                      type: object
+                    resources:
+                      description: CPU, memory request, and accelerator device resource sizing.
+                      properties:
+                        cpu:
+                          description: Kubernetes CPU request quantity (for example `"12"`).
+                          type: string
+                        gpu:
+                          description: >-
+                            Optional explicit GPU device resource; when omitted, derived from
+                            `compute.kind` (`None` for `cpu`).
+                          nullable: true
+                          properties:
+                            count:
+                              default: 1
+                              description: Device count requested and limited on the container (default `1`).
+                              format: uint32
+                              minimum: 0.0
+                              type: integer
+                            resource:
+                              description: >-
+                                Extended device resource name (for example `nvidia.com/gpu`, `amd.com/gpu`,
+                                `gpu.intel.com/i915`).
+                              type: string
+                          required:
+                          - resource
+                          type: object
+                        memory:
+                          description: >-
+                            Kubernetes memory request quantity (for example `"48Gi"`); never emitted as a
+                            memcg limit.
+                          type: string
+                      required:
+                      - cpu
+                      - memory
+                      type: object
+                    runtimeClassName:
+                      description: >-
+                        Optional pod `runtimeClassName` override (defaults to `"nvidia"` for `cuda`,
+                        `None` otherwise).
+                      nullable: true
+                      type: string
+                    slots:
+                      description: >-
+                        Concurrent conversation slot count, per-slot context budgets, and priority
+                        reserve.
+                      properties:
+                        count:
+                          description: Total concurrent conversation slots (`--parallel <count>`, must be `>= 1`).
+                          format: uint32
+                          minimum: 0.0
+                          type: integer
+                        ctxPerSlot:
+                          description: Uniform token context ceiling per slot; mutually exclusive with `perSlotCtx`.
+                          format: uint32
+                          minimum: 0.0
+                          nullable: true
+                          type: integer
+                        perSlotCtx:
+                          description: >-
+                            Heterogeneous per-slot token context ceilings (length must equal `count`);
+                            mutually exclusive with `ctxPerSlot`.
+                          items:
+                            format: uint32
+                            minimum: 0.0
+                            type: integer
+                          type: array
+                        reserve:
+                          default: 0
+                          description: >-
+                            Number of slots reserved exclusively for elevated priority classes (`must be <
+                            count`).
+                          format: uint32
+                          minimum: 0.0
+                          type: integer
+                      required:
+                      - count
+                      type: object
+                    terminationGracePeriodSeconds:
+                      default: 300
+                      description: >-
+                        Pod graceful shutdown window in seconds allowing SIGINT cache flush and `.k3sn`
+                        snapshot write (default `300`).
+                      format: int64
+                      type: integer
+                    threads:
+                      description: Optional CPU worker thread count (`--threads`).
+                      format: uint32
+                      minimum: 0.0
+                      nullable: true
+                      type: integer
+                    tolerations:
+                      description: >-
+                        Optional pod scheduling tolerations (defaults to
+                        `nvidia.com/gpu=present:NoSchedule` for `cuda` when omitted).
+                      items:
+                        description: Kubernetes pod scheduling toleration declared on `ServingBackendSpec`.
+                        properties:
+                          effect:
+                            description: Taint effect (`NoSchedule`, `PreferNoSchedule`, or `NoExecute`).
+                            nullable: true
+                            type: string
+                          key:
+                            description: Taint key matched by this toleration.
+                            nullable: true
+                            type: string
+                          operator:
+                            description: Operator (`Equal` or `Exists`).
+                            nullable: true
+                            type: string
+                          tolerationSeconds:
+                            description: Optional eviction timeout in seconds for `NoExecute` taints.
+                            format: int64
+                            nullable: true
+                            type: integer
+                          value:
+                            description: Taint value when `operator` is `Equal`.
+                            nullable: true
+                            type: string
+                        type: object
+                      nullable: true
+                      type: array
+                  required:
+                  - canary
+                  - compute
+                  - image
+                  - model
+                  - name
+                  - node
+                  - resources
+                  - slots
+                  type: object
+                type: array
+              clients:
+                description: >-
+                  Optional client priority-class and bearer API-key `Secret` references shared
+                  across backends.
+                nullable: true
+                properties:
+                  apiKeySecret:
+                    description: Optional `Secret` providing the server bearer API key via `secretKeyRef`.
+                    nullable: true
+                    type: string
+                  apiKeySecretKey:
+                    description: >-
+                      Optional `.data` key inside `apiKeySecret` (defaults to `"LLAMA_API_KEY"` when
+                      empty or omitted).
+                    type: string
+                  classesSecret:
+                    description: Optional `Secret` mounted read-only (`0400`) at `/client-classes/classes.txt`.
+                    nullable: true
+                    type: string
+                  classesSecretKey:
+                    description: >-
+                      Optional `.data` key inside `classesSecret` (defaults to `"classes.txt"` when
+                      empty or omitted).
+                    type: string
+                type: object
               phase:
                 default: Parked
                 description: Desired rollout phase (`Parked`, `Canary`, or `Serving`).
@@ -26,13 +435,109 @@ spec:
                 - Canary
                 - Serving
                 type: string
+              router:
+                description: Optional `llm-router` `ConfigMap` target and preferred backend order.
+                nullable: true
+                properties:
+                  backendOrder:
+                    description: Non-empty ordered backend preference list applied once backends reach `Serving`.
+                    items:
+                      type: string
+                    type: array
+                  configMap:
+                    description: Name of the `llm-router` `ConfigMap` in the same namespace.
+                    type: string
+                required:
+                - backendOrder
+                - configMap
+                type: object
+            required:
+            - backends
             type: object
           status:
-            description: Observed status subresource for [`FweServing`].
+            description: Observed status subresource for `FweServing`.
             nullable: true
             properties:
+              backends:
+                description: Per-backend rollout, canary, and router status entries in `spec.backends` order.
+                items:
+                  description: >-
+                    Observed rollout, canary, and router membership status for one backend in
+                    `FweServingStatus`.
+                  properties:
+                    canary:
+                      description: Latest canary digest verification verdict when run.
+                      nullable: true
+                      properties:
+                        at:
+                          description: RFC 3339 timestamp when this canary verdict was recorded.
+                          nullable: true
+                          type: string
+                        digestsChecked:
+                          default: 0
+                          description: Number of prompt digest chains verified against the gold table.
+                          format: uint32
+                          minimum: 0.0
+                          type: integer
+                        orderId:
+                          description: >-
+                            Arithmetic `orderId` observed from `/props` and verified against
+                            `spec.backends[].canary.orderId`.
+                          nullable: true
+                          type: string
+                        report:
+                          description: Human-readable summary or first mismatch report from the canary harness.
+                          nullable: true
+                          type: string
+                        result:
+                          description: Canary outcome (`Pass` or `Fail`).
+                          enum:
+                          - Pass
+                          - Fail
+                          type: string
+                      required:
+                      - result
+                      type: object
+                    deployment:
+                      description: Name of the operator-managed `Deployment` for this backend.
+                      type: string
+                    inRouter:
+                      default: false
+                      description: Whether this backend is currently registered in the router `ConfigMap`.
+                      type: boolean
+                    name:
+                      description: Backend identifier matching `spec.backends[].name`.
+                      type: string
+                    ready:
+                      default: false
+                      description: >-
+                        Whether the backend `Deployment` currently reports a ready replica answering
+                        `/health`.
+                      type: boolean
+                    soakStartedAt:
+                      description: RFC 3339 timestamp when spill soak began after a passing canary.
+                      nullable: true
+                      type: string
+                    state:
+                      default: Parked
+                      description: >-
+                        Current state-machine stage (`Parked`, `Loading`, `Canarying`, `Soaking`,
+                        `Serving`, `Failed`).
+                      enum:
+                      - Parked
+                      - Loading
+                      - Canarying
+                      - Soaking
+                      - Serving
+                      - Failed
+                      type: string
+                  required:
+                  - deployment
+                  - name
+                  type: object
+                type: array
               conditions:
-                description: Reconciled serving rollout conditions.
+                description: Reconciled serving rollout conditions (`Ready`, `Failed`).
                 items:
                   description: Kubernetes status condition attached to an `fwe-operator` custom resource.
                   properties:
@@ -68,6 +573,11 @@ spec:
                   - type
                   type: object
                 type: array
+              observedGeneration:
+                description: "`.metadata.generation` observed by the serving controller."
+                format: int64
+                nullable: true
+                type: integer
             type: object
         required:
         - spec
