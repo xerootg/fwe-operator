@@ -6,9 +6,10 @@ groups:
         # backend and while a re-bring-up is loading. Only alert while the failure is not yet
         # contained (backend neither Parked nor back in planned Loading bring-up). Canarying
         # stays unmasked on purpose: the Fail verdict arrives while Canarying, so masking it
-        # would swallow the failure itself. The contract is that the controller resets
-        # canary.result to NotRun (-1) when a deliberate re-canary starts; a sticky Fail
-        # re-firing throughout a re-canary is the signal that the controller broke it.
+        # would swallow the failure itself. The contract is that the controller clears
+        # status.backends[].canary (exported as -1, not run) when a deliberate re-canary
+        # starts; a sticky Fail re-firing throughout a re-canary is the signal that the
+        # controller broke it.
         expr: |
           fwe_serving_canary_result == 0
           unless on(namespace, serving, backend)
@@ -51,15 +52,16 @@ groups:
           description: "Advertised expert set on box {{ $labels.box }} does not match the planned set for FweExpertPlacement {{ $labels.namespace }}/{{ $labels.placement }}. Inspect FweExpertPlacement.status.served and reload the remote expert service set file."
 
       - alert: FweModelFileMtimeChangedWhileServing
-        # Compares the exported raw mtime gauge against its own 5m-ago baseline instead of
+        # Counts value changes of the exported raw mtime gauge within each series instead of
         # reconstructing mtime from `timestamp(age) - age`: a clock step on the operator host
         # shifts every reconstructed mtime at once and would page on every model file in the
-        # cluster for one baseline turnover, while the exported mtime is clock-step immune.
-        # A scrape gap makes the baseline sample absent, and `!=` drops the comparison, so
-        # missed scrapes stay silent.
+        # cluster, while the exported mtime is clock-step immune. `changes()` works per series
+        # with no vector match, so two operator pods scraped at once (a rolling update, or HA
+        # replicas) cannot make the rule fail with duplicate match labels, and a fresh series
+        # from a new pod has no prior sample to change from. A scrape gap only drops samples,
+        # so missed scrapes stay silent.
         expr: |
-          fwe_model_file_mtime_unix
-          != on(namespace, model, node, file) fwe_model_file_mtime_unix offset 5m
+          changes(fwe_model_file_mtime_timestamp_seconds[5m]) > 0
           and on(namespace, model, node)
           max by (namespace, model, node) (fwe_serving_phase{phase=~"Soaking|Serving"}) == 1
         for: 0m
@@ -86,7 +88,9 @@ groups:
       - alert: FweOperatorReconcileErrors
         # The 10m window must outlast the 5m `for:` pending duration: a 5m window is true for
         # only ~5 evals after an isolated error burst, so the pending timer always reset before
-        # firing and single failed reconciles never paged.
+        # firing and single failed reconciles never paged. Any error pages at warning severity
+        # on purpose while no controller run loop exists to measure the routine retry rate;
+        # revisit the threshold once one does.
         expr: increase(fwe_reconcile_errors_total[10m]) > 0
         for: 5m
         labels:

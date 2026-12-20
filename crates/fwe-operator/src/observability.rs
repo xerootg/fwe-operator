@@ -54,7 +54,7 @@ pub const ALL_OPERATOR_METRIC_NAMES: [&str; 18] = [
     "fwe_model_verified",
     "fwe_model_verify_seconds",
     "fwe_model_file_age_seconds",
-    "fwe_model_file_mtime_unix",
+    "fwe_model_file_mtime_timestamp_seconds",
     "fwe_serving_phase",
     "fwe_serving_canary_result",
     "fwe_serving_canary_digests_checked",
@@ -64,7 +64,7 @@ pub const ALL_OPERATOR_METRIC_NAMES: [&str; 18] = [
     "fwe_placement_set_bytes",
     "fwe_placement_served_matches_plan",
     "fwe_node_memory_bytes",
-    "fwe_node_bandwidth_gbps",
+    "fwe_node_bandwidth_bytes_per_second",
     "fwe_node_page_size_bytes",
     "fwe_reconcile_total",
     "fwe_reconcile_seconds",
@@ -117,7 +117,7 @@ impl ControllerKind {
 /// Errors produced when validating or rendering observability manifests (`ServiceMonitor`).
 #[derive(Debug, Error)]
 pub enum ObservabilityError {
-    /// Invalid `ServiceMonitorConfig` parameter (DNS-1123 name, label, path, or duration).
+    /// `ServiceMonitorConfig` breaks a cross-field rule (empty selector, timeout over interval).
     #[error("invalid ServiceMonitor configuration: {0}")]
     InvalidServiceMonitor(String),
 
@@ -679,11 +679,12 @@ fn render_metrics_inner(inner: &MetricsInner, now: Timestamp) -> String {
             }
         }
         if let Some(bw) = &status.bandwidth {
+            // FweNode reports decimal GB/s; the metric exports the base unit (bytes per second).
             if bw.gpu_gbps.is_finite() && bw.gpu_gbps > 0.0 {
-                node_bandwidth.insert((node_name.clone(), "gpu"), bw.gpu_gbps);
+                node_bandwidth.insert((node_name.clone(), "gpu"), bw.gpu_gbps * 1e9);
             }
             if bw.cpu_gbps.is_finite() && bw.cpu_gbps > 0.0 {
-                node_bandwidth.insert((node_name, "cpu"), bw.cpu_gbps);
+                node_bandwidth.insert((node_name, "cpu"), bw.cpu_gbps * 1e9);
             }
         }
     }
@@ -743,19 +744,19 @@ fn render_metrics_inner(inner: &MetricsInner, now: Timestamp) -> String {
         );
     }
 
-    // 4. fwe_model_file_mtime_unix
+    // 4. fwe_model_file_mtime_timestamp_seconds
     // The raw mtime, not a clock-derived age: alert rules comparing it against a past
     // baseline stay immune to clock steps on the operator host.
     write_metric_header(
         &mut out,
-        "fwe_model_file_mtime_unix",
+        "fwe_model_file_mtime_timestamp_seconds",
         "gauge",
         "Verified file modification timestamp (mtime) in Unix seconds on a node.",
     );
     for ((ns, model, node, file), mtime) in &model_file_mtime {
         write_i64_sample(
             &mut out,
-            "fwe_model_file_mtime_unix",
+            "fwe_model_file_mtime_timestamp_seconds",
             &[
                 ("namespace", ns),
                 ("model", model),
@@ -945,19 +946,19 @@ fn render_metrics_inner(inner: &MetricsInner, now: Timestamp) -> String {
         );
     }
 
-    // 14. fwe_node_bandwidth_gbps
+    // 14. fwe_node_bandwidth_bytes_per_second
     write_metric_header(
         &mut out,
-        "fwe_node_bandwidth_gbps",
+        "fwe_node_bandwidth_bytes_per_second",
         "gauge",
-        "Measured node sustained streaming read bandwidth in GB/s by device (gpu, cpu).",
+        "Measured node sustained streaming read bandwidth in bytes per second by device (gpu, cpu).",
     );
-    for ((node, device), gbps) in &node_bandwidth {
+    for ((node, device), bytes_per_second) in &node_bandwidth {
         write_f64_sample(
             &mut out,
-            "fwe_node_bandwidth_gbps",
+            "fwe_node_bandwidth_bytes_per_second",
             &[("node", node), ("device", device)],
-            *gbps,
+            *bytes_per_second,
         );
     }
 
@@ -1506,47 +1507,224 @@ async fn serve_one_connection(
     }
 }
 
+/// A `ServiceMonitor` field value that failed to parse into its typed form.
+#[derive(Clone, Debug, PartialEq, Eq, Error)]
+#[error("`{value}` is not a valid {kind}")]
+pub struct InvalidFieldValue {
+    kind: &'static str,
+    value: String,
+}
+
+impl InvalidFieldValue {
+    fn new(kind: &'static str, value: &str) -> Self {
+        Self {
+            kind,
+            value: value.to_string(),
+        }
+    }
+}
+
+/// Declares a string newtype that can only hold values accepted by `$accepts`, parsed through
+/// `FromStr` (clap) and `TryFrom<String>` (serde) so invalid values never reach a builder.
+macro_rules! parsed_string {
+    ($(#[$doc:meta])* $name:ident, $kind:literal, $accepts:path) => {
+        $(#[$doc])*
+        #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+        #[serde(try_from = "String", into = "String")]
+        pub struct $name(String);
+
+        impl $name {
+            /// The parsed value as a string slice.
+            #[must_use]
+            pub fn as_str(&self) -> &str {
+                &self.0
+            }
+        }
+
+        impl std::str::FromStr for $name {
+            type Err = InvalidFieldValue;
+
+            fn from_str(raw: &str) -> Result<Self, Self::Err> {
+                if $accepts(raw) {
+                    Ok(Self(raw.to_string()))
+                } else {
+                    Err(InvalidFieldValue::new($kind, raw))
+                }
+            }
+        }
+
+        impl TryFrom<String> for $name {
+            type Error = InvalidFieldValue;
+
+            fn try_from(raw: String) -> Result<Self, Self::Error> {
+                raw.parse()
+            }
+        }
+
+        impl From<$name> for String {
+            fn from(value: $name) -> Self {
+                value.0
+            }
+        }
+
+        impl std::fmt::Display for $name {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str(&self.0)
+            }
+        }
+    };
+}
+
+parsed_string!(
+    /// A Kubernetes object name: a DNS-1123 subdomain (at most 253 characters).
+    Dns1123Subdomain,
+    "DNS-1123 subdomain",
+    is_dns1123_subdomain
+);
+
+parsed_string!(
+    /// A Kubernetes namespace name: a DNS-1123 label (at most 63 characters).
+    Dns1123Label,
+    "DNS-1123 label",
+    is_dns1123_namespace_label
+);
+
+parsed_string!(
+    /// A named `Service` port: an IANA service name (1 to 15 lowercase alphanumerics or single
+    /// `-`, at least one letter).
+    IanaPortName,
+    "IANA port name",
+    is_iana_port_name
+);
+
+parsed_string!(
+    /// An HTTP scrape path: starts with `/` and contains no whitespace.
+    MetricsPath,
+    "HTTP scrape path",
+    is_metrics_path
+);
+
+parsed_string!(
+    /// A Kubernetes label key (optional DNS-1123 subdomain prefix, then a 63-character name).
+    LabelKey,
+    "Kubernetes label key",
+    is_valid_k8s_label_key
+);
+
+parsed_string!(
+    /// A Kubernetes label value (empty, or a 63-character alphanumeric-bounded name).
+    LabelValue,
+    "Kubernetes label value",
+    is_valid_k8s_label_value
+);
+
+/// A positive Prometheus duration (`1m30s`), kept as written and as milliseconds.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct PromDuration {
+    raw: String,
+    millis: u64,
+}
+
+impl PromDuration {
+    /// The duration as written (`"30s"`).
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.raw
+    }
+
+    /// The duration in milliseconds (always non-zero).
+    #[must_use]
+    pub const fn millis(&self) -> u64 {
+        self.millis
+    }
+}
+
+impl std::str::FromStr for PromDuration {
+    type Err = InvalidFieldValue;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        parse_prom_duration_ms(raw)
+            .map(|millis| Self {
+                raw: raw.to_string(),
+                millis,
+            })
+            .ok_or_else(|| InvalidFieldValue::new("positive Prometheus duration", raw))
+    }
+}
+
+impl TryFrom<String> for PromDuration {
+    type Error = InvalidFieldValue;
+
+    fn try_from(raw: String) -> Result<Self, Self::Error> {
+        raw.parse()
+    }
+}
+
+impl From<PromDuration> for String {
+    fn from(value: PromDuration) -> Self {
+        value.raw
+    }
+}
+
+impl std::fmt::Display for PromDuration {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.raw)
+    }
+}
+
 /// Configuration parameters for rendering a Prometheus Operator `ServiceMonitor` manifest.
+///
+/// Every field is already parsed; [`build_service_monitor`] only checks the cross-field rules
+/// (non-empty selector, `scrape_timeout <= interval`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ServiceMonitorConfig {
     /// Metadata `name` of the `ServiceMonitor` (default `"fwe-operator"`).
-    pub name: String,
-    /// Metadata `namespace` of the `ServiceMonitor` (default `"fwe-system"`).
-    pub namespace: String,
+    pub name: Dns1123Subdomain,
+    /// Metadata `namespace` of the `ServiceMonitor` (default [`DEFAULT_OPERATOR_NAMESPACE`]).
+    pub namespace: Dns1123Label,
     /// Extra metadata labels added to the `ServiceMonitor` (for Prometheus Operator `serviceMonitorSelector`).
-    pub extra_labels: BTreeMap<String, String>,
+    pub extra_labels: BTreeMap<LabelKey, LabelValue>,
     /// Label selector matching the `fwe-operator` admin `Service`.
-    pub selector_labels: BTreeMap<String, String>,
-    /// Named `Service` port exposing `/metrics` (default `"admin"`).
-    pub port_name: String,
+    pub selector_labels: BTreeMap<LabelKey, LabelValue>,
+    /// Named `Service` port exposing `/metrics` (default [`DEFAULT_ADMIN_PORT_NAME`]).
+    pub port_name: IanaPortName,
     /// HTTP metrics scrape path (default `"/metrics"`).
-    pub path: String,
-    /// Prometheus scrape interval duration string (default `"30s"`).
-    pub interval: String,
-    /// Prometheus scrape timeout duration string (default `"10s"`, must be `<= interval`).
-    pub scrape_timeout: String,
+    pub path: MetricsPath,
+    /// Prometheus scrape interval (default [`DEFAULT_SCRAPE_INTERVAL`]).
+    pub interval: PromDuration,
+    /// Prometheus scrape timeout (default [`DEFAULT_SCRAPE_TIMEOUT`], must be `<= interval`).
+    pub scrape_timeout: PromDuration,
 }
 
 impl Default for ServiceMonitorConfig {
     fn default() -> Self {
+        // The literals below mirror the `DEFAULT_*` constants; a unit test parses each constant
+        // and asserts it equals these values, so the in-module construction cannot drift.
         let mut selector_labels = BTreeMap::new();
         selector_labels.insert(
-            "app.kubernetes.io/name".to_string(),
-            "fwe-operator".to_string(),
+            LabelKey("app.kubernetes.io/name".to_string()),
+            LabelValue("fwe-operator".to_string()),
         );
         selector_labels.insert(
-            "app.kubernetes.io/component".to_string(),
-            "controller".to_string(),
+            LabelKey("app.kubernetes.io/component".to_string()),
+            LabelValue("controller".to_string()),
         );
         Self {
-            name: "fwe-operator".to_string(),
-            namespace: DEFAULT_OPERATOR_NAMESPACE.to_string(),
+            name: Dns1123Subdomain("fwe-operator".to_string()),
+            namespace: Dns1123Label(DEFAULT_OPERATOR_NAMESPACE.to_string()),
             extra_labels: BTreeMap::new(),
             selector_labels,
-            port_name: DEFAULT_ADMIN_PORT_NAME.to_string(),
-            path: "/metrics".to_string(),
-            interval: DEFAULT_SCRAPE_INTERVAL.to_string(),
-            scrape_timeout: DEFAULT_SCRAPE_TIMEOUT.to_string(),
+            port_name: IanaPortName(DEFAULT_ADMIN_PORT_NAME.to_string()),
+            path: MetricsPath("/metrics".to_string()),
+            interval: PromDuration {
+                raw: DEFAULT_SCRAPE_INTERVAL.to_string(),
+                millis: 30_000,
+            },
+            scrape_timeout: PromDuration {
+                raw: DEFAULT_SCRAPE_TIMEOUT.to_string(),
+                millis: 10_000,
+            },
         }
     }
 }
@@ -1570,11 +1748,11 @@ pub struct ServiceMonitorManifest {
 #[serde(rename_all = "camelCase")]
 pub struct ServiceMonitorMetadata {
     /// `ServiceMonitor` resource name.
-    pub name: String,
+    pub name: Dns1123Subdomain,
     /// `ServiceMonitor` resource namespace.
-    pub namespace: String,
+    pub namespace: Dns1123Label,
     /// Ordered metadata labels.
-    pub labels: BTreeMap<String, String>,
+    pub labels: BTreeMap<LabelKey, LabelValue>,
 }
 
 /// Specification block on [`ServiceMonitorManifest`].
@@ -1594,7 +1772,7 @@ pub struct ServiceMonitorSpec {
 #[serde(rename_all = "camelCase")]
 pub struct ServiceMonitorLabelSelector {
     /// Exact label key/value pairs matched against `Service` metadata labels.
-    pub match_labels: BTreeMap<String, String>,
+    pub match_labels: BTreeMap<LabelKey, LabelValue>,
 }
 
 /// `matchNames` namespace selector on [`ServiceMonitorSpec`].
@@ -1602,7 +1780,7 @@ pub struct ServiceMonitorLabelSelector {
 #[serde(rename_all = "camelCase")]
 pub struct ServiceMonitorNamespaceSelector {
     /// Explicit list of namespaces in which matching `Service` objects are scraped.
-    pub match_names: Vec<String>,
+    pub match_names: Vec<Dns1123Label>,
 }
 
 /// Single HTTP metrics endpoint entry on [`ServiceMonitorSpec`].
@@ -1610,14 +1788,15 @@ pub struct ServiceMonitorNamespaceSelector {
 #[serde(rename_all = "camelCase")]
 pub struct ServiceMonitorEndpoint {
     /// Named port on the target `Service`.
-    pub port: String,
+    pub port: IanaPortName,
     /// HTTP request path (`"/metrics"`).
-    pub path: String,
+    pub path: MetricsPath,
     /// Scrape interval (`"30s"`).
-    pub interval: String,
+    pub interval: PromDuration,
     /// Per-scrape timeout (`"10s"`).
-    pub scrape_timeout: String,
-    /// Preserve target labels (`node`, `model`, `namespace`, `serving`, `placement`) emitted by `fwe-operator`.
+    pub scrape_timeout: PromDuration,
+    /// Keeps the custom resource's `namespace` metric label from being overwritten by the scrape
+    /// target's own `namespace` (the operator's namespace) on ingestion.
     pub honor_labels: bool,
 }
 
@@ -1636,12 +1815,20 @@ fn is_dns1123_label(s: &str, max_len: usize) -> bool {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-')
 }
 
+fn is_dns1123_namespace_label(s: &str) -> bool {
+    is_dns1123_label(s, 63)
+}
+
 fn is_iana_port_name(s: &str) -> bool {
     is_dns1123_label(s, 15) && s.bytes().any(|b| b.is_ascii_lowercase()) && !s.contains("--")
 }
 
 fn is_dns1123_subdomain(s: &str) -> bool {
     !s.is_empty() && s.len() <= 253 && s.split('.').all(|part| is_dns1123_label(part, 63))
+}
+
+fn is_metrics_path(s: &str) -> bool {
+    s.starts_with('/') && !s.chars().any(char::is_whitespace)
 }
 
 fn is_valid_k8s_label_name(name: &str) -> bool {
@@ -1712,47 +1899,14 @@ fn parse_prom_duration_ms(raw: &str) -> Option<u64> {
     (total_ms > 0).then_some(total_ms)
 }
 
-/// Validates `cfg` and constructs a [`ServiceMonitorManifest`] targeting `fwe-operator`'s `/metrics` endpoint.
+/// Constructs a [`ServiceMonitorManifest`] targeting `fwe-operator`'s `/metrics` endpoint.
+///
+/// The fields of `cfg` are already parsed; this checks only the cross-field rules: a non-empty
+/// selector and `scrape_timeout <= interval`.
 pub fn build_service_monitor(
     cfg: &ServiceMonitorConfig,
 ) -> Result<ServiceMonitorManifest, ObservabilityError> {
-    if !is_dns1123_subdomain(&cfg.name) {
-        return Err(ObservabilityError::InvalidServiceMonitor(format!(
-            "name `{}` must be a valid DNS-1123 subdomain",
-            cfg.name
-        )));
-    }
-    if !is_dns1123_label(&cfg.namespace, 63) {
-        return Err(ObservabilityError::InvalidServiceMonitor(format!(
-            "namespace `{}` must be a valid DNS-1123 label",
-            cfg.namespace
-        )));
-    }
-    if !is_iana_port_name(&cfg.port_name) {
-        return Err(ObservabilityError::InvalidServiceMonitor(format!(
-            "port_name `{}` must be a valid IANA port name (1..=15 lowercase alphanumeric or single '-', with at least one letter)",
-            cfg.port_name
-        )));
-    }
-    if !cfg.path.starts_with('/') || cfg.path.chars().any(char::is_whitespace) {
-        return Err(ObservabilityError::InvalidServiceMonitor(format!(
-            "path `{}` must start with '/' and contain no whitespace",
-            cfg.path
-        )));
-    }
-    let interval_ms = parse_prom_duration_ms(&cfg.interval).ok_or_else(|| {
-        ObservabilityError::InvalidServiceMonitor(format!(
-            "invalid Prometheus interval duration `{}`",
-            cfg.interval
-        ))
-    })?;
-    let timeout_ms = parse_prom_duration_ms(&cfg.scrape_timeout).ok_or_else(|| {
-        ObservabilityError::InvalidServiceMonitor(format!(
-            "invalid Prometheus scrape_timeout duration `{}`",
-            cfg.scrape_timeout
-        ))
-    })?;
-    if timeout_ms > interval_ms {
+    if cfg.scrape_timeout.millis() > cfg.interval.millis() {
         return Err(ObservabilityError::InvalidServiceMonitor(format!(
             "scrape_timeout `{}` exceeds interval `{}`",
             cfg.scrape_timeout, cfg.interval
@@ -1762,13 +1916,6 @@ pub fn build_service_monitor(
         return Err(ObservabilityError::InvalidServiceMonitor(
             "selector_labels cannot be empty".to_string(),
         ));
-    }
-    for (k, v) in cfg.selector_labels.iter().chain(cfg.extra_labels.iter()) {
-        if !is_valid_k8s_label_key(k) || !is_valid_k8s_label_value(v) {
-            return Err(ObservabilityError::InvalidServiceMonitor(format!(
-                "invalid Kubernetes label `{k}={v}`"
-            )));
-        }
     }
 
     let mut labels = cfg.selector_labels.clone();
@@ -1802,7 +1949,7 @@ pub fn build_service_monitor(
     })
 }
 
-/// Validates `cfg` and renders the `ServiceMonitor` manifest as deterministic YAML.
+/// Renders the `ServiceMonitor` manifest for `cfg` as deterministic YAML.
 pub fn render_service_monitor_yaml(
     cfg: &ServiceMonitorConfig,
 ) -> Result<String, ObservabilityError> {
@@ -1842,8 +1989,10 @@ mod tests {
     use tokio::sync::watch;
 
     use super::{
-        ALL_OPERATOR_METRIC_NAMES, ClusterMetricsSnapshot, ControllerKind, METRICS_CONTENT_TYPE,
-        ObservabilityServer, OperatorMetrics, ReadinessState, ServiceMonitorConfig,
+        ALL_OPERATOR_METRIC_NAMES, ClusterMetricsSnapshot, ControllerKind, DEFAULT_ADMIN_PORT_NAME,
+        DEFAULT_OPERATOR_NAMESPACE, DEFAULT_SCRAPE_INTERVAL, DEFAULT_SCRAPE_TIMEOUT, Dns1123Label,
+        Dns1123Subdomain, IanaPortName, LabelKey, LabelValue, METRICS_CONTENT_TYPE, MetricsPath,
+        ObservabilityServer, OperatorMetrics, PromDuration, ReadinessState, ServiceMonitorConfig,
         ServiceMonitorManifest, build_service_monitor, handle_observability_request,
         render_service_monitor_yaml,
     };
@@ -2145,8 +2294,8 @@ mod tests {
             r#"fwe_model_verify_seconds{namespace="inference",model="model-q4",node="node-a"} 72"#,
             r#"fwe_model_file_age_seconds{namespace="inference",model="model-q4",node="node-a",file="model-00001.gguf"} 3600"#,
             r#"fwe_model_file_age_seconds{namespace="inference",model="model-q4",node="node-a",file="experts-q4.k3sn"} 1800"#,
-            r#"fwe_model_file_mtime_unix{namespace="inference",model="model-q4",node="node-a",file="model-00001.gguf"} 1797634800"#,
-            r#"fwe_model_file_mtime_unix{namespace="inference",model="model-q4",node="node-a",file="experts-q4.k3sn"} 1797636600"#,
+            r#"fwe_model_file_mtime_timestamp_seconds{namespace="inference",model="model-q4",node="node-a",file="model-00001.gguf"} 1797634800"#,
+            r#"fwe_model_file_mtime_timestamp_seconds{namespace="inference",model="model-q4",node="node-a",file="experts-q4.k3sn"} 1797636600"#,
             r#"fwe_serving_phase{namespace="inference",serving="primary-serving",backend="backend-a",model="model-q4",node="node-a",phase="Soaking"} 1"#,
             r#"fwe_serving_phase{namespace="inference",serving="primary-serving",backend="backend-a",model="model-q4",node="node-a",phase="Serving"} 0"#,
             r#"fwe_serving_canary_result{namespace="inference",serving="primary-serving",backend="backend-a"} 1"#,
@@ -2162,8 +2311,8 @@ mod tests {
             r#"fwe_node_memory_bytes{node="node-a",kind="system"} 137438953472"#,
             r#"fwe_node_memory_bytes{node="node-a",kind="vram"} 51539607552"#,
             r#"fwe_node_memory_bytes{node="node-a",kind="gtt"} 85899345920"#,
-            r#"fwe_node_bandwidth_gbps{node="node-a",device="gpu"} 241.5"#,
-            r#"fwe_node_bandwidth_gbps{node="node-a",device="cpu"} 118.2"#,
+            r#"fwe_node_bandwidth_bytes_per_second{node="node-a",device="gpu"} 241500000000"#,
+            r#"fwe_node_bandwidth_bytes_per_second{node="node-a",device="cpu"} 118200000000"#,
             r#"fwe_node_page_size_bytes{node="node-a"} 4096"#,
             r#"fwe_reconcile_total{controller="fwemodel",result="ok"} 1"#,
             r#"fwe_reconcile_total{controller="fweserving",result="error"} 1"#,
@@ -2331,55 +2480,77 @@ mod tests {
         let parsed: ServiceMonitorManifest = serde_saphyr::from_str(&rendered)?;
         assert_eq!(parsed, build_service_monitor(&cfg)?);
 
+        // The in-module Default construction equals the parsed DEFAULT_* constants.
+        assert_eq!(
+            cfg.namespace,
+            DEFAULT_OPERATOR_NAMESPACE.parse::<Dns1123Label>()?
+        );
+        assert_eq!(
+            cfg.port_name,
+            DEFAULT_ADMIN_PORT_NAME.parse::<IanaPortName>()?
+        );
+        assert_eq!(
+            cfg.interval,
+            DEFAULT_SCRAPE_INTERVAL.parse::<PromDuration>()?
+        );
+        assert_eq!(
+            cfg.scrape_timeout,
+            DEFAULT_SCRAPE_TIMEOUT.parse::<PromDuration>()?
+        );
+        assert_eq!(cfg.name, "fwe-operator".parse::<Dns1123Subdomain>()?);
+        assert_eq!(cfg.path, "/metrics".parse::<MetricsPath>()?);
+        for (k, v) in &cfg.selector_labels {
+            assert_eq!(*k, k.as_str().parse::<LabelKey>()?);
+            assert_eq!(*v, v.as_str().parse::<LabelValue>()?);
+        }
+
         // Compound Prometheus durations are accepted and compared numerically.
         let mut compound_ok = cfg.clone();
-        compound_ok.interval = "1m30s".to_string();
-        compound_ok.scrape_timeout = "45s".to_string();
+        compound_ok.interval = "1m30s".parse()?;
+        compound_ok.scrape_timeout = "45s".parse()?;
+        assert_eq!(compound_ok.interval.millis(), 90_000);
         assert!(build_service_monitor(&compound_ok).is_ok());
 
         let mut compound_exceeds = cfg.clone();
-        compound_exceeds.interval = "1m10s".to_string();
-        compound_exceeds.scrape_timeout = "1m30s".to_string();
+        compound_exceeds.interval = "1m10s".parse()?;
+        compound_exceeds.scrape_timeout = "1m30s".parse()?;
         assert!(build_service_monitor(&compound_exceeds).is_err());
 
-        for bad_dur in ["0s", "0m0s", "30s1m", "15s15s"] {
-            let mut bad_interval = cfg.clone();
-            bad_interval.interval = bad_dur.to_string();
-            assert!(
-                build_service_monitor(&bad_interval).is_err(),
-                "expected invalid duration `{bad_dur}` to be rejected"
-            );
-        }
-
-        // Numeric port numbers and `--` are rejected as IANA Service port names.
-        for bad_port in ["9090", "admin--http"] {
-            let mut bad_p = cfg.clone();
-            bad_p.port_name = bad_port.to_string();
-            assert!(
-                build_service_monitor(&bad_p).is_err(),
-                "expected invalid IANA port name `{bad_port}` to be rejected"
-            );
-        }
-
-        // Timeout > interval, invalid namespace, empty selector, and bad label keys are rejected.
         let mut timeout_exceeds = cfg.clone();
-        timeout_exceeds.interval = "10s".to_string();
-        timeout_exceeds.scrape_timeout = "30s".to_string();
+        timeout_exceeds.interval = "10s".parse()?;
+        timeout_exceeds.scrape_timeout = "30s".parse()?;
         assert!(build_service_monitor(&timeout_exceeds).is_err());
-
-        let mut bad_ns = cfg.clone();
-        bad_ns.namespace = "Bad_Namespace".to_string();
-        assert!(build_service_monitor(&bad_ns).is_err());
 
         let mut empty_sel = cfg.clone();
         empty_sel.selector_labels.clear();
         assert!(build_service_monitor(&empty_sel).is_err());
 
-        let mut bad_label = cfg;
-        bad_label
-            .extra_labels
-            .insert("invalid//key".to_string(), "v".to_string());
-        assert!(build_service_monitor(&bad_label).is_err());
+        // Invalid single-field values never become typed values.
+        for bad_dur in ["", "0s", "0m0s", "30s1m", "15s15s", "30", "1.5s"] {
+            assert!(
+                bad_dur.parse::<PromDuration>().is_err(),
+                "expected invalid duration `{bad_dur}` to be rejected"
+            );
+        }
+        // Numeric port numbers, `--`, and over-long names are rejected as IANA port names.
+        for bad_port in ["9090", "admin--http", "admin-metrics-http"] {
+            assert!(
+                bad_port.parse::<IanaPortName>().is_err(),
+                "expected invalid IANA port name `{bad_port}` to be rejected"
+            );
+        }
+        assert!("Bad_Namespace".parse::<Dns1123Label>().is_err());
+        assert!("bad..name".parse::<Dns1123Subdomain>().is_err());
+        assert!("metrics".parse::<MetricsPath>().is_err());
+        assert!("/me trics".parse::<MetricsPath>().is_err());
+        assert!("invalid//key".parse::<LabelKey>().is_err());
+        assert!("-bad".parse::<LabelValue>().is_err());
+        assert!("".parse::<LabelValue>().is_ok());
+
+        // Deserialization goes through the same parsers: a manifest with a numeric port fails.
+        let bad_manifest = rendered.replace("port: admin", "port: '9090'");
+        assert_ne!(bad_manifest, rendered);
+        assert!(serde_saphyr::from_str::<ServiceMonitorManifest>(&bad_manifest).is_err());
 
         Ok(())
     }

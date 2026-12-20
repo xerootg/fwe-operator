@@ -73,19 +73,29 @@ tests:
 
       # Model file mtime (exported raw, not clock-derived age):
       # - shard-1 on node-a (Serving) keeps its mtime -> silent.
-      # - shard-gap on node-a (Serving) misses two scrapes at t=1m..2m; the 5m-ago baseline is
-      #   absent and `!=` drops the comparison -> silent (no scrape-gap false positive).
+      # - shard-gap on node-a (Serving) misses two scrapes at t=1m..2m; the value never changes
+      #   across the gap -> silent (no scrape-gap false positive).
       # - shard-2 on node-a (Serving) is silently re-copied at t=5m (mtime 1700000000 -> 1700000300)
-      #   -> alerts at t=5m and keeps firing until the baseline turnover at t=10m.
+      #   -> alerts at t=5m and keeps firing while the t=4m sample is inside the 5m window
+      #   (through t=8m); silent from t=9m.
       # - shard-1 on node-c (Parked at t=5m) is re-copied at t=5m while Parked -> silent (serving gate).
-      - series: 'fwe_model_file_mtime_unix{namespace="inference",model="model-q4",node="node-a",file="model-00001.gguf"}'
+      # - shard-1 on node-e (Serving) is exported by two operator pods during a rolling update
+      #   (old pod until t=6m, new pod from t=5m): duplicate match labels at t=5m..6m and again
+      #   5m later must neither fail the rule nor page -> silent.
+      - series: 'fwe_model_file_mtime_timestamp_seconds{namespace="inference",model="model-q4",node="node-a",file="model-00001.gguf"}'
         values: '1700000000+0x12'
-      - series: 'fwe_model_file_mtime_unix{namespace="inference",model="model-q4",node="node-a",file="model-gap.gguf"}'
+      - series: 'fwe_model_file_mtime_timestamp_seconds{namespace="inference",model="model-q4",node="node-a",file="model-gap.gguf"}'
         values: '1700000000 _ _ 1700000000 1700000000 1700000000 1700000000 1700000000 1700000000 1700000000 1700000000 1700000000 1700000000'
-      - series: 'fwe_model_file_mtime_unix{namespace="inference",model="model-q4",node="node-a",file="model-00002.gguf"}'
+      - series: 'fwe_model_file_mtime_timestamp_seconds{namespace="inference",model="model-q4",node="node-a",file="model-00002.gguf"}'
         values: '1700000000+0x4 1700000300+0x8'
-      - series: 'fwe_model_file_mtime_unix{namespace="inference",model="model-q2",node="node-c",file="model-00001.gguf"}'
+      - series: 'fwe_model_file_mtime_timestamp_seconds{namespace="inference",model="model-q2",node="node-c",file="model-00001.gguf"}'
         values: '1700000000+0x4 1700000300+0x8'
+      - series: 'fwe_model_file_mtime_timestamp_seconds{pod="operator-old",namespace="inference",model="model-q3",node="node-e",file="model-00001.gguf"}'
+        values: '1700000000+0x6'
+      - series: 'fwe_model_file_mtime_timestamp_seconds{pod="operator-new",namespace="inference",model="model-q3",node="node-e",file="model-00001.gguf"}'
+        values: '_ _ _ _ _ 1700000000+0x7'
+      - series: 'fwe_serving_phase{namespace="inference",serving="secondary",backend="backend-e",model="model-q3",node="node-e",phase="Serving"}'
+        values: '1+0x12'
 
       # Model digest verification while taking traffic:
       # - model-q4 on node-a (Serving) loses verification (DigestMismatch -> fwe_model_verified=0) at t=8m -> alerts at t=8m.
@@ -99,8 +109,9 @@ tests:
       # - fwemodel stays 0 -> silent.
       # - fweserving increments steadily -> fires at t=6m.
       # - fwenode jumps once at t=2m (isolated burst of 3): increase[10m] stays > 0 from
-      #   t=2m until t=12m, so `for: 5m` fires at t=7m (a 5m window would reset pending
-      #   before firing and never page the burst).
+      #   t=2m through t=10m (the range is left-open, so the t=0m..1m zeros leave it at
+      #   t=11m), so `for: 5m` fires at t=7m and resolves at t=11m (a 5m window would reset
+      #   pending before firing and never page the burst).
       - series: 'fwe_reconcile_errors_total{controller="fwemodel"}'
         values: '0+0x12'
       - series: 'fwe_reconcile_errors_total{controller="fweserving"}'
@@ -218,7 +229,28 @@ tests:
               summary: "Model file model-00002.gguf (inference/model-q4) mtime changed on node node-a while Serving"
               description: "File mtime of model-00002.gguf for FweModel inference/model-q4 on node node-a changed unexpectedly while at least one FweServing backend on that node is Soaking or Serving. Park the affected backend and re-verify FweModel digests before resuming traffic."
 
+      - eval_time: 8m
+        alertname: FweModelFileMtimeChangedWhileServing
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              namespace: inference
+              model: model-q4
+              node: node-a
+              file: model-00002.gguf
+            exp_annotations:
+              summary: "Model file model-00002.gguf (inference/model-q4) mtime changed on node node-a while Serving"
+              description: "File mtime of model-00002.gguf for FweModel inference/model-q4 on node node-a changed unexpectedly while at least one FweServing backend on that node is Soaking or Serving. Park the affected backend and re-verify FweModel digests before resuming traffic."
+
+      - eval_time: 9m
+        alertname: FweModelFileMtimeChangedWhileServing
+        exp_alerts: []
+
       - eval_time: 10m
+        alertname: FweModelFileMtimeChangedWhileServing
+        exp_alerts: []
+
+      - eval_time: 11m
         alertname: FweModelFileMtimeChangedWhileServing
         exp_alerts: []
 
@@ -263,3 +295,15 @@ tests:
             exp_annotations:
               summary: "fwe-operator controller fwenode is recording reconciliation errors"
               description: "Controller fwenode recorded reconciliation failures within the last 10 minutes. Inspect fwe-operator logs and custom resource status conditions."
+
+      - eval_time: 11m
+        alertname: FweOperatorReconcileErrors
+        exp_alerts:
+          # The isolated fwenode burst left the 10m window at t=11m; only the steady
+          # fweserving error stream still pages.
+          - exp_labels:
+              severity: warning
+              controller: fweserving
+            exp_annotations:
+              summary: "fwe-operator controller fweserving is recording reconciliation errors"
+              description: "Controller fweserving recorded reconciliation failures within the last 10 minutes. Inspect fwe-operator logs and custom resource status conditions."

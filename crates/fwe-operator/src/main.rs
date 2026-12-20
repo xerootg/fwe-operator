@@ -6,7 +6,8 @@ use std::path::PathBuf;
 use clap::{Parser, Subcommand};
 use fwe_operator::observability::{
     DEFAULT_ADMIN_PORT_NAME, DEFAULT_OPERATOR_NAMESPACE, DEFAULT_SCRAPE_INTERVAL,
-    DEFAULT_SCRAPE_TIMEOUT, ServiceMonitorConfig, render_service_monitor_yaml,
+    DEFAULT_SCRAPE_TIMEOUT, Dns1123Label, Dns1123Subdomain, IanaPortName, PromDuration,
+    ServiceMonitorConfig, render_service_monitor_yaml,
 };
 use fwe_operator::serving::render_serving_from_path;
 use fwe_operator::{OperatorError, bundled_crds_yaml};
@@ -41,19 +42,19 @@ enum Command {
     Servicemonitor {
         /// Target namespace for the `ServiceMonitor` and `fwe-operator` `Service`.
         #[arg(long, default_value = DEFAULT_OPERATOR_NAMESPACE)]
-        namespace: String,
+        namespace: Dns1123Label,
         /// Resource name for the `ServiceMonitor`.
         #[arg(long, default_value = "fwe-operator")]
-        name: String,
+        name: Dns1123Subdomain,
         /// Named `Service` port exposing `/metrics`.
         #[arg(long, default_value = DEFAULT_ADMIN_PORT_NAME)]
-        port: String,
+        port: IanaPortName,
         /// Scrape interval duration (for example `30s`).
         #[arg(long, default_value = DEFAULT_SCRAPE_INTERVAL)]
-        interval: String,
+        interval: PromDuration,
         /// Per-scrape timeout duration (must be `<= --interval`).
         #[arg(long, default_value = DEFAULT_SCRAPE_TIMEOUT)]
-        scrape_timeout: String,
+        scrape_timeout: PromDuration,
     },
 }
 
@@ -148,8 +149,24 @@ mod tests {
                 interval,
                 scrape_timeout,
                 ..
-            } if namespace == "monitoring" && interval == "15s" && scrape_timeout == "5s"
+            } if namespace.as_str() == "monitoring"
+                && interval.millis() == 15_000
+                && scrape_timeout.as_str() == "5s"
         ));
+
+        // Invalid values are rejected by clap's parser, before any manifest is built.
+        for (flag, bad) in [
+            ("--port", "9090"),
+            ("--namespace", "Bad_Namespace"),
+            ("--name", "Bad..Name"),
+            ("--interval", "0s"),
+            ("--scrape-timeout", "15s15s"),
+        ] {
+            assert!(
+                Cli::try_parse_from(["fwe-operator", "servicemonitor", flag, bad]).is_err(),
+                "expected `{flag} {bad}` to be rejected"
+            );
+        }
         Ok(())
     }
 }
