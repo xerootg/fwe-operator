@@ -18,9 +18,21 @@ groups:
             max by (namespace, serving, backend) (fwe_serving_phase{phase=~"Soaking|Serving"}) == 1
             or
             (
-              fwe_serving_in_router offset 5m == 1
-              and on(namespace, serving, backend)
               max by (namespace, serving, backend) (fwe_serving_phase{phase="Parked"}) == 0
+              and on(namespace, serving, backend)
+              (
+                max by (namespace, serving, backend) (
+                  max_over_time((timestamp(fwe_serving_in_router == 1))[24h:30s])
+                )
+                > on(namespace, serving, backend)
+                (
+                  max by (namespace, serving, backend) (
+                    max_over_time((timestamp(max by (namespace, serving, backend) (fwe_serving_phase{phase="Parked"}) == 1))[24h:30s])
+                  )
+                  or on(namespace, serving, backend)
+                  max by (namespace, serving, backend) (-1 + 0 * fwe_serving_in_router)
+                )
+              )
             )
           )
         for: 1m
@@ -41,17 +53,37 @@ groups:
 
       - alert: FweModelFileMtimeChangedWhileServing
         expr: |
-          abs((fwe_model_file_age_seconds - fwe_model_file_age_seconds offset 5m) - 300) > 60
+          abs(
+            (timestamp(fwe_model_file_age_seconds) - fwe_model_file_age_seconds)
+            - on(namespace, model, node, file) group_left()
+            max by (namespace, model, node, file) (
+              timestamp(fwe_model_file_age_seconds offset 5m) - fwe_model_file_age_seconds offset 5m
+            )
+          ) > 60
           and on(namespace, model, node)
           (
-            max by (namespace, model, node) (fwe_serving_phase{phase="Serving"}) == 1
+            max by (namespace, model, node) (fwe_serving_phase{phase=~"Soaking|Serving"}) == 1
           )
         for: 0m
         labels:
           severity: critical
         annotations:
           summary: "Model file {{ $labels.file }} ({{ $labels.namespace }}/{{ $labels.model }}) mtime changed on node {{ $labels.node }} while Serving"
-          description: "Observed file age of {{ $labels.file }} for FweModel {{ $labels.namespace }}/{{ $labels.model }} on node {{ $labels.node }} shifted unexpectedly while at least one FweServing backend on that node is Serving. Park the affected backend and re-verify FweModel digests before resuming traffic."
+          description: "Observed file age of {{ $labels.file }} for FweModel {{ $labels.namespace }}/{{ $labels.model }} on node {{ $labels.node }} shifted unexpectedly while at least one FweServing backend on that node is Soaking or Serving. Park the affected backend and re-verify FweModel digests before resuming traffic."
+
+      - alert: FweModelUnverifiedWhileServing
+        expr: |
+          fwe_model_verified == 0
+          and on(namespace, model, node)
+          (
+            max by (namespace, model, node) (fwe_serving_phase{phase=~"Soaking|Serving"}) == 1
+          )
+        for: 0m
+        labels:
+          severity: critical
+        annotations:
+          summary: "FweModel {{ $labels.namespace }}/{{ $labels.model }} is unverified on node {{ $labels.node }} while taking traffic"
+          description: "FweModel {{ $labels.namespace }}/{{ $labels.model }} on node {{ $labels.node }} reports fwe_model_verified=0 while at least one FweServing backend on that node is Soaking or Serving. Park the affected backend and inspect FweModel.status.nodes verification errors."
 
       - alert: FweOperatorReconcileErrors
         expr: increase(fwe_reconcile_errors_total[5m]) > 0

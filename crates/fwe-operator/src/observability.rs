@@ -41,6 +41,8 @@ pub const DEFAULT_SCRAPE_TIMEOUT: &str = "10s";
 const MAX_HTTP_HEADER_BYTES: usize = 8 * 1024;
 const MAX_CONCURRENT_ADMIN_CONNS: usize = 64;
 const ADMIN_READ_TIMEOUT: Duration = Duration::from_secs(5);
+const ADMIN_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(50);
 
 /// Latency histogram upper bounds in seconds for `fwe_reconcile_seconds`.
 pub const RECONCILE_DURATION_BUCKETS: [f64; 11] = [
@@ -208,18 +210,31 @@ impl OperatorMetrics {
     /// Replaces the observed custom-resource snapshot rendered on subsequent `/metrics` scrapes.
     pub fn set_snapshot(&self, snapshot: ClusterMetricsSnapshot) {
         let mut guard = self.inner.write().unwrap_or_else(PoisonError::into_inner);
-        let live_models: BTreeSet<(String, String)> = snapshot
-            .models
-            .iter()
-            .filter_map(|m| {
-                let ns = m.namespace()?;
-                let name = m.name_any();
-                (!ns.is_empty() && !name.is_empty()).then_some((ns, name))
-            })
-            .collect();
+        let mut live_model_nodes: BTreeSet<(String, String, String)> = BTreeSet::new();
+        for m in &snapshot.models {
+            let Some(ns) = m.namespace() else {
+                continue;
+            };
+            let name = m.name_any();
+            if ns.is_empty() || name.is_empty() {
+                continue;
+            }
+            for root in &m.spec.roots {
+                if !root.node.is_empty() {
+                    live_model_nodes.insert((ns.clone(), name.clone(), root.node.clone()));
+                }
+            }
+            if let Some(status) = &m.status {
+                for node_st in &status.nodes {
+                    if !node_st.node.is_empty() {
+                        live_model_nodes.insert((ns.clone(), name.clone(), node_st.node.clone()));
+                    }
+                }
+            }
+        }
         guard
             .model_verify_seconds
-            .retain(|(ns, model, _), _| live_models.contains(&(ns.clone(), model.clone())));
+            .retain(|key, _| live_model_nodes.contains(key));
         guard.snapshot = snapshot;
     }
 
@@ -455,6 +470,7 @@ fn render_metrics_inner(inner: &MetricsInner, now: Timestamp) -> String {
         if ns.is_empty() || serving_name.is_empty() {
             continue;
         }
+        let has_router = serving.spec.router.is_some();
         let status_by_name: BTreeMap<&str, _> = serving
             .status
             .as_ref()
@@ -499,7 +515,7 @@ fn render_metrics_inner(inner: &MetricsInner, now: Timestamp) -> String {
             let digests_val = st_b
                 .and_then(|b| b.canary.as_ref())
                 .map_or(0_u64, |c| u64::from(c.digests_checked));
-            let in_router_val = i64::from(st_b.is_some_and(|b| b.in_router));
+            let in_router_bool = st_b.is_some_and(|b| b.in_router);
             let soak_rem_val = if active_state == BackendRolloutState::Soaking {
                 let total_soak = f64::from(spec_b.canary.soak_hours) * 3600.0;
                 match st_b
@@ -518,7 +534,9 @@ fn render_metrics_inner(inner: &MetricsInner, now: Timestamp) -> String {
 
             serving_canary_result.insert(bkey.clone(), canary_val);
             serving_canary_digests.insert(bkey.clone(), digests_val);
-            serving_in_router.insert(bkey.clone(), in_router_val);
+            if has_router || in_router_bool {
+                serving_in_router.insert(bkey.clone(), i64::from(in_router_bool));
+            }
             serving_soak_rem.insert(bkey, soak_rem_val);
         }
 
@@ -552,7 +570,9 @@ fn render_metrics_inner(inner: &MetricsInner, now: Timestamp) -> String {
                 .map_or(0_u64, |c| u64::from(c.digests_checked));
             serving_canary_result.insert(bkey.clone(), canary_val);
             serving_canary_digests.insert(bkey.clone(), digests_val);
-            serving_in_router.insert(bkey.clone(), i64::from(st_b.in_router));
+            if has_router || st_b.in_router {
+                serving_in_router.insert(bkey.clone(), i64::from(st_b.in_router));
+            }
             serving_soak_rem.insert(bkey, 0.0);
         }
     }
@@ -1293,7 +1313,21 @@ impl ObservabilityServer {
                     }
                 }
                 accepted = self.listener.accept() => {
-                    let (stream, _peer) = accepted?;
+                    let (stream, _peer) = match accepted {
+                        Ok(pair) => pair,
+                        Err(err) if is_per_connection_accept_error(&err) => continue,
+                        Err(_) => {
+                            tokio::select! {
+                                changed = shutdown.changed() => {
+                                    if changed.is_err() || *shutdown.borrow() {
+                                        return Ok(());
+                                    }
+                                }
+                                () = tokio::time::sleep(ACCEPT_ERROR_BACKOFF) => {}
+                            }
+                            continue;
+                        }
+                    };
                     let Ok(permit) = Arc::clone(&sem).try_acquire_owned() else {
                         drop(stream);
                         continue;
@@ -1308,6 +1342,17 @@ impl ObservabilityServer {
             }
         }
     }
+}
+
+fn is_per_connection_accept_error(err: &io::Error) -> bool {
+    matches!(
+        err.kind(),
+        io::ErrorKind::ConnectionAborted
+            | io::ErrorKind::ConnectionReset
+            | io::ErrorKind::ConnectionRefused
+            | io::ErrorKind::Interrupted
+            | io::ErrorKind::WouldBlock
+    )
 }
 
 enum HeaderReadOutcome {
@@ -1418,9 +1463,18 @@ async fn serve_one_connection(
     };
 
     let wire = response.encode_wire();
-    stream.write_all(&wire).await?;
-    stream.shutdown().await?;
-    Ok(())
+    match tokio::time::timeout(ADMIN_WRITE_TIMEOUT, async {
+        stream.write_all(&wire).await?;
+        stream.shutdown().await
+    })
+    .await
+    {
+        Ok(res) => res,
+        Err(_) => Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "timed out writing HTTP response",
+        )),
+    }
 }
 
 /// Configuration parameters for rendering a Prometheus Operator `ServiceMonitor` manifest.
@@ -1727,7 +1781,7 @@ mod tests {
         PlacementConfigMapRef, PlacementCoverageStatus, PlacementPlanStatus, PlacementRank,
         PlacementRoutingSpec, PlacementServedBoxStatus, ServingBackendSpec, ServingBackendStatus,
         ServingCanarySpec, ServingCanaryStatus, ServingPhase, ServingResourcesSpec,
-        ServingSlotsSpec,
+        ServingRouterSpec, ServingSlotsSpec,
     };
     use jiff::Timestamp;
     use k8s_openapi::api::batch::v1::{Job, JobStatus};
@@ -1811,7 +1865,10 @@ mod tests {
             spec: FweServingSpec {
                 phase: ServingPhase::Canary,
                 auto_promote: true,
-                router: None,
+                router: Some(ServingRouterSpec {
+                    config_map: "inference-router".to_string(),
+                    backend_order: vec!["backend-a".to_string()],
+                }),
                 clients: None,
                 backends: vec![ServingBackendSpec {
                     name: "backend-a".to_string(),
@@ -2057,6 +2114,40 @@ mod tests {
             );
         }
 
+        // Verify routerless FweServing omits fwe_serving_in_router while keeping phase/canary gauges,
+        // and verify per-node pruning of fwe_model_verify_seconds when a root node is removed.
+        metrics.record_model_verify_seconds("inference", "model-q4", "node-b", 45.0);
+        assert!(metrics.render_prometheus_at(now).contains(
+            r#"fwe_model_verify_seconds{namespace="inference",model="model-q4",node="node-b"} 45"#
+        ));
+        let mut routerless_snap = sample_snapshot();
+        routerless_snap.models[0]
+            .spec
+            .roots
+            .retain(|r| r.node != "node-b");
+        routerless_snap.servings[0].spec.router = None;
+        if let Some(st) = routerless_snap.servings[0].status.as_mut() {
+            st.backends[0].state = BackendRolloutState::Serving;
+            st.backends[0].in_router = false;
+        }
+        metrics.set_snapshot(routerless_snap);
+        let routerless_body = metrics.render_prometheus_at(now);
+        assert!(
+            !routerless_body
+                .lines()
+                .any(|l| l.starts_with("fwe_serving_in_router{")),
+            "routerless FweServing must omit fwe_serving_in_router samples:\n{routerless_body}"
+        );
+        assert!(
+            !routerless_body.contains(
+                r#"fwe_model_verify_seconds{namespace="inference",model="model-q4",node="node-b"}"#
+            ),
+            "removed root node-b must prune its fwe_model_verify_seconds series:\n{routerless_body}"
+        );
+        assert!(routerless_body.contains(
+            r#"fwe_model_verify_seconds{namespace="inference",model="model-q4",node="node-a"} 72"#
+        ));
+
         // Verify label escaping and pruning of deleted FweModel verify durations.
         metrics.record_model_verify_seconds("inference", "temp\"model\n\\x", "node-a", 12.5);
         let escaped_body = metrics.render_prometheus_at(now);
@@ -2217,6 +2308,7 @@ mod tests {
             "FweServingBackendLeftRouter",
             "FwePlacementServedSetMismatch",
             "FweModelFileMtimeChangedWhileServing",
+            "FweModelUnverifiedWhileServing",
             "FweOperatorReconcileErrors",
         ] {
             assert!(
