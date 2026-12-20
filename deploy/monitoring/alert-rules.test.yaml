@@ -14,9 +14,10 @@ tests:
       - series: 'fwe_serving_canary_result{namespace="inference",serving="primary",backend="backend-c"}'
         values: '-1+0x12'
 
-      # backend-fail-parked fails its canary at t=3m while Canarying and the operator parks it
-      # at t=4m: the alert fires at t=3m (not yet contained) and goes silent once Parked (the
-      # sticky canary Fail status stays recorded but the failure is contained).
+      # backend-fail-parked records its canary Fail at t=3m (its Canarying one-hot has already
+      # dropped, so at t=3m it is in no phase) and the operator parks it at t=4m: the alert
+      # fires at t=3m (not yet contained) and goes silent once Parked (the sticky canary Fail
+      # status stays recorded but the failure is contained).
       - series: 'fwe_serving_canary_result{namespace="inference",serving="primary",backend="backend-fail-parked"}'
         values: '-1 -1 -1 0+0x9'
       - series: 'fwe_serving_phase{namespace="inference",serving="primary",backend="backend-fail-parked",model="model-q2",node="node-g",phase="Canarying"}'
@@ -27,7 +28,7 @@ tests:
       # Router membership:
       # - backend-a stays Serving and in router (healthy).
       # - backend-drop transitions from in-router (1) to out-of-router (0) at t=5m while Failed (not Parked)
-      #   -> alerts at t=6m (for: 1m) and keeps firing while the backend stays out of the router
+      #   -> alerts at t=8m (for: 3m) and keeps firing while the backend stays out of the router
       #   and not Parked (t=11m; the rule keeps no lookback window, so it never self-resolves).
       # - backend-parked transitions from in-router (1) to Parked at t=5m..7m, then un-parks to Loading at t=8m..12m
       #   -> stays silent both while Parked and during planned Loading bring-up.
@@ -195,7 +196,7 @@ tests:
               file: model-00002.gguf
             exp_annotations:
               summary: "Model file model-00002.gguf (inference/model-q4) mtime changed on node node-a while Serving"
-              description: "Observed file age of model-00002.gguf for FweModel inference/model-q4 on node node-a shifted unexpectedly while at least one FweServing backend on that node is Soaking or Serving. Park the affected backend and re-verify FweModel digests before resuming traffic."
+              description: "File mtime of model-00002.gguf for FweModel inference/model-q4 on node node-a changed unexpectedly while at least one FweServing backend on that node is Soaking or Serving. Park the affected backend and re-verify FweModel digests before resuming traffic."
 
       - eval_time: 7m
         alertname: FweModelFileMtimeChangedWhileServing
@@ -208,7 +209,7 @@ tests:
               file: model-00002.gguf
             exp_annotations:
               summary: "Model file model-00002.gguf (inference/model-q4) mtime changed on node node-a while Serving"
-              description: "Observed file age of model-00002.gguf for FweModel inference/model-q4 on node node-a shifted unexpectedly while at least one FweServing backend on that node is Soaking or Serving. Park the affected backend and re-verify FweModel digests before resuming traffic."
+              description: "File mtime of model-00002.gguf for FweModel inference/model-q4 on node node-a changed unexpectedly while at least one FweServing backend on that node is Soaking or Serving. Park the affected backend and re-verify FweModel digests before resuming traffic."
 
       - eval_time: 10m
         alertname: FweModelFileMtimeChangedWhileServing

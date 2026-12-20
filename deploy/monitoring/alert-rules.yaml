@@ -4,7 +4,11 @@ groups:
       - alert: FweServingCanaryFailed
         # canary.result is sticky status: a Fail stays recorded after the operator parks the
         # backend and while a re-bring-up is loading. Only alert while the failure is not yet
-        # contained (backend neither Parked nor back in planned Loading bring-up).
+        # contained (backend neither Parked nor back in planned Loading bring-up). Canarying
+        # stays unmasked on purpose: the Fail verdict arrives while Canarying, so masking it
+        # would swallow the failure itself. The contract is that the controller resets
+        # canary.result to NotRun (-1) when a deliberate re-canary starts; a sticky Fail
+        # re-firing throughout a re-canary is the signal that the controller broke it.
         expr: |
           fwe_serving_canary_result == 0
           unless on(namespace, serving, backend)
@@ -63,7 +67,7 @@ groups:
           severity: critical
         annotations:
           summary: "Model file {{ $labels.file }} ({{ $labels.namespace }}/{{ $labels.model }}) mtime changed on node {{ $labels.node }} while Serving"
-          description: "Observed file age of {{ $labels.file }} for FweModel {{ $labels.namespace }}/{{ $labels.model }} on node {{ $labels.node }} shifted unexpectedly while at least one FweServing backend on that node is Soaking or Serving. Park the affected backend and re-verify FweModel digests before resuming traffic."
+          description: "File mtime of {{ $labels.file }} for FweModel {{ $labels.namespace }}/{{ $labels.model }} on node {{ $labels.node }} changed unexpectedly while at least one FweServing backend on that node is Soaking or Serving. Park the affected backend and re-verify FweModel digests before resuming traffic."
 
       - alert: FweModelUnverifiedWhileServing
         expr: |
