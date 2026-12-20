@@ -17,7 +17,8 @@ tests:
       # Router membership:
       # - backend-a stays Serving and in router (healthy).
       # - backend-drop transitions from in-router (1) to out-of-router (0) at t=5m while Failed (not Parked)
-      #   -> alerts at t=6m (for: 1m) AND stays firing past the 5m lookback window (t=11m).
+      #   -> alerts at t=6m (for: 1m) and keeps firing while the backend stays out of the router
+      #   and not Parked (t=11m; the rule keeps no lookback window, so it never self-resolves).
       # - backend-parked transitions from in-router (1) to Parked at t=5m..7m, then un-parks to Loading at t=8m..12m
       #   -> stays silent both while Parked and during planned Loading bring-up.
       # - backend-cold starts cold in Loading (never in router) -> stays silent.

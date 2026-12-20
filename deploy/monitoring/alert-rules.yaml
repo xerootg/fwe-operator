@@ -11,30 +11,17 @@ groups:
           description: "Backend {{ $labels.backend }} of FweServing {{ $labels.namespace }}/{{ $labels.serving }} recorded canary result 0 (Fail). Keep the backend out of the router and inspect FweServing.status.backends canary report and orderId gold table."
 
       - alert: FweServingBackendLeftRouter
+        # A backend out of the router is only expected while the rollout state machine is
+        # deliberately keeping it out: Parked, or bring-up (Loading / Canarying). Soaking and
+        # Serving backends must be in the router, and Failed (or a missing one-hot phase) while
+        # out of the router means the router lost the backend without a Park. The masking uses
+        # `unless` (not `and ... != 1`) so a backend with no phase samples still fires, and the
+        # rule keeps no lookback window: it fires for as long as the drift lasts instead of
+        # silently resolving when router-membership history ages out.
         expr: |
           fwe_serving_in_router == 0
-          and on(namespace, serving, backend)
-          (
-            max by (namespace, serving, backend) (fwe_serving_phase{phase=~"Soaking|Serving"}) == 1
-            or
-            (
-              max by (namespace, serving, backend) (fwe_serving_phase{phase="Parked"}) == 0
-              and on(namespace, serving, backend)
-              (
-                max by (namespace, serving, backend) (
-                  max_over_time((timestamp(fwe_serving_in_router == 1))[24h:30s])
-                )
-                > on(namespace, serving, backend)
-                (
-                  max by (namespace, serving, backend) (
-                    max_over_time((timestamp(max by (namespace, serving, backend) (fwe_serving_phase{phase="Parked"}) == 1))[24h:30s])
-                  )
-                  or on(namespace, serving, backend)
-                  max by (namespace, serving, backend) (-1 + 0 * fwe_serving_in_router)
-                )
-              )
-            )
-          )
+          unless on(namespace, serving, backend)
+          max by (namespace, serving, backend) (fwe_serving_phase{phase=~"Parked|Loading|Canarying"}) == 1
         for: 1m
         labels:
           severity: critical
