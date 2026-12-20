@@ -61,7 +61,9 @@ struct ServiceMonitorArgs {
     #[arg(long, default_value = DEFAULT_SCRAPE_TIMEOUT)]
     scrape_timeout: ScrapeDuration,
     /// Extra `key=value` label on the `ServiceMonitor` (repeatable), for example the label a
-    /// Prometheus `serviceMonitorSelector` matches.
+    /// Prometheus `serviceMonitorSelector` matches. If a key repeats, the last one wins. A
+    /// label may replace the default metadata labels; scraping is unaffected because
+    /// `spec.selector.matchLabels` keeps the defaults.
     #[arg(long = "label", value_name = "KEY=VALUE")]
     labels: Vec<LabelPair>,
 }
@@ -205,6 +207,36 @@ mod tests {
         let yaml = render_service_monitor_yaml(&args.into_config())?;
         assert!(yaml.contains("release: kube-prometheus"), "{yaml}");
         assert!(yaml.contains("example.com/team: \"\""), "{yaml}");
+        Ok(())
+    }
+
+    #[test]
+    fn servicemonitor_duplicate_and_colliding_labels_follow_the_documented_rules()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let cli = Cli::try_parse_from([
+            "fwe-operator",
+            "servicemonitor",
+            "--label",
+            "release=first",
+            "--label",
+            "release=kube-prometheus",
+            "--label",
+            "app.kubernetes.io/name=override",
+        ])?;
+        let Command::Servicemonitor(args) = cli.command else {
+            return Err("expected the servicemonitor subcommand".into());
+        };
+        let yaml = render_service_monitor_yaml(&args.into_config())?;
+        // A repeated key: the last one wins.
+        assert!(yaml.contains("release: kube-prometheus"), "{yaml}");
+        assert!(!yaml.contains("release: first"), "{yaml}");
+        // A label may replace a default metadata label...
+        assert!(yaml.contains("app.kubernetes.io/name: override"), "{yaml}");
+        // ...but scraping is unaffected: the selector keeps the default app label.
+        assert!(
+            yaml.contains("app.kubernetes.io/name: fwe-operator"),
+            "{yaml}"
+        );
         Ok(())
     }
 

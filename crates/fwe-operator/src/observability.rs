@@ -1647,7 +1647,8 @@ parsed_string!(
 /// scrapes make every gauge rule go blank between samples.
 pub const MAX_SCRAPE_DURATION_MS: u64 = 120_000;
 
-/// A positive Prometheus duration of at most 2m (`1m30s`), kept as written and as milliseconds.
+/// A positive Prometheus duration of at most 2m — for example `1m30s` — kept as written and as
+/// milliseconds.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "String", into = "String")]
 pub struct ScrapeDuration {
@@ -2710,6 +2711,10 @@ mod tests {
                 "max by (namespace, model, node) (fwe_model_verified == 0) and on(namespace, model, node, file) max by (namespace, model, node) (fwe_serving_phase) == 1",
                 "not kept",
             ),
+            (
+                "max by (namespace, serving, backend) (fwe_serving_in_router == 0) unless max by (namespace, serving, backend) (fwe_serving_phase) == 1",
+                "explicit",
+            ),
         ] {
             match check_rule_labels(probe, &exported) {
                 Ok(()) => return Err(format!("label check accepted `{probe}`").into()),
@@ -2725,6 +2730,8 @@ mod tests {
     ///   `by` label exists on each `fwe_*` metric in its body (so no rule keeps per-pod series);
     /// - every `{label=...}` matcher exists on its metric;
     /// - every `on (labels)` list is kept by every aggregation in the rule;
+    /// - every binary join (`and`, `unless`, `or`) carries an explicit `on (...)` list (implicit
+    ///   all-label matching would make a mask silently dead, and is not vouched for);
     /// - no postfix `by`, `without`, `ignoring`, `group_left`, `group_right`, `pod` or
     ///   `instance` (scrape-target labels must never matter to a rule).
     fn check_rule_labels(
@@ -2745,6 +2752,16 @@ mod tests {
             if identifiers.contains(&forbidden) {
                 return Err(format!("forbidden token `{forbidden}`"));
             }
+        }
+        let join_count = expr
+            .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .filter(|t| matches!(*t, "and" | "unless" | "or"))
+            .count();
+        if join_count > on_clauses(expr).len() {
+            return Err(
+                "a binary join (`and`/`unless`/`or`) without an explicit `on (...)` list"
+                    .to_string(),
+            );
         }
         let by_lists = by_clauses(expr);
         if keyword_paren_offsets(expr, "by").len() != by_lists.len() {

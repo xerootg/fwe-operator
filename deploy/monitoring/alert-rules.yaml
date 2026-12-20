@@ -2,8 +2,10 @@
 # (`pod`, `instance`, ...): HA operator replicas page once and an mtime change at a pod handoff is
 # still seen. The two rules with a `for:` read their gauges through `last_over_time(...[2m])`, so a
 # failed scrape (which writes stale markers) or a rolling-update handoff gap shorter than 2m does
-# not restart the pending timer; a longer outage does. The operator should gate `/readyz` on its
-# first snapshot so a new pod never exports an empty one.
+# not restart the pending timer; a longer outage does. The same bridge resolves an already-firing
+# alert once no good sample has landed for 2m, so a scrape outage longer than 2m looks like
+# recovery until the pod is scraped again (pinned in the rule tests). The operator should gate
+# `/readyz` on its first snapshot so a new pod never exports an empty one.
 groups:
   - name: fwe-operator.rules
     rules:

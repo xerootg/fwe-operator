@@ -32,7 +32,9 @@ tests:
       # - backend-a stays Serving and in router (healthy).
       # - backend-drop transitions from in-router (1) to out-of-router (0) at t=5m while Failed (not Parked)
       #   -> alerts at t=8m (for: 3m) and keeps firing while the backend stays out of the router
-      #   and not Parked (t=11m; the rule keeps no lookback window, so it never self-resolves).
+      #   and not Parked (t=11m; samples keep arriving, so the 2m bridge never empties — an
+      #   alert self-resolves only once no good sample lands for 2m, pinned in the
+      #   rolling-update group below).
       # - backend-parked transitions from in-router (1) to Parked at t=5m..7m, then un-parks to Loading at t=8m..12m
       #   -> stays silent both while Parked and during planned Loading bring-up.
       # - backend-cold starts cold in Loading (never in router) -> stays silent.
@@ -385,6 +387,15 @@ tests:
       - series: 'fwe_serving_phase{pod="operator-1",namespace="inference",serving="primary",backend="backend-miss",model="model-q2",node="node-e",phase="Failed"}'
         values: '0 1 stale 1+0x7'
 
+      # backend-outage is the same drift, but the pod stops being scraped after t=4m (a stale
+      # marker at t=5m and nothing after): the bridge holds the drift only while a good sample
+      # is inside the window, so the alert fires at t=5m and self-resolves at t=6m — the resolve
+      # side of the bridge, pinned in the evals below.
+      - series: 'fwe_serving_in_router{pod="operator-1",namespace="inference",serving="primary",backend="backend-outage"}'
+        values: '1 1 0 0 0 stale'
+      - series: 'fwe_serving_phase{pod="operator-1",namespace="inference",serving="primary",backend="backend-outage",model="model-q2",node="node-f",phase="Failed"}'
+        values: '0 0 1 1 1 stale'
+
       # Placement mismatch with a single failed scrape at t=2m: bridged, so `for: 5m` fires at
       # t=5m (unbridged: pending restarts at t=3m and fires only at t=8m).
       - series: 'fwe_placement_served_matches_plan{pod="operator-1",namespace="inference",placement="experts",box="box-miss"}'
@@ -424,6 +435,73 @@ tests:
         exp_alerts: []
 
       - eval_time: 4m
+        alertname: FweServingBackendLeftRouter
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              namespace: inference
+              serving: primary
+              backend: backend-drop
+            exp_annotations:
+              summary: "FweServing backend backend-drop (inference/primary) is absent from the router"
+              description: "Backend backend-drop of FweServing inference/primary left the router ConfigMap without being Parked. Check backend Deployment readiness, canary state, and router ConfigMap reconciliation."
+          - exp_labels:
+              severity: critical
+              namespace: inference
+              serving: primary
+              backend: backend-gap
+            exp_annotations:
+              summary: "FweServing backend backend-gap (inference/primary) is absent from the router"
+              description: "Backend backend-gap of FweServing inference/primary left the router ConfigMap without being Parked. Check backend Deployment readiness, canary state, and router ConfigMap reconciliation."
+          - exp_labels:
+              severity: critical
+              namespace: inference
+              serving: primary
+              backend: backend-miss
+            exp_annotations:
+              summary: "FweServing backend backend-miss (inference/primary) is absent from the router"
+              description: "Backend backend-miss of FweServing inference/primary left the router ConfigMap without being Parked. Check backend Deployment readiness, canary state, and router ConfigMap reconciliation."
+
+      # All four drifts fire together at t=5m: backend-outage's `for: 3m` has run since t=2m.
+      - eval_time: 5m
+        alertname: FweServingBackendLeftRouter
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              namespace: inference
+              serving: primary
+              backend: backend-drop
+            exp_annotations:
+              summary: "FweServing backend backend-drop (inference/primary) is absent from the router"
+              description: "Backend backend-drop of FweServing inference/primary left the router ConfigMap without being Parked. Check backend Deployment readiness, canary state, and router ConfigMap reconciliation."
+          - exp_labels:
+              severity: critical
+              namespace: inference
+              serving: primary
+              backend: backend-gap
+            exp_annotations:
+              summary: "FweServing backend backend-gap (inference/primary) is absent from the router"
+              description: "Backend backend-gap of FweServing inference/primary left the router ConfigMap without being Parked. Check backend Deployment readiness, canary state, and router ConfigMap reconciliation."
+          - exp_labels:
+              severity: critical
+              namespace: inference
+              serving: primary
+              backend: backend-miss
+            exp_annotations:
+              summary: "FweServing backend backend-miss (inference/primary) is absent from the router"
+              description: "Backend backend-miss of FweServing inference/primary left the router ConfigMap without being Parked. Check backend Deployment readiness, canary state, and router ConfigMap reconciliation."
+          - exp_labels:
+              severity: critical
+              namespace: inference
+              serving: primary
+              backend: backend-outage
+            exp_annotations:
+              summary: "FweServing backend backend-outage (inference/primary) is absent from the router"
+              description: "Backend backend-outage of FweServing inference/primary left the router ConfigMap without being Parked. Check backend Deployment readiness, canary state, and router ConfigMap reconciliation."
+
+      # backend-outage stops being scraped after t=4m, so the 2m bridge empties and its alert
+      # self-resolves at t=6m; the other three keep firing while the new pod still reports 0.
+      - eval_time: 6m
         alertname: FweServingBackendLeftRouter
         exp_alerts:
           - exp_labels:
