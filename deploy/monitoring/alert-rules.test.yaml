@@ -14,6 +14,16 @@ tests:
       - series: 'fwe_serving_canary_result{namespace="inference",serving="primary",backend="backend-c"}'
         values: '-1+0x12'
 
+      # backend-fail-parked fails its canary at t=3m while Canarying and the operator parks it
+      # at t=4m: the alert fires at t=3m (not yet contained) and goes silent once Parked (the
+      # sticky canary Fail status stays recorded but the failure is contained).
+      - series: 'fwe_serving_canary_result{namespace="inference",serving="primary",backend="backend-fail-parked"}'
+        values: '-1 -1 -1 0+0x9'
+      - series: 'fwe_serving_phase{namespace="inference",serving="primary",backend="backend-fail-parked",model="model-q2",node="node-g",phase="Canarying"}'
+        values: '1 1 1 0+0x9'
+      - series: 'fwe_serving_phase{namespace="inference",serving="primary",backend="backend-fail-parked",model="model-q2",node="node-g",phase="Parked"}'
+        values: '0 0 0 0 1+0x8'
+
       # Router membership:
       # - backend-a stays Serving and in router (healthy).
       # - backend-drop transitions from in-router (1) to out-of-router (0) at t=5m while Failed (not Parked)
@@ -33,6 +43,8 @@ tests:
         values: '1 1 1 1 1 0 0 0 0 0 0 0 0'
       - series: 'fwe_serving_phase{namespace="inference",serving="primary",backend="backend-drop",model="model-q2",node="node-b",phase="Serving"}'
         values: '1 1 1 1 1 0 0 0 0 0 0 0 0'
+      - series: 'fwe_serving_phase{namespace="inference",serving="primary",backend="backend-drop",model="model-q2",node="node-b",phase="Failed"}'
+        values: '0 0 0 0 0 1+0x7'
       - series: 'fwe_serving_phase{namespace="inference",serving="primary",backend="backend-drop",model="model-q2",node="node-b",phase="Parked"}'
         values: '0+0x12'
 
@@ -58,20 +70,21 @@ tests:
       - series: 'fwe_placement_served_matches_plan{namespace="inference",placement="experts",box="box-b"}'
         values: '0+0x12'
 
-      # Model file age:
-      # - shard-1 on node-a (Serving) ages normally by +60s/min -> silent.
-      # - shard-gap on node-a (Serving) misses two scrapes at t=1m..2m (180s scrape gap; offset 5m at t=7m
-      #   resolves to t=0m, a 420s gap) while mtime is unchanged -> silent (no scrape-gap false positive).
-      # - shard-2 on node-a (Serving) is silently re-copied at t=5m (age resets from 3840 to 5) -> alerts at t=5m.
-      # - shard-1 on node-c (Parked at t=5m) is re-copied at t=5m while Parked -> silent.
-      - series: 'fwe_model_file_age_seconds{namespace="inference",model="model-q4",node="node-a",file="model-00001.gguf"}'
-        values: '3600+60x12'
-      - series: 'fwe_model_file_age_seconds{namespace="inference",model="model-q4",node="node-a",file="model-gap.gguf"}'
-        values: '3600 _ _ 3780 3840 3900 3960 4020 4080 4140 4200 4260 4320'
-      - series: 'fwe_model_file_age_seconds{namespace="inference",model="model-q4",node="node-a",file="model-00002.gguf"}'
-        values: '3600 3660 3720 3780 3840 5 65 125 185 245 305 365 425'
-      - series: 'fwe_model_file_age_seconds{namespace="inference",model="model-q2",node="node-c",file="model-00001.gguf"}'
-        values: '3600 3660 3720 3780 3840 5 65 125 185 245 305 365 425'
+      # Model file mtime (exported raw, not clock-derived age):
+      # - shard-1 on node-a (Serving) keeps its mtime -> silent.
+      # - shard-gap on node-a (Serving) misses two scrapes at t=1m..2m; the 5m-ago baseline is
+      #   absent and `!=` drops the comparison -> silent (no scrape-gap false positive).
+      # - shard-2 on node-a (Serving) is silently re-copied at t=5m (mtime 1700000000 -> 1700000300)
+      #   -> alerts at t=5m and keeps firing until the baseline turnover at t=10m.
+      # - shard-1 on node-c (Parked at t=5m) is re-copied at t=5m while Parked -> silent (serving gate).
+      - series: 'fwe_model_file_mtime_unix{namespace="inference",model="model-q4",node="node-a",file="model-00001.gguf"}'
+        values: '1700000000+0x12'
+      - series: 'fwe_model_file_mtime_unix{namespace="inference",model="model-q4",node="node-a",file="model-gap.gguf"}'
+        values: '1700000000 _ _ 1700000000 1700000000 1700000000 1700000000 1700000000 1700000000 1700000000 1700000000 1700000000 1700000000'
+      - series: 'fwe_model_file_mtime_unix{namespace="inference",model="model-q4",node="node-a",file="model-00002.gguf"}'
+        values: '1700000000+0x4 1700000300+0x8'
+      - series: 'fwe_model_file_mtime_unix{namespace="inference",model="model-q2",node="node-c",file="model-00001.gguf"}'
+        values: '1700000000+0x4 1700000300+0x8'
 
       # Model digest verification while taking traffic:
       # - model-q4 on node-a (Serving) loses verification (DigestMismatch -> fwe_model_verified=0) at t=8m -> alerts at t=8m.
@@ -100,7 +113,42 @@ tests:
               summary: "FweServing canary verification failed for inference/primary backend backend-b"
               description: "Backend backend-b of FweServing inference/primary recorded canary result 0 (Fail). Keep the backend out of the router and inspect FweServing.status.backends canary report and orderId gold table."
 
-      - eval_time: 6m
+      - eval_time: 3m
+        alertname: FweServingCanaryFailed
+        exp_alerts:
+          # backend-b keeps firing at every canary eval: its fixture carries no phase series,
+          # and an absent mask never contains the alert.
+          - exp_labels:
+              severity: critical
+              namespace: inference
+              serving: primary
+              backend: backend-b
+            exp_annotations:
+              summary: "FweServing canary verification failed for inference/primary backend backend-b"
+              description: "Backend backend-b of FweServing inference/primary recorded canary result 0 (Fail). Keep the backend out of the router and inspect FweServing.status.backends canary report and orderId gold table."
+          - exp_labels:
+              severity: critical
+              namespace: inference
+              serving: primary
+              backend: backend-fail-parked
+            exp_annotations:
+              summary: "FweServing canary verification failed for inference/primary backend backend-fail-parked"
+              description: "Backend backend-fail-parked of FweServing inference/primary recorded canary result 0 (Fail). Keep the backend out of the router and inspect FweServing.status.backends canary report and orderId gold table."
+
+      - eval_time: 4m
+        alertname: FweServingCanaryFailed
+        exp_alerts:
+          # backend-fail-parked is Parked at t=4m, so its sticky Fail is contained and silent.
+          - exp_labels:
+              severity: critical
+              namespace: inference
+              serving: primary
+              backend: backend-b
+            exp_annotations:
+              summary: "FweServing canary verification failed for inference/primary backend backend-b"
+              description: "Backend backend-b of FweServing inference/primary recorded canary result 0 (Fail). Keep the backend out of the router and inspect FweServing.status.backends canary report and orderId gold table."
+
+      - eval_time: 8m
         alertname: FweServingBackendLeftRouter
         exp_alerts:
           - exp_labels:

@@ -49,11 +49,12 @@ pub const RECONCILE_DURATION_BUCKETS: [f64; 11] = [
     0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0,
 ];
 
-/// Canonical list of all 17 Prometheus metric family names exposed by `fwe-operator`.
-pub const ALL_OPERATOR_METRIC_NAMES: [&str; 17] = [
+/// Canonical list of all 18 Prometheus metric family names exposed by `fwe-operator`.
+pub const ALL_OPERATOR_METRIC_NAMES: [&str; 18] = [
     "fwe_model_verified",
     "fwe_model_verify_seconds",
     "fwe_model_file_age_seconds",
+    "fwe_model_file_mtime_unix",
     "fwe_serving_phase",
     "fwe_serving_canary_result",
     "fwe_serving_canary_digests_checked",
@@ -308,13 +309,13 @@ impl OperatorMetrics {
         Some(clamped)
     }
 
-    /// Renders all 17 operator metric families in Prometheus `0.0.4` text exposition format using [`Timestamp::now`].
+    /// Renders all 18 operator metric families in Prometheus `0.0.4` text exposition format using [`Timestamp::now`].
     #[must_use]
     pub fn render_prometheus(&self) -> String {
         self.render_prometheus_at(Timestamp::now())
     }
 
-    /// Renders all 17 operator metric families in Prometheus `0.0.4` text exposition format at deterministic `now`.
+    /// Renders all 18 operator metric families in Prometheus `0.0.4` text exposition format at deterministic `now`.
     #[must_use]
     pub fn render_prometheus_at(&self, now: Timestamp) -> String {
         let guard = self.inner.read().unwrap_or_else(PoisonError::into_inner);
@@ -388,6 +389,7 @@ fn render_metrics_inner(inner: &MetricsInner, now: Timestamp) -> String {
     // Collect and deduplicate per-family samples in deterministic BTreeMap key order.
     let mut model_verified: BTreeMap<(String, String, String), i64> = BTreeMap::new();
     let mut model_file_age: BTreeMap<(String, String, String, String), i64> = BTreeMap::new();
+    let mut model_file_mtime: BTreeMap<(String, String, String, String), i64> = BTreeMap::new();
 
     for model in &inner.snapshot.models {
         let Some(ns) = model.namespace() else {
@@ -416,30 +418,28 @@ fn render_metrics_inner(inner: &MetricsInner, now: Timestamp) -> String {
                 for memo in &node_st.files {
                     if !memo.path.is_empty() {
                         let age = now_sec.saturating_sub(memo.mtime_unix).max(0);
-                        model_file_age.insert(
-                            (
-                                ns.clone(),
-                                model_name.clone(),
-                                node_st.node.clone(),
-                                memo.path.clone(),
-                            ),
-                            age,
+                        let key = (
+                            ns.clone(),
+                            model_name.clone(),
+                            node_st.node.clone(),
+                            memo.path.clone(),
                         );
+                        model_file_age.insert(key.clone(), age);
+                        model_file_mtime.insert(key, memo.mtime_unix);
                     }
                 }
                 if let Some(store_memo) = &node_st.store
                     && !store_memo.path.is_empty()
                 {
                     let age = now_sec.saturating_sub(store_memo.mtime_unix).max(0);
-                    model_file_age.insert(
-                        (
-                            ns.clone(),
-                            model_name.clone(),
-                            node_st.node.clone(),
-                            store_memo.path.clone(),
-                        ),
-                        age,
+                    let key = (
+                        ns.clone(),
+                        model_name.clone(),
+                        node_st.node.clone(),
+                        store_memo.path.clone(),
                     );
+                    model_file_age.insert(key.clone(), age);
+                    model_file_mtime.insert(key, store_memo.mtime_unix);
                 }
                 if let Some(snap_st) = &node_st.snapshot
                     && snap_st.present
@@ -447,15 +447,14 @@ fn render_metrics_inner(inner: &MetricsInner, now: Timestamp) -> String {
                     && let Some(mtime) = snap_st.mtime_unix
                 {
                     let age = now_sec.saturating_sub(mtime).max(0);
-                    model_file_age.insert(
-                        (
-                            ns.clone(),
-                            model_name.clone(),
-                            node_st.node.clone(),
-                            snap_st.path.clone(),
-                        ),
-                        age,
+                    let key = (
+                        ns.clone(),
+                        model_name.clone(),
+                        node_st.node.clone(),
+                        snap_st.path.clone(),
                     );
+                    model_file_age.insert(key.clone(), age);
+                    model_file_mtime.insert(key, mtime);
                 }
             }
         }
@@ -744,7 +743,30 @@ fn render_metrics_inner(inner: &MetricsInner, now: Timestamp) -> String {
         );
     }
 
-    // 4. fwe_serving_phase
+    // 4. fwe_model_file_mtime_unix
+    // The raw mtime, not a clock-derived age: alert rules comparing it against a past
+    // baseline stay immune to clock steps on the operator host.
+    write_metric_header(
+        &mut out,
+        "fwe_model_file_mtime_unix",
+        "gauge",
+        "Verified file modification timestamp (mtime) in Unix seconds on a node.",
+    );
+    for ((ns, model, node, file), mtime) in &model_file_mtime {
+        write_i64_sample(
+            &mut out,
+            "fwe_model_file_mtime_unix",
+            &[
+                ("namespace", ns),
+                ("model", model),
+                ("node", node),
+                ("file", file),
+            ],
+            *mtime,
+        );
+    }
+
+    // 5. fwe_serving_phase
     write_metric_header(
         &mut out,
         "fwe_serving_phase",
@@ -767,7 +789,7 @@ fn render_metrics_inner(inner: &MetricsInner, now: Timestamp) -> String {
         );
     }
 
-    // 5. fwe_serving_canary_result
+    // 6. fwe_serving_canary_result
     write_metric_header(
         &mut out,
         "fwe_serving_canary_result",
@@ -787,7 +809,7 @@ fn render_metrics_inner(inner: &MetricsInner, now: Timestamp) -> String {
         );
     }
 
-    // 6. fwe_serving_canary_digests_checked
+    // 7. fwe_serving_canary_digests_checked
     write_metric_header(
         &mut out,
         "fwe_serving_canary_digests_checked",
@@ -807,7 +829,7 @@ fn render_metrics_inner(inner: &MetricsInner, now: Timestamp) -> String {
         );
     }
 
-    // 7. fwe_serving_in_router
+    // 8. fwe_serving_in_router
     write_metric_header(
         &mut out,
         "fwe_serving_in_router",
@@ -827,7 +849,7 @@ fn render_metrics_inner(inner: &MetricsInner, now: Timestamp) -> String {
         );
     }
 
-    // 8. fwe_serving_soak_remaining_seconds
+    // 9. fwe_serving_soak_remaining_seconds
     write_metric_header(
         &mut out,
         "fwe_serving_soak_remaining_seconds",
@@ -847,7 +869,7 @@ fn render_metrics_inner(inner: &MetricsInner, now: Timestamp) -> String {
         );
     }
 
-    // 9. fwe_placement_coverage
+    // 10. fwe_placement_coverage
     write_metric_header(
         &mut out,
         "fwe_placement_coverage",
@@ -867,7 +889,7 @@ fn render_metrics_inner(inner: &MetricsInner, now: Timestamp) -> String {
         );
     }
 
-    // 10. fwe_placement_set_bytes
+    // 11. fwe_placement_set_bytes
     write_metric_header(
         &mut out,
         "fwe_placement_set_bytes",
@@ -887,7 +909,7 @@ fn render_metrics_inner(inner: &MetricsInner, now: Timestamp) -> String {
         );
     }
 
-    // 11. fwe_placement_served_matches_plan
+    // 12. fwe_placement_served_matches_plan
     write_metric_header(
         &mut out,
         "fwe_placement_served_matches_plan",
@@ -907,7 +929,7 @@ fn render_metrics_inner(inner: &MetricsInner, now: Timestamp) -> String {
         );
     }
 
-    // 12. fwe_node_memory_bytes
+    // 13. fwe_node_memory_bytes
     write_metric_header(
         &mut out,
         "fwe_node_memory_bytes",
@@ -923,7 +945,7 @@ fn render_metrics_inner(inner: &MetricsInner, now: Timestamp) -> String {
         );
     }
 
-    // 13. fwe_node_bandwidth_gbps
+    // 14. fwe_node_bandwidth_gbps
     write_metric_header(
         &mut out,
         "fwe_node_bandwidth_gbps",
@@ -939,7 +961,7 @@ fn render_metrics_inner(inner: &MetricsInner, now: Timestamp) -> String {
         );
     }
 
-    // 14. fwe_node_page_size_bytes
+    // 15. fwe_node_page_size_bytes
     write_metric_header(
         &mut out,
         "fwe_node_page_size_bytes",
@@ -950,7 +972,7 @@ fn render_metrics_inner(inner: &MetricsInner, now: Timestamp) -> String {
         write_u64_sample(&mut out, "fwe_node_page_size_bytes", &[("node", node)], *ps);
     }
 
-    // 15. fwe_reconcile_total
+    // 16. fwe_reconcile_total
     write_metric_header(
         &mut out,
         "fwe_reconcile_total",
@@ -973,7 +995,7 @@ fn render_metrics_inner(inner: &MetricsInner, now: Timestamp) -> String {
         );
     }
 
-    // 16. fwe_reconcile_seconds
+    // 17. fwe_reconcile_seconds
     write_metric_header(
         &mut out,
         "fwe_reconcile_seconds",
@@ -1012,7 +1034,7 @@ fn render_metrics_inner(inner: &MetricsInner, now: Timestamp) -> String {
         );
     }
 
-    // 17. fwe_reconcile_errors_total
+    // 18. fwe_reconcile_errors_total
     write_metric_header(
         &mut out,
         "fwe_reconcile_errors_total",
@@ -2123,6 +2145,8 @@ mod tests {
             r#"fwe_model_verify_seconds{namespace="inference",model="model-q4",node="node-a"} 72"#,
             r#"fwe_model_file_age_seconds{namespace="inference",model="model-q4",node="node-a",file="model-00001.gguf"} 3600"#,
             r#"fwe_model_file_age_seconds{namespace="inference",model="model-q4",node="node-a",file="experts-q4.k3sn"} 1800"#,
+            r#"fwe_model_file_mtime_unix{namespace="inference",model="model-q4",node="node-a",file="model-00001.gguf"} 1797634800"#,
+            r#"fwe_model_file_mtime_unix{namespace="inference",model="model-q4",node="node-a",file="experts-q4.k3sn"} 1797636600"#,
             r#"fwe_serving_phase{namespace="inference",serving="primary-serving",backend="backend-a",model="model-q4",node="node-a",phase="Soaking"} 1"#,
             r#"fwe_serving_phase{namespace="inference",serving="primary-serving",backend="backend-a",model="model-q4",node="node-a",phase="Serving"} 0"#,
             r#"fwe_serving_canary_result{namespace="inference",serving="primary-serving",backend="backend-a"} 1"#,
@@ -2263,7 +2287,7 @@ mod tests {
         assert!(head_resp.contains("Content-Length: 6\r\n"));
         assert!(head_resp.ends_with("\r\n\r\n"));
 
-        // /metrics returns 200 OK with Prometheus 0.0.4 Content-Type and all 17 metric families.
+        // /metrics returns 200 OK with Prometheus 0.0.4 Content-Type and all 18 metric families.
         let metrics_resp =
             send_raw(addr, b"GET /metrics HTTP/1.1\r\nHost: localhost\r\n\r\n").await?;
         assert!(metrics_resp.starts_with("HTTP/1.1 200 OK\r\n"));
