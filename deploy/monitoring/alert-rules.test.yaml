@@ -7,21 +7,24 @@ tests:
   - interval: 1m
     input_series:
       # Canary failure on backend-b, passing on backend-a, not-run (-1) on backend-c.
+      # backend-b stays Canarying: the Fail verdict arrives while Canarying, which the rule
+      # leaves unmasked on purpose.
       - series: 'fwe_serving_canary_result{namespace="inference",serving="primary",backend="backend-a"}'
         values: '1+0x12'
       - series: 'fwe_serving_canary_result{namespace="inference",serving="primary",backend="backend-b"}'
         values: '-1 -1 0+0x10'
       - series: 'fwe_serving_canary_result{namespace="inference",serving="primary",backend="backend-c"}'
         values: '-1+0x12'
+      - series: 'fwe_serving_phase{namespace="inference",serving="primary",backend="backend-b",model="model-q2",node="node-f",phase="Canarying"}'
+        values: '1+0x12'
 
-      # backend-fail-parked records its canary Fail at t=3m (its Canarying one-hot has already
-      # dropped, so at t=3m it is in no phase) and the operator parks it at t=4m: the alert
-      # fires at t=3m (not yet contained) and goes silent once Parked (the sticky canary Fail
-      # status stays recorded but the failure is contained).
+      # backend-fail-parked records its canary Fail at t=3m while still Canarying and the
+      # operator parks it at t=4m: the alert fires at t=3m (not yet contained) and goes silent
+      # once Parked (the sticky canary Fail status stays recorded but the failure is contained).
       - series: 'fwe_serving_canary_result{namespace="inference",serving="primary",backend="backend-fail-parked"}'
         values: '-1 -1 -1 0+0x9'
       - series: 'fwe_serving_phase{namespace="inference",serving="primary",backend="backend-fail-parked",model="model-q2",node="node-g",phase="Canarying"}'
-        values: '1 1 1 0+0x9'
+        values: '1 1 1 1 0+0x8'
       - series: 'fwe_serving_phase{namespace="inference",serving="primary",backend="backend-fail-parked",model="model-q2",node="node-g",phase="Parked"}'
         values: '0 0 0 0 1+0x8'
 
@@ -144,8 +147,7 @@ tests:
       - eval_time: 3m
         alertname: FweServingCanaryFailed
         exp_alerts:
-          # backend-b keeps firing at every canary eval: its fixture carries no phase series,
-          # and an absent mask never contains the alert.
+          # backend-b keeps firing at every canary eval: Canarying is not a containing phase.
           - exp_labels:
               severity: critical
               namespace: inference
@@ -355,6 +357,9 @@ tests:
       # t=1m; the old pod goes stale at t=3m and the new pod reports from t=3m. The pending timer
       # keeps running across the swap, so `for: 3m` fires at t=4m (per-pod series would restart
       # pending at t=3m and fire only at t=6m).
+      # backend-gap is the same drift, but the new pod's first scrape lands one interval after
+      # the old target went stale (t=4m): the gap restarts pending, so it fires only at t=7m.
+      # This is the known limit the rule header documents, pinned here.
       - series: 'fwe_serving_in_router{pod="operator-old",namespace="inference",serving="primary",backend="backend-drop"}'
         values: '1 0 0 stale'
       - series: 'fwe_serving_in_router{pod="operator-new",namespace="inference",serving="primary",backend="backend-drop"}'
@@ -363,6 +368,15 @@ tests:
         values: '0 1 1 stale'
       - series: 'fwe_serving_phase{pod="operator-new",namespace="inference",serving="primary",backend="backend-drop",model="model-q2",node="node-c",phase="Failed"}'
         values: '_ _ _ 1+0x7'
+
+      - series: 'fwe_serving_in_router{pod="operator-old",namespace="inference",serving="primary",backend="backend-gap"}'
+        values: '1 0 0 stale'
+      - series: 'fwe_serving_in_router{pod="operator-new",namespace="inference",serving="primary",backend="backend-gap"}'
+        values: '_ _ _ _ 0+0x6'
+      - series: 'fwe_serving_phase{pod="operator-old",namespace="inference",serving="primary",backend="backend-gap",model="model-q2",node="node-d",phase="Failed"}'
+        values: '0 1 1 stale'
+      - series: 'fwe_serving_phase{pod="operator-new",namespace="inference",serving="primary",backend="backend-gap",model="model-q2",node="node-d",phase="Failed"}'
+        values: '_ _ _ _ 1+0x6'
 
       # HA: both pods count one fwemodel reconcile error at t=1m -> one alert at t=6m.
       - series: 'fwe_reconcile_errors_total{pod="operator-1",controller="fwemodel"}'
@@ -404,6 +418,38 @@ tests:
             exp_annotations:
               summary: "FweServing backend backend-drop (inference/primary) is absent from the router"
               description: "Backend backend-drop of FweServing inference/primary left the router ConfigMap without being Parked. Check backend Deployment readiness, canary state, and router ConfigMap reconciliation."
+
+      - eval_time: 6m
+        alertname: FweServingBackendLeftRouter
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              namespace: inference
+              serving: primary
+              backend: backend-drop
+            exp_annotations:
+              summary: "FweServing backend backend-drop (inference/primary) is absent from the router"
+              description: "Backend backend-drop of FweServing inference/primary left the router ConfigMap without being Parked. Check backend Deployment readiness, canary state, and router ConfigMap reconciliation."
+
+      - eval_time: 7m
+        alertname: FweServingBackendLeftRouter
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              namespace: inference
+              serving: primary
+              backend: backend-drop
+            exp_annotations:
+              summary: "FweServing backend backend-drop (inference/primary) is absent from the router"
+              description: "Backend backend-drop of FweServing inference/primary left the router ConfigMap without being Parked. Check backend Deployment readiness, canary state, and router ConfigMap reconciliation."
+          - exp_labels:
+              severity: critical
+              namespace: inference
+              serving: primary
+              backend: backend-gap
+            exp_annotations:
+              summary: "FweServing backend backend-gap (inference/primary) is absent from the router"
+              description: "Backend backend-gap of FweServing inference/primary left the router ConfigMap without being Parked. Check backend Deployment readiness, canary state, and router ConfigMap reconciliation."
 
       - eval_time: 6m
         alertname: FweOperatorReconcileErrors

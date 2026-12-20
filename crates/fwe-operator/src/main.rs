@@ -7,7 +7,7 @@ use clap::{Args, Parser, Subcommand};
 use fwe_operator::observability::{
     DEFAULT_ADMIN_PORT_NAME, DEFAULT_OPERATOR_NAMESPACE, DEFAULT_SCRAPE_INTERVAL,
     DEFAULT_SCRAPE_TIMEOUT, DEFAULT_SERVICE_MONITOR_NAME, Dns1123Label, Dns1123Subdomain,
-    IanaPortName, PromDuration, ServiceMonitorConfig, render_service_monitor_yaml,
+    IanaPortName, ScrapeDuration, ServiceMonitorConfig, render_service_monitor_yaml,
 };
 use fwe_operator::serving::render_serving_from_path;
 use fwe_operator::{OperatorError, bundled_crds_yaml};
@@ -56,10 +56,10 @@ struct ServiceMonitorArgs {
     port: IanaPortName,
     /// Scrape interval duration (for example `30s`).
     #[arg(long, default_value = DEFAULT_SCRAPE_INTERVAL)]
-    interval: PromDuration,
+    interval: ScrapeDuration,
     /// Per-scrape timeout duration (must be `<= --interval`).
     #[arg(long, default_value = DEFAULT_SCRAPE_TIMEOUT)]
-    scrape_timeout: PromDuration,
+    scrape_timeout: ScrapeDuration,
 }
 
 impl ServiceMonitorArgs {
@@ -165,6 +165,7 @@ mod tests {
             ("--namespace", "Bad_Namespace"),
             ("--name", "Bad..Name"),
             ("--interval", "0s"),
+            ("--interval", "5m"),
             ("--scrape-timeout", "15s15s"),
         ] {
             assert!(

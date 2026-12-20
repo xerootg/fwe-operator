@@ -1,6 +1,9 @@
 # Every rule aggregates by the custom-resource identity labels and drops the scrape-target labels
-# (`pod`, `instance`, ...): HA operator replicas page once, and a rolling update neither resets a
-# pending `for:` timer nor hides a change at the pod handoff.
+# (`pod`, `instance`, ...): HA operator replicas page once, an mtime change at a pod handoff is
+# still seen, and a rolling update keeps a pending `for:` timer running as long as the replacement
+# pod is scraped before the old target goes stale. A scrape gap between the two restarts the timer
+# (pinned in the rule tests), so the operator Deployment should use `minReadySeconds` of at least
+# one scrape interval and gate `/readyz` on the first snapshot.
 groups:
   - name: fwe-operator.rules
     rules:

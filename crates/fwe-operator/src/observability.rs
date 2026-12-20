@@ -1619,15 +1619,19 @@ parsed_string!(
     is_valid_k8s_label_value
 );
 
-/// A positive Prometheus duration (`1m30s`), kept as written and as milliseconds.
+/// Longest accepted scrape interval or timeout: Prometheus marks a series stale after 5m without
+/// a sample, and 2m is its guidance ceiling, so slower scrapes make every gauge rule go blank.
+pub const MAX_SCRAPE_DURATION_MS: u64 = 120_000;
+
+/// A positive Prometheus duration of at most 2m (`1m30s`), kept as written and as milliseconds.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "String", into = "String")]
-pub struct PromDuration {
+pub struct ScrapeDuration {
     raw: String,
     millis: u64,
 }
 
-impl PromDuration {
+impl ScrapeDuration {
     /// The duration as written (`"30s"`).
     #[must_use]
     pub fn as_str(&self) -> &str {
@@ -1641,20 +1645,21 @@ impl PromDuration {
     }
 }
 
-impl std::str::FromStr for PromDuration {
+impl std::str::FromStr for ScrapeDuration {
     type Err = InvalidFieldValue;
 
     fn from_str(raw: &str) -> Result<Self, Self::Err> {
         parse_prom_duration_ms(raw)
+            .filter(|millis| *millis <= MAX_SCRAPE_DURATION_MS)
             .map(|millis| Self {
                 raw: raw.to_string(),
                 millis,
             })
-            .ok_or_else(|| InvalidFieldValue::new("positive Prometheus duration", raw))
+            .ok_or_else(|| InvalidFieldValue::new("Prometheus duration in (0, 2m]", raw))
     }
 }
 
-impl TryFrom<String> for PromDuration {
+impl TryFrom<String> for ScrapeDuration {
     type Error = InvalidFieldValue;
 
     fn try_from(raw: String) -> Result<Self, Self::Error> {
@@ -1662,13 +1667,13 @@ impl TryFrom<String> for PromDuration {
     }
 }
 
-impl From<PromDuration> for String {
-    fn from(value: PromDuration) -> Self {
+impl From<ScrapeDuration> for String {
+    fn from(value: ScrapeDuration) -> Self {
         value.raw
     }
 }
 
-impl std::fmt::Display for PromDuration {
+impl std::fmt::Display for ScrapeDuration {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(&self.raw)
     }
@@ -1693,9 +1698,9 @@ pub struct ServiceMonitorConfig {
     /// HTTP metrics scrape path (default `"/metrics"`).
     pub path: MetricsPath,
     /// Prometheus scrape interval (default [`DEFAULT_SCRAPE_INTERVAL`]).
-    pub interval: PromDuration,
+    pub interval: ScrapeDuration,
     /// Prometheus scrape timeout (default [`DEFAULT_SCRAPE_TIMEOUT`], must be `<= interval`).
-    pub scrape_timeout: PromDuration,
+    pub scrape_timeout: ScrapeDuration,
 }
 
 impl Default for ServiceMonitorConfig {
@@ -1718,11 +1723,11 @@ impl Default for ServiceMonitorConfig {
             selector_labels,
             port_name: IanaPortName(DEFAULT_ADMIN_PORT_NAME.to_string()),
             path: MetricsPath("/metrics".to_string()),
-            interval: PromDuration {
+            interval: ScrapeDuration {
                 raw: DEFAULT_SCRAPE_INTERVAL.to_string(),
                 millis: 30_000,
             },
-            scrape_timeout: PromDuration {
+            scrape_timeout: ScrapeDuration {
                 raw: DEFAULT_SCRAPE_TIMEOUT.to_string(),
                 millis: 10_000,
             },
@@ -1793,9 +1798,9 @@ pub struct ServiceMonitorEndpoint {
     /// HTTP request path (`"/metrics"`).
     pub path: MetricsPath,
     /// Scrape interval (`"30s"`).
-    pub interval: PromDuration,
+    pub interval: ScrapeDuration,
     /// Per-scrape timeout (`"10s"`).
-    pub scrape_timeout: PromDuration,
+    pub scrape_timeout: ScrapeDuration,
     /// Keeps the custom resource's `namespace` metric label from being overwritten by the scrape
     /// target's own `namespace` (the operator's namespace) on ingestion.
     pub honor_labels: bool,
@@ -1993,9 +1998,10 @@ mod tests {
         ALL_OPERATOR_METRIC_NAMES, ClusterMetricsSnapshot, ControllerKind, DEFAULT_ADMIN_PORT_NAME,
         DEFAULT_OPERATOR_NAMESPACE, DEFAULT_SCRAPE_INTERVAL, DEFAULT_SCRAPE_TIMEOUT,
         DEFAULT_SERVICE_MONITOR_NAME, Dns1123Label, Dns1123Subdomain, IanaPortName, LabelKey,
-        LabelValue, METRICS_CONTENT_TYPE, MetricsPath, ObservabilityServer, OperatorMetrics,
-        PromDuration, ReadinessState, ServiceMonitorConfig, ServiceMonitorManifest,
-        build_service_monitor, handle_observability_request, render_service_monitor_yaml,
+        LabelValue, MAX_SCRAPE_DURATION_MS, METRICS_CONTENT_TYPE, MetricsPath, ObservabilityServer,
+        OperatorMetrics, ReadinessState, ScrapeDuration, ServiceMonitorConfig,
+        ServiceMonitorManifest, build_service_monitor, handle_observability_request,
+        render_service_monitor_yaml,
     };
 
     const GOLDEN_SERVICEMONITOR_YAML: &str =
@@ -2500,11 +2506,11 @@ mod tests {
         );
         assert_eq!(
             cfg.interval,
-            DEFAULT_SCRAPE_INTERVAL.parse::<PromDuration>()?
+            DEFAULT_SCRAPE_INTERVAL.parse::<ScrapeDuration>()?
         );
         assert_eq!(
             cfg.scrape_timeout,
-            DEFAULT_SCRAPE_TIMEOUT.parse::<PromDuration>()?
+            DEFAULT_SCRAPE_TIMEOUT.parse::<ScrapeDuration>()?
         );
         assert_eq!(
             cfg.name,
@@ -2538,9 +2544,15 @@ mod tests {
         assert!(build_service_monitor(&empty_sel).is_err());
 
         // Invalid single-field values never become typed values.
-        for bad_dur in ["", "0s", "0m0s", "30s1m", "15s15s", "30", "1.5s"] {
+        assert_eq!(
+            "2m".parse::<ScrapeDuration>()?.millis(),
+            MAX_SCRAPE_DURATION_MS
+        );
+        for bad_dur in [
+            "", "0s", "0m0s", "30s1m", "15s15s", "30", "1.5s", "2m1s", "10m", "1h",
+        ] {
             assert!(
-                bad_dur.parse::<PromDuration>().is_err(),
+                bad_dur.parse::<ScrapeDuration>().is_err(),
                 "expected invalid duration `{bad_dur}` to be rejected"
             );
         }
@@ -2635,6 +2647,185 @@ mod tests {
             }
         }
         assert!(!referenced_fwe_metrics.is_empty());
+
+        // Tie the rules' label names to the exporter's: every `by (...)` label and every
+        // `{label=...}` matcher must exist on each fwe_* metric it applies to in a rendered
+        // exposition, and every `on (...)` label must survive every aggregation in its rule.
+        // `pod` and `instance` come from the scrape target, so no rule may rely on them.
+        let metrics = OperatorMetrics::new();
+        metrics.set_snapshot(sample_snapshot());
+        let exported = exposition_label_names(&metrics.render_prometheus_at(Timestamp::now()));
+        for metric in &referenced_fwe_metrics {
+            assert!(
+                exported.contains_key(metric),
+                "sample exposition has no `{metric}` sample to check labels against"
+            );
+        }
+        for rule in &doc.groups[0].rules {
+            let by_lists = by_clauses(&rule.expr);
+            for (by_labels, body) in &by_lists {
+                for metric in fwe_metric_tokens(body) {
+                    let have = &exported[&metric];
+                    for label in by_labels {
+                        assert!(
+                            have.contains(label),
+                            "alert `{}` aggregates `{metric}` by `{label}`, which it does not carry",
+                            rule.alert
+                        );
+                    }
+                }
+            }
+            for (metric, matcher_labels) in matcher_labels(&rule.expr) {
+                for label in matcher_labels {
+                    assert!(
+                        exported[&metric].contains(&label),
+                        "alert `{}` matches `{metric}` on `{label}`, which it does not carry",
+                        rule.alert
+                    );
+                }
+            }
+            for on_labels in on_clauses(&rule.expr) {
+                assert!(!on_labels.is_empty());
+                for (by_labels, _) in &by_lists {
+                    assert!(
+                        on_labels.is_subset(by_labels),
+                        "alert `{}` joins on {on_labels:?}, not all kept by {by_labels:?}",
+                        rule.alert
+                    );
+                }
+            }
+            for (by_labels, _) in &by_lists {
+                assert!(!by_labels.contains("pod") && !by_labels.contains("instance"));
+            }
+        }
         Ok(())
+    }
+
+    /// Label names per metric name over every sample line of a Prometheus text exposition.
+    fn exposition_label_names(body: &str) -> BTreeMap<String, BTreeSet<String>> {
+        let mut out: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        for line in body
+            .lines()
+            .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        {
+            let name_end = line.find(['{', ' ']).unwrap_or(line.len());
+            let labels = out.entry(line[..name_end].to_string()).or_default();
+            let Some(mut rest) = line[name_end..].strip_prefix('{') else {
+                continue;
+            };
+            while let Some(eq) = rest.find("=\"") {
+                labels.insert(rest[..eq].to_string());
+                let mut escaped = false;
+                let mut value_end = None;
+                for (idx, c) in rest[eq + 2..].char_indices() {
+                    match (escaped, c) {
+                        (true, _) => escaped = false,
+                        (false, '\\') => escaped = true,
+                        (false, '"') => {
+                            value_end = Some(eq + 2 + idx + 1);
+                            break;
+                        }
+                        (false, _) => {}
+                    }
+                }
+                let Some(value_end) = value_end else { break };
+                rest = rest[value_end..].trim_start_matches(',');
+            }
+        }
+        out
+    }
+
+    /// Distinct `fwe_*` identifiers in a PromQL fragment.
+    fn fwe_metric_tokens(expr: &str) -> BTreeSet<String> {
+        expr.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .filter(|t| t.starts_with("fwe_"))
+            .map(str::to_string)
+            .collect()
+    }
+
+    /// Byte offsets just past each standalone `keyword` that is followed by `(`.
+    fn keyword_paren_offsets(expr: &str, keyword: &str) -> Vec<usize> {
+        expr.match_indices(keyword)
+            .filter(|(idx, _)| {
+                expr[..*idx]
+                    .chars()
+                    .next_back()
+                    .is_none_or(|c| !(c.is_ascii_alphanumeric() || c == '_'))
+            })
+            .map(|(idx, _)| idx + keyword.len())
+            .filter(|after| expr[*after..].trim_start().starts_with('('))
+            .collect()
+    }
+
+    /// The text inside the parenthesised group `s` starts with (after whitespace), and the rest.
+    fn paren_group(s: &str) -> Option<(&str, &str)> {
+        let s = s.trim_start().strip_prefix('(')?;
+        let mut depth = 1_usize;
+        for (idx, c) in s.char_indices() {
+            match c {
+                '(' => depth += 1,
+                ')' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return Some((&s[..idx], &s[idx + 1..]));
+                    }
+                }
+                _ => {}
+            }
+        }
+        None
+    }
+
+    fn label_list(list: &str) -> BTreeSet<String> {
+        list.split(',')
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .map(str::to_string)
+            .collect()
+    }
+
+    /// `(labels, aggregated body)` for every `by (labels) (body)` in a PromQL expression.
+    fn by_clauses(expr: &str) -> Vec<(BTreeSet<String>, String)> {
+        keyword_paren_offsets(expr, "by")
+            .into_iter()
+            .filter_map(|after| {
+                let (list, rest) = paren_group(&expr[after..])?;
+                let (body, _) = paren_group(rest)?;
+                Some((label_list(list), body.to_string()))
+            })
+            .collect()
+    }
+
+    /// Label lists of every `on (labels)` vector match in a PromQL expression.
+    fn on_clauses(expr: &str) -> Vec<BTreeSet<String>> {
+        keyword_paren_offsets(expr, "on")
+            .into_iter()
+            .filter_map(|after| paren_group(&expr[after..]).map(|(list, _)| label_list(list)))
+            .collect()
+    }
+
+    /// `(metric, matcher label names)` for every `fwe_metric{...}` selector in an expression.
+    fn matcher_labels(expr: &str) -> Vec<(String, BTreeSet<String>)> {
+        let mut out = Vec::new();
+        for (idx, _) in expr.match_indices("fwe_") {
+            let name_len = expr[idx..]
+                .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                .unwrap_or(expr.len() - idx);
+            let Some(matchers) = expr[idx + name_len..].strip_prefix('{') else {
+                continue;
+            };
+            let Some(close) = matchers.find('}') else {
+                continue;
+            };
+            let labels = matchers[..close]
+                .split(',')
+                .filter_map(|m| m.split(['=', '!']).next())
+                .map(str::trim)
+                .filter(|l| !l.is_empty())
+                .map(str::to_string)
+                .collect();
+            out.push((expr[idx..idx + name_len].to_string(), labels));
+        }
+        out
     }
 }
