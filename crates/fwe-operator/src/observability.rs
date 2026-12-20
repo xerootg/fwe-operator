@@ -283,7 +283,7 @@ impl OperatorMetrics {
     }
 
     /// Extracts `(completionTime - startTime)` from a terminal verification [`Job`] and records
-    /// `fwe_model_verify_seconds{namespace,model,node}`, returning the recorded duration when both timestamps exist.
+    /// `fwe_model_verify_seconds{namespace,model,node}`, returning the recorded duration when valid.
     pub fn observe_verify_job_duration(
         &self,
         namespace: &str,
@@ -291,14 +291,21 @@ impl OperatorMetrics {
         node: &str,
         job: &Job,
     ) -> Option<f64> {
+        if namespace.is_empty() || model.is_empty() || node.is_empty() {
+            return None;
+        }
         let status = job.status.as_ref()?;
         let start_str = status.start_time.as_ref()?.0.to_string();
         let end_str = status.completion_time.as_ref()?.0.to_string();
         let start: Timestamp = start_str.parse().ok()?;
         let end: Timestamp = end_str.parse().ok()?;
-        let secs = end.duration_since(start).as_secs_f64().max(0.0);
-        self.record_model_verify_seconds(namespace, model, node, secs);
-        Some(secs)
+        let secs = end.duration_since(start).as_secs_f64();
+        if !secs.is_finite() {
+            return None;
+        }
+        let clamped = secs.max(0.0);
+        self.record_model_verify_seconds(namespace, model, node, clamped);
+        Some(clamped)
     }
 
     /// Renders all 17 operator metric families in Prometheus `0.0.4` text exposition format using [`Timestamp::now`].
@@ -461,34 +468,34 @@ fn render_metrics_inner(inner: &MetricsInner, now: Timestamp) -> String {
     let mut serving_canary_digests: BTreeMap<ServingBackendKey, u64> = BTreeMap::new();
     let mut serving_in_router: BTreeMap<ServingBackendKey, i64> = BTreeMap::new();
     let mut serving_soak_rem: BTreeMap<ServingBackendKey, f64> = BTreeMap::new();
+    let mut seen_servings: BTreeSet<(String, String)> = BTreeSet::new();
 
     for serving in &inner.snapshot.servings {
         let Some(ns) = serving.namespace() else {
             continue;
         };
         let serving_name = serving.name_any();
-        if ns.is_empty() || serving_name.is_empty() {
+        if ns.is_empty()
+            || serving_name.is_empty()
+            || !seen_servings.insert((ns.clone(), serving_name.clone()))
+        {
             continue;
         }
         let has_router = serving.spec.router.is_some();
-        let status_by_name: BTreeMap<&str, _> = serving
-            .status
-            .as_ref()
-            .map(|st| {
-                st.backends
-                    .iter()
-                    .filter(|b| !b.name.is_empty())
-                    .map(|b| (b.name.as_str(), b))
-                    .collect()
-            })
-            .unwrap_or_default();
+        let mut status_by_name: BTreeMap<&str, _> = BTreeMap::new();
+        if let Some(st) = serving.status.as_ref() {
+            for b in &st.backends {
+                if !b.name.is_empty() {
+                    status_by_name.entry(b.name.as_str()).or_insert(b);
+                }
+            }
+        }
 
         let mut seen_backends: BTreeSet<&str> = BTreeSet::new();
         for spec_b in &serving.spec.backends {
-            if spec_b.name.is_empty() {
+            if spec_b.name.is_empty() || !seen_backends.insert(spec_b.name.as_str()) {
                 continue;
             }
-            seen_backends.insert(spec_b.name.as_str());
             let st_b = status_by_name.get(spec_b.name.as_str()).copied();
             let active_state = st_b.map_or(BackendRolloutState::Parked, |b| b.state);
 
@@ -1607,6 +1614,10 @@ fn is_dns1123_label(s: &str, max_len: usize) -> bool {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-')
 }
 
+fn is_iana_port_name(s: &str) -> bool {
+    is_dns1123_label(s, 15) && s.bytes().any(|b| b.is_ascii_lowercase()) && !s.contains("--")
+}
+
 fn is_dns1123_subdomain(s: &str) -> bool {
     !s.is_empty() && s.len() <= 253 && s.split('.').all(|part| is_dns1123_label(part, 63))
 }
@@ -1636,30 +1647,47 @@ fn is_valid_k8s_label_value(val: &str) -> bool {
     val.is_empty() || is_valid_k8s_label_name(val)
 }
 
-/// Parses a single-unit Prometheus duration token (`<positive_u64><ms|s|m|h|d|w|y>`) into milliseconds.
+/// Parses a positive Prometheus duration (`([0-9]+y)?([0-9]+w)?([0-9]+d)?([0-9]+h)?([0-9]+m)?([0-9]+s)?([0-9]+ms)?`)
+/// into milliseconds, requiring strictly descending unit order and a non-zero total duration.
 fn parse_prom_duration_ms(raw: &str) -> Option<u64> {
     if raw.is_empty() {
         return None;
     }
-    let split_at = raw
-        .find(|c: char| !c.is_ascii_digit())
-        .filter(|&idx| idx > 0)?;
-    let (digits, unit) = raw.split_at(split_at);
-    let num: u64 = digits.parse().ok()?;
-    if num == 0 {
-        return None;
+    let mut rest = raw;
+    let mut prev_rank: u8 = 8;
+    let mut total_ms: u64 = 0;
+    while !rest.is_empty() {
+        let digit_len = rest
+            .find(|c: char| !c.is_ascii_digit())
+            .filter(|&idx| idx > 0)?;
+        let (digits, after_digits) = rest.split_at(digit_len);
+        let num: u64 = digits.parse().ok()?;
+        let unit_len = after_digits
+            .find(|c: char| !c.is_ascii_alphabetic())
+            .unwrap_or(after_digits.len());
+        if unit_len == 0 {
+            return None;
+        }
+        let (unit, next_rest) = after_digits.split_at(unit_len);
+        let (rank, mult_ms): (u8, u64) = match unit {
+            "y" => (7, 31_536_000_000),
+            "w" => (6, 604_800_000),
+            "d" => (5, 86_400_000),
+            "h" => (4, 3_600_000),
+            "m" => (3, 60_000),
+            "s" => (2, 1_000),
+            "ms" => (1, 1),
+            _ => return None,
+        };
+        if rank >= prev_rank {
+            return None;
+        }
+        prev_rank = rank;
+        let seg_ms = num.checked_mul(mult_ms)?;
+        total_ms = total_ms.checked_add(seg_ms)?;
+        rest = next_rest;
     }
-    let mult_ms: u64 = match unit {
-        "ms" => 1,
-        "s" => 1_000,
-        "m" => 60_000,
-        "h" => 3_600_000,
-        "d" => 86_400_000,
-        "w" => 604_800_000,
-        "y" => 31_536_000_000,
-        _ => return None,
-    };
-    num.checked_mul(mult_ms)
+    (total_ms > 0).then_some(total_ms)
 }
 
 /// Validates `cfg` and constructs a [`ServiceMonitorManifest`] targeting `fwe-operator`'s `/metrics` endpoint.
@@ -1678,9 +1706,9 @@ pub fn build_service_monitor(
             cfg.namespace
         )));
     }
-    if !is_dns1123_label(&cfg.port_name, 15) {
+    if !is_iana_port_name(&cfg.port_name) {
         return Err(ObservabilityError::InvalidServiceMonitor(format!(
-            "port_name `{}` must be a valid IANA port name (1..=15 lowercase alphanumeric or '-')",
+            "port_name `{}` must be a valid IANA port name (1..=15 lowercase alphanumeric or single '-', with at least one letter)",
             cfg.port_name
         )));
     }
@@ -2057,6 +2085,18 @@ mod tests {
             metrics.observe_verify_job_duration("inference", "model-q4", "node-a", &verify_job),
             Some(72.0)
         );
+        assert_eq!(
+            metrics.observe_verify_job_duration("", "model-q4", "node-a", &verify_job),
+            None
+        );
+        assert_eq!(
+            metrics.observe_verify_job_duration("inference", "", "node-a", &verify_job),
+            None
+        );
+        assert_eq!(
+            metrics.observe_verify_job_duration("inference", "model-q4", "", &verify_job),
+            None
+        );
         metrics.observe_reconcile(ControllerKind::FweModel, Duration::from_millis(40), true);
         metrics.observe_reconcile_result::<(), &str>(
             ControllerKind::FweServing,
@@ -2147,6 +2187,22 @@ mod tests {
         assert!(routerless_body.contains(
             r#"fwe_model_verify_seconds{namespace="inference",model="model-q4",node="node-a"} 72"#
         ));
+
+        // Duplicate backend names in an unvalidated spec snapshot must keep fwe_serving_phase strictly one-hot.
+        let mut dup_backend_snap = sample_snapshot();
+        let mut dup_b = dup_backend_snap.servings[0].spec.backends[0].clone();
+        dup_b.node = "node-b".to_string();
+        dup_backend_snap.servings[0].spec.backends.push(dup_b);
+        metrics.set_snapshot(dup_backend_snap);
+        let dup_body = metrics.render_prometheus_at(now);
+        assert_eq!(
+            dup_body
+                .lines()
+                .filter(|l| l.starts_with("fwe_serving_phase{") && l.ends_with("} 1"))
+                .count(),
+            1,
+            "duplicate backend names must not emit two active phase=1 series:\n{dup_body}"
+        );
 
         // Verify label escaping and pruning of deleted FweModel verify durations.
         metrics.record_model_verify_seconds("inference", "temp\"model\n\\x", "node-a", 12.5);
@@ -2250,6 +2306,36 @@ mod tests {
 
         let parsed: ServiceMonitorManifest = serde_saphyr::from_str(&rendered)?;
         assert_eq!(parsed, build_service_monitor(&cfg)?);
+
+        // Compound Prometheus durations are accepted and compared numerically.
+        let mut compound_ok = cfg.clone();
+        compound_ok.interval = "1m30s".to_string();
+        compound_ok.scrape_timeout = "45s".to_string();
+        assert!(build_service_monitor(&compound_ok).is_ok());
+
+        let mut compound_exceeds = cfg.clone();
+        compound_exceeds.interval = "1m10s".to_string();
+        compound_exceeds.scrape_timeout = "1m30s".to_string();
+        assert!(build_service_monitor(&compound_exceeds).is_err());
+
+        for bad_dur in ["0s", "0m0s", "30s1m", "15s15s"] {
+            let mut bad_interval = cfg.clone();
+            bad_interval.interval = bad_dur.to_string();
+            assert!(
+                build_service_monitor(&bad_interval).is_err(),
+                "expected invalid duration `{bad_dur}` to be rejected"
+            );
+        }
+
+        // Numeric port numbers and `--` are rejected as IANA Service port names.
+        for bad_port in ["9090", "admin--http"] {
+            let mut bad_p = cfg.clone();
+            bad_p.port_name = bad_port.to_string();
+            assert!(
+                build_service_monitor(&bad_p).is_err(),
+                "expected invalid IANA port name `{bad_port}` to be rejected"
+            );
+        }
 
         // Timeout > interval, invalid namespace, empty selector, and bad label keys are rejected.
         let mut timeout_exceeds = cfg.clone();
