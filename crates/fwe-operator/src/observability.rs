@@ -26,6 +26,9 @@ pub const METRICS_CONTENT_TYPE: &str = "text/plain; version=0.0.4; charset=utf-8
 /// Content-Type returned by `/healthz`, `/readyz`, and plain-text HTTP status responses.
 pub const PLAIN_TEXT_CONTENT_TYPE: &str = "text/plain; charset=utf-8";
 
+/// Default metadata `name` of the operator `ServiceMonitor`.
+pub const DEFAULT_SERVICE_MONITOR_NAME: &str = "fwe-operator";
+
 /// Default TCP port name targeted by the operator `ServiceMonitor`.
 pub const DEFAULT_ADMIN_PORT_NAME: &str = "admin";
 
@@ -60,7 +63,7 @@ pub const ALL_OPERATOR_METRIC_NAMES: [&str; 18] = [
     "fwe_serving_canary_digests_checked",
     "fwe_serving_in_router",
     "fwe_serving_soak_remaining_seconds",
-    "fwe_placement_coverage",
+    "fwe_placement_coverage_ratio",
     "fwe_placement_set_bytes",
     "fwe_placement_served_matches_plan",
     "fwe_node_memory_bytes",
@@ -296,10 +299,8 @@ impl OperatorMetrics {
             return None;
         }
         let status = job.status.as_ref()?;
-        let start_str = status.start_time.as_ref()?.0.to_string();
-        let end_str = status.completion_time.as_ref()?.0.to_string();
-        let start: Timestamp = start_str.parse().ok()?;
-        let end: Timestamp = end_str.parse().ok()?;
+        let start = status.start_time.as_ref()?.0;
+        let end = status.completion_time.as_ref()?.0;
         let secs = end.duration_since(start).as_secs_f64();
         if !secs.is_finite() {
             return None;
@@ -870,17 +871,17 @@ fn render_metrics_inner(inner: &MetricsInner, now: Timestamp) -> String {
         );
     }
 
-    // 10. fwe_placement_coverage
+    // 10. fwe_placement_coverage_ratio
     write_metric_header(
         &mut out,
-        "fwe_placement_coverage",
+        "fwe_placement_coverage_ratio",
         "gauge",
         "Planned routed-expert selection share across bank, remote boxes (box:<name>), nvme, and nvme_if_box_down:<name>.",
     );
     for ((ns, placement, target), share) in &placement_coverage {
         write_f64_sample(
             &mut out,
-            "fwe_placement_coverage",
+            "fwe_placement_coverage_ratio",
             &[
                 ("namespace", ns),
                 ("placement", placement),
@@ -1679,7 +1680,7 @@ impl std::fmt::Display for PromDuration {
 /// (non-empty selector, `scrape_timeout <= interval`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ServiceMonitorConfig {
-    /// Metadata `name` of the `ServiceMonitor` (default `"fwe-operator"`).
+    /// Metadata `name` of the `ServiceMonitor` (default [`DEFAULT_SERVICE_MONITOR_NAME`]).
     pub name: Dns1123Subdomain,
     /// Metadata `namespace` of the `ServiceMonitor` (default [`DEFAULT_OPERATOR_NAMESPACE`]).
     pub namespace: Dns1123Label,
@@ -1711,7 +1712,7 @@ impl Default for ServiceMonitorConfig {
             LabelValue("controller".to_string()),
         );
         Self {
-            name: Dns1123Subdomain("fwe-operator".to_string()),
+            name: Dns1123Subdomain(DEFAULT_SERVICE_MONITOR_NAME.to_string()),
             namespace: Dns1123Label(DEFAULT_OPERATOR_NAMESPACE.to_string()),
             extra_labels: BTreeMap::new(),
             selector_labels,
@@ -1990,11 +1991,11 @@ mod tests {
 
     use super::{
         ALL_OPERATOR_METRIC_NAMES, ClusterMetricsSnapshot, ControllerKind, DEFAULT_ADMIN_PORT_NAME,
-        DEFAULT_OPERATOR_NAMESPACE, DEFAULT_SCRAPE_INTERVAL, DEFAULT_SCRAPE_TIMEOUT, Dns1123Label,
-        Dns1123Subdomain, IanaPortName, LabelKey, LabelValue, METRICS_CONTENT_TYPE, MetricsPath,
-        ObservabilityServer, OperatorMetrics, PromDuration, ReadinessState, ServiceMonitorConfig,
-        ServiceMonitorManifest, build_service_monitor, handle_observability_request,
-        render_service_monitor_yaml,
+        DEFAULT_OPERATOR_NAMESPACE, DEFAULT_SCRAPE_INTERVAL, DEFAULT_SCRAPE_TIMEOUT,
+        DEFAULT_SERVICE_MONITOR_NAME, Dns1123Label, Dns1123Subdomain, IanaPortName, LabelKey,
+        LabelValue, METRICS_CONTENT_TYPE, MetricsPath, ObservabilityServer, OperatorMetrics,
+        PromDuration, ReadinessState, ServiceMonitorConfig, ServiceMonitorManifest,
+        build_service_monitor, handle_observability_request, render_service_monitor_yaml,
     };
 
     const GOLDEN_SERVICEMONITOR_YAML: &str =
@@ -2287,6 +2288,14 @@ mod tests {
                 "missing # TYPE header for `{metric_name}`"
             );
         }
+        // The exported families are exactly the registered list: no unlisted extra family.
+        let exported_families: BTreeSet<&str> = body
+            .lines()
+            .filter_map(|line| line.strip_prefix("# TYPE "))
+            .filter_map(|rest| rest.split(' ').next())
+            .collect();
+        let registered_families: BTreeSet<&str> = ALL_OPERATOR_METRIC_NAMES.into_iter().collect();
+        assert_eq!(exported_families, registered_families);
 
         for expected_line in [
             r#"fwe_model_verified{namespace="inference",model="model-q4",node="node-a"} 1"#,
@@ -2302,10 +2311,10 @@ mod tests {
             r#"fwe_serving_canary_digests_checked{namespace="inference",serving="primary-serving",backend="backend-a"} 32"#,
             r#"fwe_serving_in_router{namespace="inference",serving="primary-serving",backend="backend-a"} 1"#,
             r#"fwe_serving_soak_remaining_seconds{namespace="inference",serving="primary-serving",backend="backend-a"} 79200"#,
-            r#"fwe_placement_coverage{namespace="inference",placement="experts-plan",target="bank"} 0.55"#,
-            r#"fwe_placement_coverage{namespace="inference",placement="experts-plan",target="box:box-a"} 0.35"#,
-            r#"fwe_placement_coverage{namespace="inference",placement="experts-plan",target="nvme"} 0.1"#,
-            r#"fwe_placement_coverage{namespace="inference",placement="experts-plan",target="nvme_if_box_down:box-a"} 0.45"#,
+            r#"fwe_placement_coverage_ratio{namespace="inference",placement="experts-plan",target="bank"} 0.55"#,
+            r#"fwe_placement_coverage_ratio{namespace="inference",placement="experts-plan",target="box:box-a"} 0.35"#,
+            r#"fwe_placement_coverage_ratio{namespace="inference",placement="experts-plan",target="nvme"} 0.1"#,
+            r#"fwe_placement_coverage_ratio{namespace="inference",placement="experts-plan",target="nvme_if_box_down:box-a"} 0.45"#,
             r#"fwe_placement_set_bytes{namespace="inference",placement="experts-plan",box="box-a"} 536870912"#,
             r#"fwe_placement_served_matches_plan{namespace="inference",placement="experts-plan",box="box-a"} 1"#,
             r#"fwe_node_memory_bytes{node="node-a",kind="system"} 137438953472"#,
@@ -2497,7 +2506,10 @@ mod tests {
             cfg.scrape_timeout,
             DEFAULT_SCRAPE_TIMEOUT.parse::<PromDuration>()?
         );
-        assert_eq!(cfg.name, "fwe-operator".parse::<Dns1123Subdomain>()?);
+        assert_eq!(
+            cfg.name,
+            DEFAULT_SERVICE_MONITOR_NAME.parse::<Dns1123Subdomain>()?
+        );
         assert_eq!(cfg.path, "/metrics".parse::<MetricsPath>()?);
         for (k, v) in &cfg.selector_labels {
             assert_eq!(*k, k.as_str().parse::<LabelKey>()?);

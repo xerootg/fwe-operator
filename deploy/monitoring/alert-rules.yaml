@@ -1,3 +1,6 @@
+# Every rule aggregates by the custom-resource identity labels and drops the scrape-target labels
+# (`pod`, `instance`, ...): HA operator replicas page once, and a rolling update neither resets a
+# pending `for:` timer nor hides a change at the pod handoff.
 groups:
   - name: fwe-operator.rules
     rules:
@@ -11,7 +14,7 @@ groups:
         # starts; a sticky Fail re-firing throughout a re-canary is the signal that the
         # controller broke it.
         expr: |
-          fwe_serving_canary_result == 0
+          max by (namespace, serving, backend) (fwe_serving_canary_result == 0)
           unless on(namespace, serving, backend)
           max by (namespace, serving, backend) (fwe_serving_phase{phase=~"Parked|Loading"}) == 1
         for: 0m
@@ -32,7 +35,7 @@ groups:
         # transition gap where the controller has written status and the router ConfigMap in
         # sequence but a scrape lands between the two writes.
         expr: |
-          fwe_serving_in_router == 0
+          max by (namespace, serving, backend) (fwe_serving_in_router == 0)
           unless on(namespace, serving, backend)
           max by (namespace, serving, backend) (fwe_serving_phase{phase=~"Parked|Loading|Canarying"}) == 1
         for: 3m
@@ -43,7 +46,7 @@ groups:
           description: "Backend {{ $labels.backend }} of FweServing {{ $labels.namespace }}/{{ $labels.serving }} left the router ConfigMap without being Parked. Check backend Deployment readiness, canary state, and router ConfigMap reconciliation."
 
       - alert: FwePlacementServedSetMismatch
-        expr: fwe_placement_served_matches_plan == 0
+        expr: max by (namespace, placement, box) (fwe_placement_served_matches_plan == 0)
         for: 5m
         labels:
           severity: warning
@@ -52,16 +55,16 @@ groups:
           description: "Advertised expert set on box {{ $labels.box }} does not match the planned set for FweExpertPlacement {{ $labels.namespace }}/{{ $labels.placement }}. Inspect FweExpertPlacement.status.served and reload the remote expert service set file."
 
       - alert: FweModelFileMtimeChangedWhileServing
-        # Counts value changes of the exported raw mtime gauge within each series instead of
-        # reconstructing mtime from `timestamp(age) - age`: a clock step on the operator host
-        # shifts every reconstructed mtime at once and would page on every model file in the
-        # cluster, while the exported mtime is clock-step immune. `changes()` works per series
-        # with no vector match, so two operator pods scraped at once (a rolling update, or HA
-        # replicas) cannot make the rule fail with duplicate match labels, and a fresh series
-        # from a new pod has no prior sample to change from. A scrape gap only drops samples,
-        # so missed scrapes stay silent.
+        # Counts value changes of the exported raw mtime gauge instead of reconstructing mtime
+        # from `timestamp(age) - age`: a clock step on the operator host shifts every
+        # reconstructed mtime at once and would page on every model file in the cluster, while
+        # the exported mtime is clock-step immune. The `max by` subquery folds the per-pod series
+        # into one per file, so two pods scraped at once (HA replicas) page once, and a change
+        # that lands exactly at a rolling-update handoff (old pod's last sample old, new pod's
+        # first sample new) is still seen. `changes()` needs no vector match, and a scrape gap
+        # is filled by the lookback, so missed scrapes stay silent.
         expr: |
-          changes(fwe_model_file_mtime_timestamp_seconds[5m]) > 0
+          changes(max by (namespace, model, node, file) (fwe_model_file_mtime_timestamp_seconds)[5m:30s]) > 0
           and on(namespace, model, node)
           max by (namespace, model, node) (fwe_serving_phase{phase=~"Soaking|Serving"}) == 1
         for: 0m
@@ -73,7 +76,7 @@ groups:
 
       - alert: FweModelUnverifiedWhileServing
         expr: |
-          fwe_model_verified == 0
+          max by (namespace, model, node) (fwe_model_verified == 0)
           and on(namespace, model, node)
           (
             max by (namespace, model, node) (fwe_serving_phase{phase=~"Soaking|Serving"}) == 1
@@ -91,7 +94,7 @@ groups:
         # firing and single failed reconciles never paged. Any error pages at warning severity
         # on purpose while no controller run loop exists to measure the routine retry rate;
         # revisit the threshold once one does.
-        expr: increase(fwe_reconcile_errors_total[10m]) > 0
+        expr: sum by (controller) (increase(fwe_reconcile_errors_total[10m])) > 0
         for: 5m
         labels:
           severity: warning

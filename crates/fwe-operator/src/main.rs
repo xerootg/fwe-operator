@@ -3,11 +3,11 @@
 use std::io::{self, Write as _};
 use std::path::PathBuf;
 
-use clap::{Parser, Subcommand};
+use clap::{Args, Parser, Subcommand};
 use fwe_operator::observability::{
     DEFAULT_ADMIN_PORT_NAME, DEFAULT_OPERATOR_NAMESPACE, DEFAULT_SCRAPE_INTERVAL,
-    DEFAULT_SCRAPE_TIMEOUT, Dns1123Label, Dns1123Subdomain, IanaPortName, PromDuration,
-    ServiceMonitorConfig, render_service_monitor_yaml,
+    DEFAULT_SCRAPE_TIMEOUT, DEFAULT_SERVICE_MONITOR_NAME, Dns1123Label, Dns1123Subdomain,
+    IanaPortName, PromDuration, ServiceMonitorConfig, render_service_monitor_yaml,
 };
 use fwe_operator::serving::render_serving_from_path;
 use fwe_operator::{OperatorError, bundled_crds_yaml};
@@ -39,23 +39,40 @@ enum Command {
         namespace: Option<String>,
     },
     /// Render the Prometheus Operator `ServiceMonitor` manifest for `fwe-operator`'s `/metrics` admin endpoint.
-    Servicemonitor {
-        /// Target namespace for the `ServiceMonitor` and `fwe-operator` `Service`.
-        #[arg(long, default_value = DEFAULT_OPERATOR_NAMESPACE)]
-        namespace: Dns1123Label,
-        /// Resource name for the `ServiceMonitor`.
-        #[arg(long, default_value = "fwe-operator")]
-        name: Dns1123Subdomain,
-        /// Named `Service` port exposing `/metrics`.
-        #[arg(long, default_value = DEFAULT_ADMIN_PORT_NAME)]
-        port: IanaPortName,
-        /// Scrape interval duration (for example `30s`).
-        #[arg(long, default_value = DEFAULT_SCRAPE_INTERVAL)]
-        interval: PromDuration,
-        /// Per-scrape timeout duration (must be `<= --interval`).
-        #[arg(long, default_value = DEFAULT_SCRAPE_TIMEOUT)]
-        scrape_timeout: PromDuration,
-    },
+    Servicemonitor(ServiceMonitorArgs),
+}
+
+/// Flags of `fwe-operator servicemonitor`, parsed straight into the typed config fields.
+#[derive(Debug, Args)]
+struct ServiceMonitorArgs {
+    /// Target namespace for the `ServiceMonitor` and `fwe-operator` `Service`.
+    #[arg(long, default_value = DEFAULT_OPERATOR_NAMESPACE)]
+    namespace: Dns1123Label,
+    /// Resource name for the `ServiceMonitor`.
+    #[arg(long, default_value = DEFAULT_SERVICE_MONITOR_NAME)]
+    name: Dns1123Subdomain,
+    /// Named `Service` port exposing `/metrics`.
+    #[arg(long, default_value = DEFAULT_ADMIN_PORT_NAME)]
+    port: IanaPortName,
+    /// Scrape interval duration (for example `30s`).
+    #[arg(long, default_value = DEFAULT_SCRAPE_INTERVAL)]
+    interval: PromDuration,
+    /// Per-scrape timeout duration (must be `<= --interval`).
+    #[arg(long, default_value = DEFAULT_SCRAPE_TIMEOUT)]
+    scrape_timeout: PromDuration,
+}
+
+impl ServiceMonitorArgs {
+    fn into_config(self) -> ServiceMonitorConfig {
+        ServiceMonitorConfig {
+            name: self.name,
+            namespace: self.namespace,
+            port_name: self.port,
+            interval: self.interval,
+            scrape_timeout: self.scrape_timeout,
+            ..ServiceMonitorConfig::default()
+        }
+    }
 }
 
 #[tokio::main]
@@ -76,22 +93,8 @@ async fn main() -> Result<(), OperatorError> {
             io::stdout().write_all(yaml.as_bytes())?;
             Ok(())
         }
-        Command::Servicemonitor {
-            namespace,
-            name,
-            port,
-            interval,
-            scrape_timeout,
-        } => {
-            let cfg = ServiceMonitorConfig {
-                name,
-                namespace,
-                port_name: port,
-                interval,
-                scrape_timeout,
-                ..ServiceMonitorConfig::default()
-            };
-            let yaml = render_service_monitor_yaml(&cfg)?;
+        Command::Servicemonitor(args) => {
+            let yaml = render_service_monitor_yaml(&args.into_config())?;
             io::stdout().write_all(yaml.as_bytes())?;
             Ok(())
         }
@@ -104,7 +107,9 @@ mod tests {
 
     use clap::Parser;
 
-    use super::{Cli, Command};
+    use fwe_operator::observability::{ServiceMonitorConfig, render_service_monitor_yaml};
+
+    use super::{Cli, Command, ServiceMonitorArgs};
 
     #[test]
     fn cli_parses_crds_and_render_subcommands() -> Result<(), clap::Error> {
@@ -144,12 +149,12 @@ mod tests {
         ])?;
         assert!(matches!(
             sm.command,
-            Command::Servicemonitor {
+            Command::Servicemonitor(ServiceMonitorArgs {
                 namespace,
                 interval,
                 scrape_timeout,
                 ..
-            } if namespace.as_str() == "monitoring"
+            }) if namespace.as_str() == "monitoring"
                 && interval.millis() == 15_000
                 && scrape_timeout.as_str() == "5s"
         ));
@@ -167,6 +172,22 @@ mod tests {
                 "expected `{flag} {bad}` to be rejected"
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn bare_servicemonitor_subcommand_renders_the_committed_golden_yaml()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let cli = Cli::try_parse_from(["fwe-operator", "servicemonitor"])?;
+        let Command::Servicemonitor(args) = cli.command else {
+            return Err("expected the servicemonitor subcommand".into());
+        };
+        let cfg = args.into_config();
+        assert_eq!(cfg, ServiceMonitorConfig::default());
+        assert_eq!(
+            render_service_monitor_yaml(&cfg)?,
+            include_str!("../../../deploy/monitoring/servicemonitor.yaml")
+        );
         Ok(())
     }
 }

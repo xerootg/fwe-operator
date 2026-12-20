@@ -73,15 +73,16 @@ tests:
 
       # Model file mtime (exported raw, not clock-derived age):
       # - shard-1 on node-a (Serving) keeps its mtime -> silent.
-      # - shard-gap on node-a (Serving) misses two scrapes at t=1m..2m; the value never changes
-      #   across the gap -> silent (no scrape-gap false positive).
+      # - shard-gap on node-a (Serving) misses two scrapes at t=1m..2m; the lookback carries the
+      #   unchanged value across the gap -> silent at t=3m..4m while the gap is in the window
+      #   (no scrape-gap false positive).
       # - shard-2 on node-a (Serving) is silently re-copied at t=5m (mtime 1700000000 -> 1700000300)
-      #   -> alerts at t=5m and keeps firing while the t=4m sample is inside the 5m window
-      #   (through t=8m); silent from t=9m.
+      #   -> alerts at t=5m and keeps firing while a subquery step holding the old value is
+      #   inside the 5m window (the t=4m30s step, through t=9m); silent from t=10m.
       # - shard-1 on node-c (Parked at t=5m) is re-copied at t=5m while Parked -> silent (serving gate).
       # - shard-1 on node-e (Serving) is exported by two operator pods during a rolling update
-      #   (old pod until t=6m, new pod from t=5m): duplicate match labels at t=5m..6m and again
-      #   5m later must neither fail the rule nor page -> silent.
+      #   (old pod until t=6m, new pod from t=5m) with equal values: the overlap neither fails
+      #   the rule nor reads as a change -> silent.
       - series: 'fwe_model_file_mtime_timestamp_seconds{namespace="inference",model="model-q4",node="node-a",file="model-00001.gguf"}'
         values: '1700000000+0x12'
       - series: 'fwe_model_file_mtime_timestamp_seconds{namespace="inference",model="model-q4",node="node-a",file="model-gap.gguf"}'
@@ -120,6 +121,14 @@ tests:
         values: '0 0 3+0x10'
 
     alert_rule_test:
+      - eval_time: 3m
+        alertname: FweModelFileMtimeChangedWhileServing
+        exp_alerts: []
+
+      - eval_time: 4m
+        alertname: FweModelFileMtimeChangedWhileServing
+        exp_alerts: []
+
       - eval_time: 2m
         alertname: FweServingCanaryFailed
         exp_alerts:
@@ -244,7 +253,16 @@ tests:
 
       - eval_time: 9m
         alertname: FweModelFileMtimeChangedWhileServing
-        exp_alerts: []
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              namespace: inference
+              model: model-q4
+              node: node-a
+              file: model-00002.gguf
+            exp_annotations:
+              summary: "Model file model-00002.gguf (inference/model-q4) mtime changed on node node-a while Serving"
+              description: "File mtime of model-00002.gguf for FweModel inference/model-q4 on node node-a changed unexpectedly while at least one FweServing backend on that node is Soaking or Serving. Park the affected backend and re-verify FweModel digests before resuming traffic."
 
       - eval_time: 10m
         alertname: FweModelFileMtimeChangedWhileServing
@@ -307,3 +325,92 @@ tests:
             exp_annotations:
               summary: "fwe-operator controller fweserving is recording reconciliation errors"
               description: "Controller fweserving recorded reconciliation failures within the last 10 minutes. Inspect fwe-operator logs and custom resource status conditions."
+
+  # Several operator pods: every rule folds the scrape-target labels (`pod`, `instance`) away, so
+  # HA replicas page once and a rolling update neither resets `for:` nor hides a change.
+  - interval: 1m
+    input_series:
+      # HA: two pods export the same model file, re-copied at t=2m -> one alert, not two.
+      - series: 'fwe_model_file_mtime_timestamp_seconds{pod="operator-1",namespace="inference",model="model-q4",node="node-a",file="model-00001.gguf"}'
+        values: '1700000000 1700000000 1700000300+0x8'
+      - series: 'fwe_model_file_mtime_timestamp_seconds{pod="operator-2",namespace="inference",model="model-q4",node="node-a",file="model-00001.gguf"}'
+        values: '1700000000 1700000000 1700000300+0x8'
+      - series: 'fwe_serving_phase{pod="operator-1",namespace="inference",serving="primary",backend="backend-a",model="model-q4",node="node-a",phase="Serving"}'
+        values: '1+0x10'
+      - series: 'fwe_serving_phase{pod="operator-2",namespace="inference",serving="primary",backend="backend-a",model="model-q4",node="node-a",phase="Serving"}'
+        values: '1+0x10'
+
+      # Rolling-update handoff: the old pod's last sample (t=2m) has the old mtime and the new
+      # pod's first sample (t=3m) already has the new one -> still alerts from t=3m.
+      - series: 'fwe_model_file_mtime_timestamp_seconds{pod="operator-old",namespace="inference",model="model-q2",node="node-b",file="model-00001.gguf"}'
+        values: '1700000000 1700000000 1700000000 stale'
+      - series: 'fwe_model_file_mtime_timestamp_seconds{pod="operator-new",namespace="inference",model="model-q2",node="node-b",file="model-00001.gguf"}'
+        values: '_ _ _ 1700000300+0x7'
+      - series: 'fwe_serving_phase{pod="operator-old",namespace="inference",serving="primary",backend="backend-b",model="model-q2",node="node-b",phase="Serving"}'
+        values: '1 1 1 stale'
+      - series: 'fwe_serving_phase{pod="operator-new",namespace="inference",serving="primary",backend="backend-b",model="model-q2",node="node-b",phase="Serving"}'
+        values: '_ _ _ 1+0x7'
+
+      # Router drift across a rolling update: backend-drop is Failed and out of the router from
+      # t=1m; the old pod goes stale at t=3m and the new pod reports from t=3m. The pending timer
+      # keeps running across the swap, so `for: 3m` fires at t=4m (per-pod series would restart
+      # pending at t=3m and fire only at t=6m).
+      - series: 'fwe_serving_in_router{pod="operator-old",namespace="inference",serving="primary",backend="backend-drop"}'
+        values: '1 0 0 stale'
+      - series: 'fwe_serving_in_router{pod="operator-new",namespace="inference",serving="primary",backend="backend-drop"}'
+        values: '_ _ _ 0+0x7'
+      - series: 'fwe_serving_phase{pod="operator-old",namespace="inference",serving="primary",backend="backend-drop",model="model-q2",node="node-c",phase="Failed"}'
+        values: '0 1 1 stale'
+      - series: 'fwe_serving_phase{pod="operator-new",namespace="inference",serving="primary",backend="backend-drop",model="model-q2",node="node-c",phase="Failed"}'
+        values: '_ _ _ 1+0x7'
+
+      # HA: both pods count one fwemodel reconcile error at t=1m -> one alert at t=6m.
+      - series: 'fwe_reconcile_errors_total{pod="operator-1",controller="fwemodel"}'
+        values: '0 1+0x10'
+      - series: 'fwe_reconcile_errors_total{pod="operator-2",controller="fwemodel"}'
+        values: '0 1+0x10'
+
+    alert_rule_test:
+      - eval_time: 3m
+        alertname: FweModelFileMtimeChangedWhileServing
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              namespace: inference
+              model: model-q4
+              node: node-a
+              file: model-00001.gguf
+            exp_annotations:
+              summary: "Model file model-00001.gguf (inference/model-q4) mtime changed on node node-a while Serving"
+              description: "File mtime of model-00001.gguf for FweModel inference/model-q4 on node node-a changed unexpectedly while at least one FweServing backend on that node is Soaking or Serving. Park the affected backend and re-verify FweModel digests before resuming traffic."
+          - exp_labels:
+              severity: critical
+              namespace: inference
+              model: model-q2
+              node: node-b
+              file: model-00001.gguf
+            exp_annotations:
+              summary: "Model file model-00001.gguf (inference/model-q2) mtime changed on node node-b while Serving"
+              description: "File mtime of model-00001.gguf for FweModel inference/model-q2 on node node-b changed unexpectedly while at least one FweServing backend on that node is Soaking or Serving. Park the affected backend and re-verify FweModel digests before resuming traffic."
+
+      - eval_time: 4m
+        alertname: FweServingBackendLeftRouter
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              namespace: inference
+              serving: primary
+              backend: backend-drop
+            exp_annotations:
+              summary: "FweServing backend backend-drop (inference/primary) is absent from the router"
+              description: "Backend backend-drop of FweServing inference/primary left the router ConfigMap without being Parked. Check backend Deployment readiness, canary state, and router ConfigMap reconciliation."
+
+      - eval_time: 6m
+        alertname: FweOperatorReconcileErrors
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              controller: fwemodel
+            exp_annotations:
+              summary: "fwe-operator controller fwemodel is recording reconciliation errors"
+              description: "Controller fwemodel recorded reconciliation failures within the last 10 minutes. Inspect fwe-operator logs and custom resource status conditions."
