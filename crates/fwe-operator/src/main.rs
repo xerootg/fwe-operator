@@ -7,7 +7,7 @@ use clap::{Args, Parser, Subcommand};
 use fwe_operator::observability::{
     DEFAULT_ADMIN_PORT_NAME, DEFAULT_OPERATOR_NAMESPACE, DEFAULT_SCRAPE_INTERVAL,
     DEFAULT_SCRAPE_TIMEOUT, DEFAULT_SERVICE_MONITOR_NAME, Dns1123Label, Dns1123Subdomain,
-    IanaPortName, ScrapeDuration, ServiceMonitorConfig, render_service_monitor_yaml,
+    IanaPortName, LabelPair, ScrapeDuration, ServiceMonitorConfig, render_service_monitor_yaml,
 };
 use fwe_operator::serving::render_serving_from_path;
 use fwe_operator::{OperatorError, bundled_crds_yaml};
@@ -60,6 +60,10 @@ struct ServiceMonitorArgs {
     /// Per-scrape timeout duration (must be `<= --interval`).
     #[arg(long, default_value = DEFAULT_SCRAPE_TIMEOUT)]
     scrape_timeout: ScrapeDuration,
+    /// Extra `key=value` label on the `ServiceMonitor` (repeatable), for example the label a
+    /// Prometheus `serviceMonitorSelector` matches.
+    #[arg(long = "label", value_name = "KEY=VALUE")]
+    labels: Vec<LabelPair>,
 }
 
 impl ServiceMonitorArgs {
@@ -70,6 +74,11 @@ impl ServiceMonitorArgs {
             port_name: self.port,
             interval: self.interval,
             scrape_timeout: self.scrape_timeout,
+            extra_labels: self
+                .labels
+                .into_iter()
+                .map(|pair| (pair.key, pair.value))
+                .collect(),
             ..ServiceMonitorConfig::default()
         }
     }
@@ -167,12 +176,35 @@ mod tests {
             ("--interval", "0s"),
             ("--interval", "5m"),
             ("--scrape-timeout", "15s15s"),
+            ("--label", "release"),
+            ("--label", "bad//key=v"),
+            ("--label", "release=-bad"),
         ] {
             assert!(
                 Cli::try_parse_from(["fwe-operator", "servicemonitor", flag, bad]).is_err(),
                 "expected `{flag} {bad}` to be rejected"
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn servicemonitor_label_flags_reach_the_rendered_metadata()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let cli = Cli::try_parse_from([
+            "fwe-operator",
+            "servicemonitor",
+            "--label",
+            "release=kube-prometheus",
+            "--label",
+            "example.com/team=",
+        ])?;
+        let Command::Servicemonitor(args) = cli.command else {
+            return Err("expected the servicemonitor subcommand".into());
+        };
+        let yaml = render_service_monitor_yaml(&args.into_config())?;
+        assert!(yaml.contains("release: kube-prometheus"), "{yaml}");
+        assert!(yaml.contains("example.com/team: \"\""), "{yaml}");
         Ok(())
     }
 

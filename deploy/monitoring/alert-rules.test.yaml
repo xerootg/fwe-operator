@@ -76,9 +76,9 @@ tests:
 
       # Model file mtime (exported raw, not clock-derived age):
       # - shard-1 on node-a (Serving) keeps its mtime -> silent.
-      # - shard-gap on node-a (Serving) misses two scrapes at t=1m..2m; the lookback carries the
-      #   unchanged value across the gap -> silent at t=3m..4m while the gap is in the window
-      #   (no scrape-gap false positive).
+      # - shard-gap on node-a (Serving) fails two scrapes at t=1m..2m (stale markers); changes()
+      #   skips the empty steps and sees the same value either side -> silent at t=3m..4m while
+      #   the gap is in the window (no scrape-gap false positive).
       # - shard-2 on node-a (Serving) is silently re-copied at t=5m (mtime 1700000000 -> 1700000300)
       #   -> alerts at t=5m and keeps firing while a subquery step holding the old value is
       #   inside the 5m window (the t=4m30s step, through t=9m); silent from t=10m.
@@ -89,7 +89,7 @@ tests:
       - series: 'fwe_model_file_mtime_timestamp_seconds{namespace="inference",model="model-q4",node="node-a",file="model-00001.gguf"}'
         values: '1700000000+0x12'
       - series: 'fwe_model_file_mtime_timestamp_seconds{namespace="inference",model="model-q4",node="node-a",file="model-gap.gguf"}'
-        values: '1700000000 _ _ 1700000000 1700000000 1700000000 1700000000 1700000000 1700000000 1700000000 1700000000 1700000000 1700000000'
+        values: '1700000000 stale stale 1700000000 1700000000 1700000000 1700000000 1700000000 1700000000 1700000000 1700000000 1700000000 1700000000'
       - series: 'fwe_model_file_mtime_timestamp_seconds{namespace="inference",model="model-q4",node="node-a",file="model-00002.gguf"}'
         values: '1700000000+0x4 1700000300+0x8'
       - series: 'fwe_model_file_mtime_timestamp_seconds{namespace="inference",model="model-q2",node="node-c",file="model-00001.gguf"}'
@@ -358,8 +358,10 @@ tests:
       # keeps running across the swap, so `for: 3m` fires at t=4m (per-pod series would restart
       # pending at t=3m and fire only at t=6m).
       # backend-gap is the same drift, but the new pod's first scrape lands one interval after
-      # the old target went stale (t=4m): the gap restarts pending, so it fires only at t=7m.
-      # This is the known limit the rule header documents, pinned here.
+      # the old target went stale (t=4m): the 2m last_over_time bridges the gap, so it still
+      # fires at t=4m (without the bridge it would restart pending and fire only at t=7m).
+      # backend-miss is the same drift on one pod with a single failed scrape at t=2m (a stale
+      # marker): bridged too, so it fires at t=4m (unbridged: t=6m).
       - series: 'fwe_serving_in_router{pod="operator-old",namespace="inference",serving="primary",backend="backend-drop"}'
         values: '1 0 0 stale'
       - series: 'fwe_serving_in_router{pod="operator-new",namespace="inference",serving="primary",backend="backend-drop"}'
@@ -377,6 +379,16 @@ tests:
         values: '0 1 1 stale'
       - series: 'fwe_serving_phase{pod="operator-new",namespace="inference",serving="primary",backend="backend-gap",model="model-q2",node="node-d",phase="Failed"}'
         values: '_ _ _ _ 1+0x6'
+
+      - series: 'fwe_serving_in_router{pod="operator-1",namespace="inference",serving="primary",backend="backend-miss"}'
+        values: '1 0 stale 0+0x7'
+      - series: 'fwe_serving_phase{pod="operator-1",namespace="inference",serving="primary",backend="backend-miss",model="model-q2",node="node-e",phase="Failed"}'
+        values: '0 1 stale 1+0x7'
+
+      # Placement mismatch with a single failed scrape at t=2m: bridged, so `for: 5m` fires at
+      # t=5m (unbridged: pending restarts at t=3m and fires only at t=8m).
+      - series: 'fwe_placement_served_matches_plan{pod="operator-1",namespace="inference",placement="experts",box="box-miss"}'
+        values: '0 0 stale 0+0x7'
 
       # HA: both pods count one fwemodel reconcile error at t=1m -> one alert at t=6m.
       - series: 'fwe_reconcile_errors_total{pod="operator-1",controller="fwemodel"}'
@@ -407,31 +419,11 @@ tests:
               summary: "Model file model-00001.gguf (inference/model-q2) mtime changed on node node-b while Serving"
               description: "File mtime of model-00001.gguf for FweModel inference/model-q2 on node node-b changed unexpectedly while at least one FweServing backend on that node is Soaking or Serving. Park the affected backend and re-verify FweModel digests before resuming traffic."
 
+      - eval_time: 3m
+        alertname: FweServingBackendLeftRouter
+        exp_alerts: []
+
       - eval_time: 4m
-        alertname: FweServingBackendLeftRouter
-        exp_alerts:
-          - exp_labels:
-              severity: critical
-              namespace: inference
-              serving: primary
-              backend: backend-drop
-            exp_annotations:
-              summary: "FweServing backend backend-drop (inference/primary) is absent from the router"
-              description: "Backend backend-drop of FweServing inference/primary left the router ConfigMap without being Parked. Check backend Deployment readiness, canary state, and router ConfigMap reconciliation."
-
-      - eval_time: 6m
-        alertname: FweServingBackendLeftRouter
-        exp_alerts:
-          - exp_labels:
-              severity: critical
-              namespace: inference
-              serving: primary
-              backend: backend-drop
-            exp_annotations:
-              summary: "FweServing backend backend-drop (inference/primary) is absent from the router"
-              description: "Backend backend-drop of FweServing inference/primary left the router ConfigMap without being Parked. Check backend Deployment readiness, canary state, and router ConfigMap reconciliation."
-
-      - eval_time: 7m
         alertname: FweServingBackendLeftRouter
         exp_alerts:
           - exp_labels:
@@ -450,6 +442,26 @@ tests:
             exp_annotations:
               summary: "FweServing backend backend-gap (inference/primary) is absent from the router"
               description: "Backend backend-gap of FweServing inference/primary left the router ConfigMap without being Parked. Check backend Deployment readiness, canary state, and router ConfigMap reconciliation."
+          - exp_labels:
+              severity: critical
+              namespace: inference
+              serving: primary
+              backend: backend-miss
+            exp_annotations:
+              summary: "FweServing backend backend-miss (inference/primary) is absent from the router"
+              description: "Backend backend-miss of FweServing inference/primary left the router ConfigMap without being Parked. Check backend Deployment readiness, canary state, and router ConfigMap reconciliation."
+
+      - eval_time: 5m
+        alertname: FwePlacementServedSetMismatch
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              namespace: inference
+              placement: experts
+              box: box-miss
+            exp_annotations:
+              summary: "Remote expert box box-miss served set differs from FweExpertPlacement inference/experts"
+              description: "Advertised expert set on box box-miss does not match the planned set for FweExpertPlacement inference/experts. Inspect FweExpertPlacement.status.served and reload the remote expert service set file."
 
       - eval_time: 6m
         alertname: FweOperatorReconcileErrors

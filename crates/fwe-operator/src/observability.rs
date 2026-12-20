@@ -1612,6 +1612,29 @@ parsed_string!(
     is_valid_k8s_label_key
 );
 
+/// One `key=value` Kubernetes label, as given to `fwe-operator servicemonitor --label`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LabelPair {
+    /// Label key.
+    pub key: LabelKey,
+    /// Label value.
+    pub value: LabelValue,
+}
+
+impl std::str::FromStr for LabelPair {
+    type Err = InvalidFieldValue;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        let (key, value) = raw
+            .split_once('=')
+            .ok_or_else(|| InvalidFieldValue::new("`key=value` label", raw))?;
+        Ok(Self {
+            key: key.parse()?,
+            value: value.parse()?,
+        })
+    }
+}
+
 parsed_string!(
     /// A Kubernetes label value (empty, or a 63-character alphanumeric-bounded name).
     LabelValue,
@@ -1619,8 +1642,9 @@ parsed_string!(
     is_valid_k8s_label_value
 );
 
-/// Longest accepted scrape interval or timeout: Prometheus marks a series stale after 5m without
-/// a sample, and 2m is its guidance ceiling, so slower scrapes make every gauge rule go blank.
+/// Longest accepted scrape interval or timeout: an instant query stops returning a series 5m (the
+/// lookback delta) after its last sample, and 2m is Prometheus's guidance ceiling, so slower
+/// scrapes make every gauge rule go blank between samples.
 pub const MAX_SCRAPE_DURATION_MS: u64 = 120_000;
 
 /// A positive Prometheus duration of at most 2m (`1m30s`), kept as written and as milliseconds.
@@ -2648,10 +2672,7 @@ mod tests {
         }
         assert!(!referenced_fwe_metrics.is_empty());
 
-        // Tie the rules' label names to the exporter's: every `by (...)` label and every
-        // `{label=...}` matcher must exist on each fwe_* metric it applies to in a rendered
-        // exposition, and every `on (...)` label must survive every aggregation in its rule.
-        // `pod` and `instance` come from the scrape target, so no rule may rely on them.
+        // Tie the rules' label names to the exporter's (see `check_rule_labels`).
         let metrics = OperatorMetrics::new();
         metrics.set_snapshot(sample_snapshot());
         let exported = exposition_label_names(&metrics.render_prometheus_at(Timestamp::now()));
@@ -2662,43 +2683,116 @@ mod tests {
             );
         }
         for rule in &doc.groups[0].rules {
-            let by_lists = by_clauses(&rule.expr);
-            for (by_labels, body) in &by_lists {
-                for metric in fwe_metric_tokens(body) {
-                    let have = &exported[&metric];
-                    for label in by_labels {
-                        assert!(
-                            have.contains(label),
-                            "alert `{}` aggregates `{metric}` by `{label}`, which it does not carry",
-                            rule.alert
-                        );
-                    }
-                }
-            }
-            for (metric, matcher_labels) in matcher_labels(&rule.expr) {
-                for label in matcher_labels {
-                    assert!(
-                        exported[&metric].contains(&label),
-                        "alert `{}` matches `{metric}` on `{label}`, which it does not carry",
-                        rule.alert
-                    );
-                }
-            }
-            for on_labels in on_clauses(&rule.expr) {
-                assert!(!on_labels.is_empty());
-                for (by_labels, _) in &by_lists {
-                    assert!(
-                        on_labels.is_subset(by_labels),
-                        "alert `{}` joins on {on_labels:?}, not all kept by {by_labels:?}",
-                        rule.alert
-                    );
-                }
-            }
-            for (by_labels, _) in &by_lists {
-                assert!(!by_labels.contains("pod") && !by_labels.contains("instance"));
+            check_rule_labels(&rule.expr, &exported)
+                .map_err(|why| format!("alert `{}`: {why}", rule.alert))?;
+        }
+
+        // The checker rejects the shapes it cannot vouch for, so it never passes vacuously.
+        for (probe, expected) in [
+            (
+                "sum(increase(fwe_reconcile_errors_total[10m])) by (controller) > 0",
+                "postfix",
+            ),
+            ("fwe_placement_served_matches_plan == 0", "outside"),
+            (
+                "max without (instance) (fwe_serving_in_router == 0) unless ignoring(pod) fwe_serving_phase",
+                "forbidden",
+            ),
+            (
+                "max by (namespace, placement, target_box) (fwe_placement_served_matches_plan == 0)",
+                "does not carry",
+            ),
+            (
+                "max by (namespace, serving, backend) (fwe_serving_phase{stage=\"Parked\"}) == 1",
+                "does not carry",
+            ),
+            (
+                "max by (namespace, model, node) (fwe_model_verified == 0) and on(namespace, model, node, file) max by (namespace, model, node) (fwe_serving_phase) == 1",
+                "not kept",
+            ),
+        ] {
+            match check_rule_labels(probe, &exported) {
+                Ok(()) => return Err(format!("label check accepted `{probe}`").into()),
+                Err(why) => assert!(why.contains(expected), "`{probe}` failed for `{why}`"),
             }
         }
         Ok(())
+    }
+
+    /// Checks one alert expression against the exporter's label sets. It accepts only the shapes
+    /// the committed rules use and fails on anything it cannot vouch for:
+    /// - every `fwe_*` selector sits inside a prefix `by (labels) (body)` aggregation, and every
+    ///   `by` label exists on each `fwe_*` metric in its body (so no rule keeps per-pod series);
+    /// - every `{label=...}` matcher exists on its metric;
+    /// - every `on (labels)` list is kept by every aggregation in the rule;
+    /// - no postfix `by`, `without`, `ignoring`, `group_left`, `group_right`, `pod` or
+    ///   `instance` (scrape-target labels must never matter to a rule).
+    fn check_rule_labels(
+        expr: &str,
+        exported: &BTreeMap<String, BTreeSet<String>>,
+    ) -> Result<(), String> {
+        let identifiers: Vec<&str> = expr
+            .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .collect();
+        for forbidden in [
+            "without",
+            "ignoring",
+            "group_left",
+            "group_right",
+            "pod",
+            "instance",
+        ] {
+            if identifiers.contains(&forbidden) {
+                return Err(format!("forbidden token `{forbidden}`"));
+            }
+        }
+        let by_lists = by_clauses(expr);
+        if keyword_paren_offsets(expr, "by").len() != by_lists.len() {
+            return Err("a postfix `by` (no aggregated body follows its label list)".to_string());
+        }
+        let in_bodies: usize = by_lists.iter().map(|(_, body)| fwe_token_count(body)).sum();
+        if by_lists.is_empty() || in_bodies != fwe_token_count(expr) {
+            return Err("an fwe_* selector outside every `by (...)` aggregation".to_string());
+        }
+        for (by_labels, body) in &by_lists {
+            for metric in fwe_metric_tokens(body) {
+                let have = exported
+                    .get(&metric)
+                    .ok_or_else(|| format!("`{metric}` is not exported"))?;
+                if let Some(label) = by_labels.iter().find(|l| !have.contains(*l)) {
+                    return Err(format!(
+                        "aggregates `{metric}` by `{label}`, which it does not carry"
+                    ));
+                }
+            }
+        }
+        for (metric, labels) in matcher_labels(expr) {
+            let have = exported
+                .get(&metric)
+                .ok_or_else(|| format!("`{metric}` is not exported"))?;
+            if let Some(label) = labels.iter().find(|l| !have.contains(*l)) {
+                return Err(format!(
+                    "matches `{metric}` on `{label}`, which it does not carry"
+                ));
+            }
+        }
+        for on_labels in on_clauses(expr) {
+            if let Some((by_labels, _)) = by_lists
+                .iter()
+                .find(|(by_labels, _)| on_labels.is_empty() || !on_labels.is_subset(by_labels))
+            {
+                return Err(format!(
+                    "joins on {on_labels:?}, not kept by the aggregation by {by_labels:?}"
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn fwe_token_count(expr: &str) -> usize {
+        expr.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .filter(|t| t.starts_with("fwe_"))
+            .count()
     }
 
     /// Label names per metric name over every sample line of a Prometheus text exposition.

@@ -1,9 +1,9 @@
 # Every rule aggregates by the custom-resource identity labels and drops the scrape-target labels
-# (`pod`, `instance`, ...): HA operator replicas page once, an mtime change at a pod handoff is
-# still seen, and a rolling update keeps a pending `for:` timer running as long as the replacement
-# pod is scraped before the old target goes stale. A scrape gap between the two restarts the timer
-# (pinned in the rule tests), so the operator Deployment should use `minReadySeconds` of at least
-# one scrape interval and gate `/readyz` on the first snapshot.
+# (`pod`, `instance`, ...): HA operator replicas page once and an mtime change at a pod handoff is
+# still seen. The two rules with a `for:` read their gauges through `last_over_time(...[2m])`, so a
+# failed scrape (which writes stale markers) or a rolling-update handoff gap shorter than 2m does
+# not restart the pending timer; a longer outage does. The operator should gate `/readyz` on its
+# first snapshot so a new pod never exports an empty one.
 groups:
   - name: fwe-operator.rules
     rules:
@@ -33,14 +33,15 @@ groups:
         # Serving backends must be in the router, and Failed (or a missing one-hot phase) while
         # out of the router means the router lost the backend without a Park. The masking uses
         # `unless` (not `and ... != 1`) so a backend with no phase samples still fires, and the
-        # rule keeps no lookback window: it fires for as long as the drift lasts instead of
-        # silently resolving when router-membership history ages out. `for: 3m` rides out the
+        # rule compares no history: it fires for as long as the drift lasts instead of silently
+        # resolving when router-membership history ages out (the 2m `last_over_time` only bridges
+        # missed scrapes and returns the latest sample). `for: 3m` rides out the
         # transition gap where the controller has written status and the router ConfigMap in
         # sequence but a scrape lands between the two writes.
         expr: |
-          max by (namespace, serving, backend) (fwe_serving_in_router == 0)
+          max by (namespace, serving, backend) (last_over_time(fwe_serving_in_router[2m]) == 0)
           unless on(namespace, serving, backend)
-          max by (namespace, serving, backend) (fwe_serving_phase{phase=~"Parked|Loading|Canarying"}) == 1
+          max by (namespace, serving, backend) (last_over_time(fwe_serving_phase{phase=~"Parked|Loading|Canarying"}[2m])) == 1
         for: 3m
         labels:
           severity: critical
@@ -49,7 +50,7 @@ groups:
           description: "Backend {{ $labels.backend }} of FweServing {{ $labels.namespace }}/{{ $labels.serving }} left the router ConfigMap without being Parked. Check backend Deployment readiness, canary state, and router ConfigMap reconciliation."
 
       - alert: FwePlacementServedSetMismatch
-        expr: max by (namespace, placement, box) (fwe_placement_served_matches_plan == 0)
+        expr: max by (namespace, placement, box) (last_over_time(fwe_placement_served_matches_plan[2m]) == 0)
         for: 5m
         labels:
           severity: warning
@@ -64,8 +65,8 @@ groups:
         # the exported mtime is clock-step immune. The `max by` subquery folds the per-pod series
         # into one per file, so two pods scraped at once (HA replicas) page once, and a change
         # that lands exactly at a rolling-update handoff (old pod's last sample old, new pod's
-        # first sample new) is still seen. `changes()` needs no vector match, and a scrape gap
-        # is filled by the lookback, so missed scrapes stay silent.
+        # first sample new) is still seen. `changes()` needs no vector match, and it skips the
+        # subquery steps a failed scrape leaves empty, so missed scrapes stay silent.
         expr: |
           changes(max by (namespace, model, node, file) (fwe_model_file_mtime_timestamp_seconds)[5m:30s]) > 0
           and on(namespace, model, node)
