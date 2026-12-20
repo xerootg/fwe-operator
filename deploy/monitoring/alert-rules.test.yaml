@@ -95,11 +95,18 @@ tests:
       - series: 'fwe_model_verified{namespace="inference",model="model-q2",node="node-d"}'
         values: '0+0x12'
 
-      # Reconcile errors: fwemodel stays 0, fweserving increments steadily -> alerts after 5m.
+      # Reconcile errors (10m window outlasting the 5m `for:` so bursts page):
+      # - fwemodel stays 0 -> silent.
+      # - fweserving increments steadily -> fires at t=6m.
+      # - fwenode jumps once at t=2m (isolated burst of 3): increase[10m] stays > 0 from
+      #   t=2m until t=12m, so `for: 5m` fires at t=7m (a 5m window would reset pending
+      #   before firing and never page the burst).
       - series: 'fwe_reconcile_errors_total{controller="fwemodel"}'
         values: '0+0x12'
       - series: 'fwe_reconcile_errors_total{controller="fweserving"}'
         values: '0+1x12'
+      - series: 'fwe_reconcile_errors_total{controller="fwenode"}'
+        values: '0 0 3+0x10'
 
     alert_rule_test:
       - eval_time: 2m
@@ -239,4 +246,20 @@ tests:
               controller: fweserving
             exp_annotations:
               summary: "fwe-operator controller fweserving is recording reconciliation errors"
-              description: "Controller fweserving recorded reconciliation failures over the last 5 minutes. Inspect fwe-operator logs and custom resource status conditions."
+              description: "Controller fweserving recorded reconciliation failures within the last 10 minutes. Inspect fwe-operator logs and custom resource status conditions."
+
+      - eval_time: 7m
+        alertname: FweOperatorReconcileErrors
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              controller: fweserving
+            exp_annotations:
+              summary: "fwe-operator controller fweserving is recording reconciliation errors"
+              description: "Controller fweserving recorded reconciliation failures within the last 10 minutes. Inspect fwe-operator logs and custom resource status conditions."
+          - exp_labels:
+              severity: warning
+              controller: fwenode
+            exp_annotations:
+              summary: "fwe-operator controller fwenode is recording reconciliation errors"
+              description: "Controller fwenode recorded reconciliation failures within the last 10 minutes. Inspect fwe-operator logs and custom resource status conditions."

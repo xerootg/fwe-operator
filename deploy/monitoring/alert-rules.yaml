@@ -84,10 +84,13 @@ groups:
           description: "FweModel {{ $labels.namespace }}/{{ $labels.model }} on node {{ $labels.node }} reports fwe_model_verified=0 while at least one FweServing backend on that node is Soaking or Serving. Park the affected backend and inspect FweModel.status.nodes verification errors."
 
       - alert: FweOperatorReconcileErrors
-        expr: increase(fwe_reconcile_errors_total[5m]) > 0
+        # The 10m window must outlast the 5m `for:` pending duration: a 5m window is true for
+        # only ~5 evals after an isolated error burst, so the pending timer always reset before
+        # firing and single failed reconciles never paged.
+        expr: increase(fwe_reconcile_errors_total[10m]) > 0
         for: 5m
         labels:
           severity: warning
         annotations:
           summary: "fwe-operator controller {{ $labels.controller }} is recording reconciliation errors"
-          description: "Controller {{ $labels.controller }} recorded reconciliation failures over the last 5 minutes. Inspect fwe-operator logs and custom resource status conditions."
+          description: "Controller {{ $labels.controller }} recorded reconciliation failures within the last 10 minutes. Inspect fwe-operator logs and custom resource status conditions."
