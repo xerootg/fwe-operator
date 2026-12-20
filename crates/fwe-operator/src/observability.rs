@@ -1,0 +1,2255 @@
+//! Prometheus metrics exposition, `/healthz` and `/readyz` admin HTTP server, and `ServiceMonitor` rendering.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
+use std::io;
+use std::net::SocketAddr;
+use std::sync::{Arc, PoisonError, RwLock};
+use std::time::Duration;
+
+use fwe_operator_api::{
+    BackendRolloutState, CanaryResult, FweExpertPlacement, FweModel, FweNode, FweServing,
+};
+use jiff::Timestamp;
+use k8s_openapi::api::batch::v1::Job;
+use kube::ResourceExt;
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{Semaphore, watch};
+use tokio::task::JoinHandle;
+
+/// Content-Type returned by `GET /metrics` (Prometheus text format `0.0.4`).
+pub const METRICS_CONTENT_TYPE: &str = "text/plain; version=0.0.4; charset=utf-8";
+
+/// Content-Type returned by `/healthz`, `/readyz`, and plain-text HTTP status responses.
+pub const PLAIN_TEXT_CONTENT_TYPE: &str = "text/plain; charset=utf-8";
+
+/// Default TCP port name targeted by the operator `ServiceMonitor`.
+pub const DEFAULT_ADMIN_PORT_NAME: &str = "admin";
+
+/// Default namespace for the operator `ServiceMonitor` template.
+pub const DEFAULT_OPERATOR_NAMESPACE: &str = "fwe-system";
+
+/// Default scrape interval on the operator `ServiceMonitor`.
+pub const DEFAULT_SCRAPE_INTERVAL: &str = "30s";
+
+/// Default scrape timeout on the operator `ServiceMonitor`.
+pub const DEFAULT_SCRAPE_TIMEOUT: &str = "10s";
+
+const MAX_HTTP_HEADER_BYTES: usize = 8 * 1024;
+const MAX_CONCURRENT_ADMIN_CONNS: usize = 64;
+const ADMIN_READ_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Latency histogram upper bounds in seconds for `fwe_reconcile_seconds`.
+pub const RECONCILE_DURATION_BUCKETS: [f64; 11] = [
+    0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0,
+];
+
+/// Canonical list of all 17 Prometheus metric family names exposed by `fwe-operator`.
+pub const ALL_OPERATOR_METRIC_NAMES: [&str; 17] = [
+    "fwe_model_verified",
+    "fwe_model_verify_seconds",
+    "fwe_model_file_age_seconds",
+    "fwe_serving_phase",
+    "fwe_serving_canary_result",
+    "fwe_serving_canary_digests_checked",
+    "fwe_serving_in_router",
+    "fwe_serving_soak_remaining_seconds",
+    "fwe_placement_coverage",
+    "fwe_placement_set_bytes",
+    "fwe_placement_served_matches_plan",
+    "fwe_node_memory_bytes",
+    "fwe_node_bandwidth_gbps",
+    "fwe_node_page_size_bytes",
+    "fwe_reconcile_total",
+    "fwe_reconcile_seconds",
+    "fwe_reconcile_errors_total",
+];
+
+const ALL_ROLLOUT_STATES: [(BackendRolloutState, &str); 6] = [
+    (BackendRolloutState::Parked, "Parked"),
+    (BackendRolloutState::Loading, "Loading"),
+    (BackendRolloutState::Canarying, "Canarying"),
+    (BackendRolloutState::Soaking, "Soaking"),
+    (BackendRolloutState::Serving, "Serving"),
+    (BackendRolloutState::Failed, "Failed"),
+];
+
+/// Operator controller identifier recorded on `fwe_reconcile_*` metrics.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ControllerKind {
+    /// `FweModel` digest and store verification controller.
+    FweModel,
+    /// `FweServing` rollout, canary, and router controller.
+    FweServing,
+    /// `FweExpertPlacement` routing plan and `.set` ConfigMap controller.
+    FweExpertPlacement,
+    /// `FweNode` NFD label and hardware capability probe controller.
+    FweNode,
+}
+
+impl ControllerKind {
+    /// All operator controller variants in deterministic exposition order.
+    pub const ALL: [Self; 4] = [
+        Self::FweModel,
+        Self::FweServing,
+        Self::FweExpertPlacement,
+        Self::FweNode,
+    ];
+
+    /// Canonical lowercase `controller` label value.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::FweModel => "fwemodel",
+            Self::FweServing => "fweserving",
+            Self::FweExpertPlacement => "fweexpertplacement",
+            Self::FweNode => "fwenode",
+        }
+    }
+}
+
+/// Errors produced when validating or rendering observability manifests (`ServiceMonitor`).
+#[derive(Debug, Error)]
+pub enum ObservabilityError {
+    /// Invalid `ServiceMonitorConfig` parameter (DNS-1123 name, label, path, or duration).
+    #[error("invalid ServiceMonitor configuration: {0}")]
+    InvalidServiceMonitor(String),
+
+    /// Failed to serialize a monitoring manifest to YAML.
+    #[error("failed to serialize monitoring YAML: {0}")]
+    YamlSerialize(#[from] serde_saphyr::ser_error::Error),
+}
+
+/// Point-in-time snapshot of observed `fwe-operator` custom resources projected into Prometheus gauges.
+#[derive(Clone, Debug, Default)]
+pub struct ClusterMetricsSnapshot {
+    /// Observed `FweModel` resources across watched namespaces.
+    pub models: Vec<FweModel>,
+    /// Observed `FweServing` resources across watched namespaces.
+    pub servings: Vec<FweServing>,
+    /// Observed `FweExpertPlacement` resources across watched namespaces.
+    pub placements: Vec<FweExpertPlacement>,
+    /// Observed cluster-scoped `FweNode` resources.
+    pub nodes: Vec<FweNode>,
+}
+
+#[derive(Clone, Debug, Default)]
+struct ControllerStats {
+    ok_total: u64,
+    error_total: u64,
+    bucket_counts: [u64; RECONCILE_DURATION_BUCKETS.len()],
+    total_count: u64,
+    duration_sum_secs: f64,
+}
+
+impl ControllerStats {
+    fn observe(&mut self, duration: Duration, succeeded: bool) {
+        if succeeded {
+            self.ok_total = self.ok_total.saturating_add(1);
+        } else {
+            self.error_total = self.error_total.saturating_add(1);
+        }
+        let secs = duration.as_secs_f64();
+        let clean_secs = if secs.is_finite() && secs >= 0.0 {
+            secs
+        } else {
+            0.0
+        };
+        for (bound, bucket) in RECONCILE_DURATION_BUCKETS
+            .iter()
+            .zip(self.bucket_counts.iter_mut())
+        {
+            if clean_secs <= *bound {
+                *bucket = bucket.saturating_add(1);
+            }
+        }
+        self.total_count = self.total_count.saturating_add(1);
+        self.duration_sum_secs += clean_secs;
+    }
+}
+
+#[derive(Debug)]
+struct MetricsInner {
+    snapshot: ClusterMetricsSnapshot,
+    model_verify_seconds: BTreeMap<(String, String, String), f64>,
+    controllers: BTreeMap<ControllerKind, ControllerStats>,
+}
+
+impl Default for MetricsInner {
+    fn default() -> Self {
+        let mut controllers = BTreeMap::new();
+        for kind in ControllerKind::ALL {
+            controllers.insert(kind, ControllerStats::default());
+        }
+        Self {
+            snapshot: ClusterMetricsSnapshot::default(),
+            model_verify_seconds: BTreeMap::new(),
+            controllers,
+        }
+    }
+}
+
+/// Thread-safe Prometheus metrics registry and custom-resource gauge collector for `fwe-operator`.
+#[derive(Debug, Default)]
+pub struct OperatorMetrics {
+    inner: RwLock<MetricsInner>,
+}
+
+impl OperatorMetrics {
+    /// Creates an empty [`OperatorMetrics`] registry with zero-initialized controller series.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Replaces the observed custom-resource snapshot rendered on subsequent `/metrics` scrapes.
+    pub fn set_snapshot(&self, snapshot: ClusterMetricsSnapshot) {
+        let mut guard = self.inner.write().unwrap_or_else(PoisonError::into_inner);
+        let live_models: BTreeSet<(String, String)> = snapshot
+            .models
+            .iter()
+            .filter_map(|m| {
+                let ns = m.namespace()?;
+                let name = m.name_any();
+                (!ns.is_empty() && !name.is_empty()).then_some((ns, name))
+            })
+            .collect();
+        guard
+            .model_verify_seconds
+            .retain(|(ns, model, _), _| live_models.contains(&(ns.clone(), model.clone())));
+        guard.snapshot = snapshot;
+    }
+
+    /// Records one controller reconciliation outcome and duration into `fwe_reconcile_*` counters and histogram.
+    pub fn observe_reconcile(
+        &self,
+        controller: ControllerKind,
+        duration: Duration,
+        succeeded: bool,
+    ) {
+        let mut guard = self.inner.write().unwrap_or_else(PoisonError::into_inner);
+        guard
+            .controllers
+            .entry(controller)
+            .or_default()
+            .observe(duration, succeeded);
+    }
+
+    /// Records one controller `Result` outcome and duration into `fwe_reconcile_*`.
+    pub fn observe_reconcile_result<T, E>(
+        &self,
+        controller: ControllerKind,
+        duration: Duration,
+        result: &Result<T, E>,
+    ) {
+        self.observe_reconcile(controller, duration, result.is_ok());
+    }
+
+    /// Records the observed wall-clock duration in seconds of a model verification pass on `(namespace, model, node)`.
+    pub fn record_model_verify_seconds(
+        &self,
+        namespace: &str,
+        model: &str,
+        node: &str,
+        seconds: f64,
+    ) {
+        if namespace.is_empty() || model.is_empty() || node.is_empty() || !seconds.is_finite() {
+            return;
+        }
+        let clamped = seconds.max(0.0);
+        let mut guard = self.inner.write().unwrap_or_else(PoisonError::into_inner);
+        guard.model_verify_seconds.insert(
+            (namespace.to_string(), model.to_string(), node.to_string()),
+            clamped,
+        );
+    }
+
+    /// Extracts `(completionTime - startTime)` from a terminal verification [`Job`] and records
+    /// `fwe_model_verify_seconds{namespace,model,node}`, returning the recorded duration when both timestamps exist.
+    pub fn observe_verify_job_duration(
+        &self,
+        namespace: &str,
+        model: &str,
+        node: &str,
+        job: &Job,
+    ) -> Option<f64> {
+        let status = job.status.as_ref()?;
+        let start_str = status.start_time.as_ref()?.0.to_string();
+        let end_str = status.completion_time.as_ref()?.0.to_string();
+        let start: Timestamp = start_str.parse().ok()?;
+        let end: Timestamp = end_str.parse().ok()?;
+        let secs = end.duration_since(start).as_secs_f64().max(0.0);
+        self.record_model_verify_seconds(namespace, model, node, secs);
+        Some(secs)
+    }
+
+    /// Renders all 17 operator metric families in Prometheus `0.0.4` text exposition format using [`Timestamp::now`].
+    #[must_use]
+    pub fn render_prometheus(&self) -> String {
+        self.render_prometheus_at(Timestamp::now())
+    }
+
+    /// Renders all 17 operator metric families in Prometheus `0.0.4` text exposition format at deterministic `now`.
+    #[must_use]
+    pub fn render_prometheus_at(&self, now: Timestamp) -> String {
+        let guard = self.inner.read().unwrap_or_else(PoisonError::into_inner);
+        render_metrics_inner(&guard, now)
+    }
+}
+
+fn escape_label_value(out: &mut String, raw: &str) {
+    for ch in raw.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            other => out.push(other),
+        }
+    }
+}
+
+fn write_metric_header(out: &mut String, name: &str, kind: &str, help: &str) {
+    let _ = writeln!(out, "# HELP {name} {help}");
+    let _ = writeln!(out, "# TYPE {name} {kind}");
+}
+
+fn write_sample_labels(out: &mut String, name: &str, labels: &[(&str, &str)]) {
+    out.push_str(name);
+    if !labels.is_empty() {
+        out.push('{');
+        for (idx, (k, v)) in labels.iter().enumerate() {
+            if idx > 0 {
+                out.push(',');
+            }
+            out.push_str(k);
+            out.push_str("=\"");
+            escape_label_value(out, v);
+            out.push('"');
+        }
+        out.push('}');
+    }
+    out.push(' ');
+}
+
+fn write_f64_sample(out: &mut String, name: &str, labels: &[(&str, &str)], val: f64) {
+    write_sample_labels(out, name, labels);
+    if val.is_nan() {
+        out.push_str("NaN\n");
+    } else if val == f64::INFINITY {
+        out.push_str("+Inf\n");
+    } else if val == f64::NEG_INFINITY {
+        out.push_str("-Inf\n");
+    } else if val == 0.0 {
+        out.push_str("0\n");
+    } else {
+        let _ = writeln!(out, "{val}");
+    }
+}
+
+fn write_i64_sample(out: &mut String, name: &str, labels: &[(&str, &str)], val: i64) {
+    write_sample_labels(out, name, labels);
+    let _ = writeln!(out, "{val}");
+}
+
+fn write_u64_sample(out: &mut String, name: &str, labels: &[(&str, &str)], val: u64) {
+    write_sample_labels(out, name, labels);
+    let _ = writeln!(out, "{val}");
+}
+
+#[allow(clippy::too_many_lines)]
+fn render_metrics_inner(inner: &MetricsInner, now: Timestamp) -> String {
+    let now_sec = now.as_second();
+
+    // Collect and deduplicate per-family samples in deterministic BTreeMap key order.
+    let mut model_verified: BTreeMap<(String, String, String), i64> = BTreeMap::new();
+    let mut model_file_age: BTreeMap<(String, String, String, String), i64> = BTreeMap::new();
+
+    for model in &inner.snapshot.models {
+        let Some(ns) = model.namespace() else {
+            continue;
+        };
+        let model_name = model.name_any();
+        if ns.is_empty() || model_name.is_empty() {
+            continue;
+        }
+        for root in &model.spec.roots {
+            if !root.node.is_empty() {
+                model_verified
+                    .entry((ns.clone(), model_name.clone(), root.node.clone()))
+                    .or_insert(0);
+            }
+        }
+        if let Some(status) = &model.status {
+            for node_st in &status.nodes {
+                if node_st.node.is_empty() {
+                    continue;
+                }
+                model_verified.insert(
+                    (ns.clone(), model_name.clone(), node_st.node.clone()),
+                    i64::from(node_st.verified),
+                );
+                for memo in &node_st.files {
+                    if !memo.path.is_empty() {
+                        let age = now_sec.saturating_sub(memo.mtime_unix).max(0);
+                        model_file_age.insert(
+                            (
+                                ns.clone(),
+                                model_name.clone(),
+                                node_st.node.clone(),
+                                memo.path.clone(),
+                            ),
+                            age,
+                        );
+                    }
+                }
+                if let Some(store_memo) = &node_st.store
+                    && !store_memo.path.is_empty()
+                {
+                    let age = now_sec.saturating_sub(store_memo.mtime_unix).max(0);
+                    model_file_age.insert(
+                        (
+                            ns.clone(),
+                            model_name.clone(),
+                            node_st.node.clone(),
+                            store_memo.path.clone(),
+                        ),
+                        age,
+                    );
+                }
+                if let Some(snap_st) = &node_st.snapshot
+                    && snap_st.present
+                    && !snap_st.path.is_empty()
+                    && let Some(mtime) = snap_st.mtime_unix
+                {
+                    let age = now_sec.saturating_sub(mtime).max(0);
+                    model_file_age.insert(
+                        (
+                            ns.clone(),
+                            model_name.clone(),
+                            node_st.node.clone(),
+                            snap_st.path.clone(),
+                        ),
+                        age,
+                    );
+                }
+            }
+        }
+    }
+
+    type ServingPhaseKey = (String, String, String, String, String, &'static str);
+    type ServingBackendKey = (String, String, String);
+    let mut serving_phase: BTreeMap<ServingPhaseKey, i64> = BTreeMap::new();
+    let mut serving_canary_result: BTreeMap<ServingBackendKey, i64> = BTreeMap::new();
+    let mut serving_canary_digests: BTreeMap<ServingBackendKey, u64> = BTreeMap::new();
+    let mut serving_in_router: BTreeMap<ServingBackendKey, i64> = BTreeMap::new();
+    let mut serving_soak_rem: BTreeMap<ServingBackendKey, f64> = BTreeMap::new();
+
+    for serving in &inner.snapshot.servings {
+        let Some(ns) = serving.namespace() else {
+            continue;
+        };
+        let serving_name = serving.name_any();
+        if ns.is_empty() || serving_name.is_empty() {
+            continue;
+        }
+        let status_by_name: BTreeMap<&str, _> = serving
+            .status
+            .as_ref()
+            .map(|st| {
+                st.backends
+                    .iter()
+                    .filter(|b| !b.name.is_empty())
+                    .map(|b| (b.name.as_str(), b))
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let mut seen_backends: BTreeSet<&str> = BTreeSet::new();
+        for spec_b in &serving.spec.backends {
+            if spec_b.name.is_empty() {
+                continue;
+            }
+            seen_backends.insert(spec_b.name.as_str());
+            let st_b = status_by_name.get(spec_b.name.as_str()).copied();
+            let active_state = st_b.map_or(BackendRolloutState::Parked, |b| b.state);
+
+            for (variant, phase_str) in ALL_ROLLOUT_STATES {
+                serving_phase.insert(
+                    (
+                        ns.clone(),
+                        serving_name.clone(),
+                        spec_b.name.clone(),
+                        spec_b.model.clone(),
+                        spec_b.node.clone(),
+                        phase_str,
+                    ),
+                    i64::from(variant == active_state),
+                );
+            }
+
+            let bkey = (ns.clone(), serving_name.clone(), spec_b.name.clone());
+            let canary_val = match st_b.and_then(|b| b.canary.as_ref()).map(|c| c.result) {
+                Some(CanaryResult::Pass) => 1,
+                Some(CanaryResult::Fail) => 0,
+                None => -1,
+            };
+            let digests_val = st_b
+                .and_then(|b| b.canary.as_ref())
+                .map_or(0_u64, |c| u64::from(c.digests_checked));
+            let in_router_val = i64::from(st_b.is_some_and(|b| b.in_router));
+            let soak_rem_val = if active_state == BackendRolloutState::Soaking {
+                let total_soak = f64::from(spec_b.canary.soak_hours) * 3600.0;
+                match st_b
+                    .and_then(|b| b.soak_started_at.as_deref())
+                    .and_then(|s| s.parse::<Timestamp>().ok())
+                {
+                    Some(started) => {
+                        let elapsed = now.duration_since(started).as_secs_f64().max(0.0);
+                        (total_soak - elapsed).max(0.0)
+                    }
+                    None => total_soak,
+                }
+            } else {
+                0.0
+            };
+
+            serving_canary_result.insert(bkey.clone(), canary_val);
+            serving_canary_digests.insert(bkey.clone(), digests_val);
+            serving_in_router.insert(bkey.clone(), in_router_val);
+            serving_soak_rem.insert(bkey, soak_rem_val);
+        }
+
+        // Preserve visibility for any orphaned backend still listed in `status.backends`.
+        for (&bname, &st_b) in &status_by_name {
+            if seen_backends.contains(bname) {
+                continue;
+            }
+            for (variant, phase_str) in ALL_ROLLOUT_STATES {
+                serving_phase.insert(
+                    (
+                        ns.clone(),
+                        serving_name.clone(),
+                        bname.to_string(),
+                        String::new(),
+                        String::new(),
+                        phase_str,
+                    ),
+                    i64::from(variant == st_b.state),
+                );
+            }
+            let bkey = (ns.clone(), serving_name.clone(), bname.to_string());
+            let canary_val = match st_b.canary.as_ref().map(|c| c.result) {
+                Some(CanaryResult::Pass) => 1,
+                Some(CanaryResult::Fail) => 0,
+                None => -1,
+            };
+            let digests_val = st_b
+                .canary
+                .as_ref()
+                .map_or(0_u64, |c| u64::from(c.digests_checked));
+            serving_canary_result.insert(bkey.clone(), canary_val);
+            serving_canary_digests.insert(bkey.clone(), digests_val);
+            serving_in_router.insert(bkey.clone(), i64::from(st_b.in_router));
+            serving_soak_rem.insert(bkey, 0.0);
+        }
+    }
+
+    let mut placement_coverage: BTreeMap<(String, String, String), f64> = BTreeMap::new();
+    let mut placement_set_bytes: BTreeMap<(String, String, String), u64> = BTreeMap::new();
+    let mut placement_served_match: BTreeMap<(String, String, String), i64> = BTreeMap::new();
+
+    for placement in &inner.snapshot.placements {
+        let Some(ns) = placement.namespace() else {
+            continue;
+        };
+        let placement_name = placement.name_any();
+        if ns.is_empty() || placement_name.is_empty() {
+            continue;
+        }
+        let Some(status) = &placement.status else {
+            continue;
+        };
+        if let Some(plan) = &status.plan {
+            if plan.coverage.bank.is_finite() {
+                placement_coverage.insert(
+                    (ns.clone(), placement_name.clone(), "bank".to_string()),
+                    plan.coverage.bank,
+                );
+            }
+            if plan.coverage.nvme.is_finite() {
+                placement_coverage.insert(
+                    (ns.clone(), placement_name.clone(), "nvme".to_string()),
+                    plan.coverage.nvme,
+                );
+            }
+            for (box_name, &share) in &plan.coverage.boxes {
+                if !box_name.is_empty() && share.is_finite() {
+                    placement_coverage.insert(
+                        (
+                            ns.clone(),
+                            placement_name.clone(),
+                            format!("box:{box_name}"),
+                        ),
+                        share,
+                    );
+                }
+            }
+            for (box_name, &down_share) in &plan.coverage.nvme_if_box_down {
+                if !box_name.is_empty() && down_share.is_finite() {
+                    placement_coverage.insert(
+                        (
+                            ns.clone(),
+                            placement_name.clone(),
+                            format!("nvme_if_box_down:{box_name}"),
+                        ),
+                        down_share,
+                    );
+                }
+            }
+        }
+        for (box_name, set_st) in &status.sets {
+            if !box_name.is_empty() {
+                placement_set_bytes.insert(
+                    (ns.clone(), placement_name.clone(), box_name.clone()),
+                    set_st.bytes,
+                );
+            }
+        }
+        for (box_name, served_st) in &status.served {
+            if !box_name.is_empty() {
+                placement_served_match.insert(
+                    (ns.clone(), placement_name.clone(), box_name.clone()),
+                    i64::from(served_st.matches_plan),
+                );
+            }
+        }
+    }
+
+    let mut node_memory: BTreeMap<(String, &'static str), u64> = BTreeMap::new();
+    let mut node_bandwidth: BTreeMap<(String, &'static str), f64> = BTreeMap::new();
+    let mut node_page_size: BTreeMap<String, u64> = BTreeMap::new();
+
+    for node in &inner.snapshot.nodes {
+        let node_name = node.name_any();
+        if node_name.is_empty() {
+            continue;
+        }
+        let Some(status) = &node.status else {
+            continue;
+        };
+        if let Some(mem) = &status.memory {
+            node_memory.insert((node_name.clone(), "system"), mem.system_bytes);
+            if let Some(vram) = mem.vram_bytes {
+                node_memory.insert((node_name.clone(), "vram"), vram);
+            }
+            if let Some(gtt) = mem.gtt_bytes {
+                node_memory.insert((node_name.clone(), "gtt"), gtt);
+            }
+            if let Some(ps) = mem.page_size {
+                node_page_size.insert(node_name.clone(), ps);
+            }
+        }
+        if let Some(bw) = &status.bandwidth {
+            if bw.gpu_gbps.is_finite() && bw.gpu_gbps > 0.0 {
+                node_bandwidth.insert((node_name.clone(), "gpu"), bw.gpu_gbps);
+            }
+            if bw.cpu_gbps.is_finite() && bw.cpu_gbps > 0.0 {
+                node_bandwidth.insert((node_name, "cpu"), bw.cpu_gbps);
+            }
+        }
+    }
+
+    let mut out = String::with_capacity(4096);
+
+    // 1. fwe_model_verified
+    write_metric_header(
+        &mut out,
+        "fwe_model_verified",
+        "gauge",
+        "Whether FweModel shards, store, and required snapshot passed verification on a node (1 = verified, 0 = unverified).",
+    );
+    for ((ns, model, node), val) in &model_verified {
+        write_i64_sample(
+            &mut out,
+            "fwe_model_verified",
+            &[("namespace", ns), ("model", model), ("node", node)],
+            *val,
+        );
+    }
+
+    // 2. fwe_model_verify_seconds
+    write_metric_header(
+        &mut out,
+        "fwe_model_verify_seconds",
+        "gauge",
+        "Duration in seconds of the most recent FweModel verification Job on a node.",
+    );
+    for ((ns, model, node), secs) in &inner.model_verify_seconds {
+        write_f64_sample(
+            &mut out,
+            "fwe_model_verify_seconds",
+            &[("namespace", ns), ("model", model), ("node", node)],
+            *secs,
+        );
+    }
+
+    // 3. fwe_model_file_age_seconds
+    write_metric_header(
+        &mut out,
+        "fwe_model_file_age_seconds",
+        "gauge",
+        "Age in seconds since the verified file modification timestamp (mtime) on a node.",
+    );
+    for ((ns, model, node, file), age) in &model_file_age {
+        write_i64_sample(
+            &mut out,
+            "fwe_model_file_age_seconds",
+            &[
+                ("namespace", ns),
+                ("model", model),
+                ("node", node),
+                ("file", file),
+            ],
+            *age,
+        );
+    }
+
+    // 4. fwe_serving_phase
+    write_metric_header(
+        &mut out,
+        "fwe_serving_phase",
+        "gauge",
+        "One-hot rollout state-machine phase (1 = active phase, 0 = inactive) for each FweServing backend.",
+    );
+    for ((ns, serving, backend, model, node, phase), val) in &serving_phase {
+        write_i64_sample(
+            &mut out,
+            "fwe_serving_phase",
+            &[
+                ("namespace", ns),
+                ("serving", serving),
+                ("backend", backend),
+                ("model", model),
+                ("node", node),
+                ("phase", phase),
+            ],
+            *val,
+        );
+    }
+
+    // 5. fwe_serving_canary_result
+    write_metric_header(
+        &mut out,
+        "fwe_serving_canary_result",
+        "gauge",
+        "Latest canary digest verdict for an FweServing backend (1 = pass, 0 = fail, -1 = not run).",
+    );
+    for ((ns, serving, backend), val) in &serving_canary_result {
+        write_i64_sample(
+            &mut out,
+            "fwe_serving_canary_result",
+            &[
+                ("namespace", ns),
+                ("serving", serving),
+                ("backend", backend),
+            ],
+            *val,
+        );
+    }
+
+    // 6. fwe_serving_canary_digests_checked
+    write_metric_header(
+        &mut out,
+        "fwe_serving_canary_digests_checked",
+        "gauge",
+        "Number of prompt digest chains verified against the gold table by the latest canary run.",
+    );
+    for ((ns, serving, backend), val) in &serving_canary_digests {
+        write_u64_sample(
+            &mut out,
+            "fwe_serving_canary_digests_checked",
+            &[
+                ("namespace", ns),
+                ("serving", serving),
+                ("backend", backend),
+            ],
+            *val,
+        );
+    }
+
+    // 7. fwe_serving_in_router
+    write_metric_header(
+        &mut out,
+        "fwe_serving_in_router",
+        "gauge",
+        "Whether an FweServing backend is currently registered in the router ConfigMap (1 = in router, 0 = absent).",
+    );
+    for ((ns, serving, backend), val) in &serving_in_router {
+        write_i64_sample(
+            &mut out,
+            "fwe_serving_in_router",
+            &[
+                ("namespace", ns),
+                ("serving", serving),
+                ("backend", backend),
+            ],
+            *val,
+        );
+    }
+
+    // 8. fwe_serving_soak_remaining_seconds
+    write_metric_header(
+        &mut out,
+        "fwe_serving_soak_remaining_seconds",
+        "gauge",
+        "Remaining spill-soak duration in seconds before an FweServing backend in Soaking is eligible for Serving.",
+    );
+    for ((ns, serving, backend), val) in &serving_soak_rem {
+        write_f64_sample(
+            &mut out,
+            "fwe_serving_soak_remaining_seconds",
+            &[
+                ("namespace", ns),
+                ("serving", serving),
+                ("backend", backend),
+            ],
+            *val,
+        );
+    }
+
+    // 9. fwe_placement_coverage
+    write_metric_header(
+        &mut out,
+        "fwe_placement_coverage",
+        "gauge",
+        "Planned routed-expert selection share across bank, remote boxes (box:<name>), nvme, and nvme_if_box_down:<name>.",
+    );
+    for ((ns, placement, target), share) in &placement_coverage {
+        write_f64_sample(
+            &mut out,
+            "fwe_placement_coverage",
+            &[
+                ("namespace", ns),
+                ("placement", placement),
+                ("target", target),
+            ],
+            *share,
+        );
+    }
+
+    // 10. fwe_placement_set_bytes
+    write_metric_header(
+        &mut out,
+        "fwe_placement_set_bytes",
+        "gauge",
+        "Total packed routed-expert record bytes assigned to each remote box in FweExpertPlacement.",
+    );
+    for ((ns, placement, box_name), bytes) in &placement_set_bytes {
+        write_u64_sample(
+            &mut out,
+            "fwe_placement_set_bytes",
+            &[
+                ("namespace", ns),
+                ("placement", placement),
+                ("box", box_name),
+            ],
+            *bytes,
+        );
+    }
+
+    // 11. fwe_placement_served_matches_plan
+    write_metric_header(
+        &mut out,
+        "fwe_placement_served_matches_plan",
+        "gauge",
+        "Whether a remote expert box's advertised set matches the planned FweExpertPlacement set (1 = match, 0 = mismatch).",
+    );
+    for ((ns, placement, box_name), val) in &placement_served_match {
+        write_i64_sample(
+            &mut out,
+            "fwe_placement_served_matches_plan",
+            &[
+                ("namespace", ns),
+                ("placement", placement),
+                ("box", box_name),
+            ],
+            *val,
+        );
+    }
+
+    // 12. fwe_node_memory_bytes
+    write_metric_header(
+        &mut out,
+        "fwe_node_memory_bytes",
+        "gauge",
+        "Probed node memory pool capacity in bytes by kind (system, vram, gtt).",
+    );
+    for ((node, kind), bytes) in &node_memory {
+        write_u64_sample(
+            &mut out,
+            "fwe_node_memory_bytes",
+            &[("node", node), ("kind", kind)],
+            *bytes,
+        );
+    }
+
+    // 13. fwe_node_bandwidth_gbps
+    write_metric_header(
+        &mut out,
+        "fwe_node_bandwidth_gbps",
+        "gauge",
+        "Measured node sustained streaming read bandwidth in GB/s by device (gpu, cpu).",
+    );
+    for ((node, device), gbps) in &node_bandwidth {
+        write_f64_sample(
+            &mut out,
+            "fwe_node_bandwidth_gbps",
+            &[("node", node), ("device", device)],
+            *gbps,
+        );
+    }
+
+    // 14. fwe_node_page_size_bytes
+    write_metric_header(
+        &mut out,
+        "fwe_node_page_size_bytes",
+        "gauge",
+        "Probed OS virtual memory page size in bytes on each FweNode.",
+    );
+    for (node, ps) in &node_page_size {
+        write_u64_sample(&mut out, "fwe_node_page_size_bytes", &[("node", node)], *ps);
+    }
+
+    // 15. fwe_reconcile_total
+    write_metric_header(
+        &mut out,
+        "fwe_reconcile_total",
+        "counter",
+        "Total controller reconciliation attempts partitioned by controller and result (ok, error).",
+    );
+    for kind in ControllerKind::ALL {
+        let stats = inner.controllers.get(&kind).cloned().unwrap_or_default();
+        write_u64_sample(
+            &mut out,
+            "fwe_reconcile_total",
+            &[("controller", kind.as_str()), ("result", "ok")],
+            stats.ok_total,
+        );
+        write_u64_sample(
+            &mut out,
+            "fwe_reconcile_total",
+            &[("controller", kind.as_str()), ("result", "error")],
+            stats.error_total,
+        );
+    }
+
+    // 16. fwe_reconcile_seconds
+    write_metric_header(
+        &mut out,
+        "fwe_reconcile_seconds",
+        "histogram",
+        "Controller reconciliation latency distribution in seconds.",
+    );
+    for kind in ControllerKind::ALL {
+        let stats = inner.controllers.get(&kind).cloned().unwrap_or_default();
+        let ctrl = kind.as_str();
+        for (bound, &count) in RECONCILE_DURATION_BUCKETS.iter().zip(&stats.bucket_counts) {
+            let le_str = bound.to_string();
+            write_u64_sample(
+                &mut out,
+                "fwe_reconcile_seconds_bucket",
+                &[("controller", ctrl), ("le", &le_str)],
+                count,
+            );
+        }
+        write_u64_sample(
+            &mut out,
+            "fwe_reconcile_seconds_bucket",
+            &[("controller", ctrl), ("le", "+Inf")],
+            stats.total_count,
+        );
+        write_f64_sample(
+            &mut out,
+            "fwe_reconcile_seconds_sum",
+            &[("controller", ctrl)],
+            stats.duration_sum_secs,
+        );
+        write_u64_sample(
+            &mut out,
+            "fwe_reconcile_seconds_count",
+            &[("controller", ctrl)],
+            stats.total_count,
+        );
+    }
+
+    // 17. fwe_reconcile_errors_total
+    write_metric_header(
+        &mut out,
+        "fwe_reconcile_errors_total",
+        "counter",
+        "Total failed controller reconciliation passes by controller.",
+    );
+    for kind in ControllerKind::ALL {
+        let stats = inner.controllers.get(&kind).cloned().unwrap_or_default();
+        write_u64_sample(
+            &mut out,
+            "fwe_reconcile_errors_total",
+            &[("controller", kind.as_str())],
+            stats.error_total,
+        );
+    }
+
+    out
+}
+
+#[derive(Debug)]
+struct HealthInner {
+    alive: bool,
+    unready_reason: Option<String>,
+}
+
+/// Thread-safe liveness (`/healthz`) and readiness (`/readyz`) state shared with [`ObservabilityServer`].
+#[derive(Debug)]
+pub struct ReadinessState {
+    inner: RwLock<HealthInner>,
+}
+
+impl Default for ReadinessState {
+    fn default() -> Self {
+        Self::unready("informer caches have not completed initial sync")
+    }
+}
+
+impl ReadinessState {
+    /// Constructs a [`ReadinessState`] initially alive and ready (`200 OK` on both `/healthz` and `/readyz`).
+    #[must_use]
+    pub fn ready() -> Self {
+        Self {
+            inner: RwLock::new(HealthInner {
+                alive: true,
+                unready_reason: None,
+            }),
+        }
+    }
+
+    /// Constructs a [`ReadinessState`] initially alive (`/healthz` `200 OK`) and unready (`/readyz` `503`).
+    #[must_use]
+    pub fn unready(reason: impl Into<String>) -> Self {
+        let raw = reason.into();
+        let clean = sanitize_reason(&raw, "operator is initializing");
+        Self {
+            inner: RwLock::new(HealthInner {
+                alive: true,
+                unready_reason: Some(clean),
+            }),
+        }
+    }
+
+    /// Marks the operator ready so `/readyz` answers `200 OK`.
+    pub fn set_ready(&self) {
+        let mut guard = self.inner.write().unwrap_or_else(PoisonError::into_inner);
+        guard.unready_reason = None;
+    }
+
+    /// Marks the operator unready with a specific diagnostic reason returned by `/readyz` (`503`).
+    pub fn set_unready(&self, reason: impl Into<String>) {
+        let raw = reason.into();
+        let clean = sanitize_reason(&raw, "operator marked not ready");
+        let mut guard = self.inner.write().unwrap_or_else(PoisonError::into_inner);
+        guard.unready_reason = Some(clean);
+    }
+
+    /// Updates the liveness flag reported by `/healthz` (`true` = `200 OK`, `false` = `503`).
+    pub fn set_alive(&self, alive: bool) {
+        let mut guard = self.inner.write().unwrap_or_else(PoisonError::into_inner);
+        guard.alive = alive;
+    }
+
+    /// Whether `/healthz` currently reports healthy (`true`).
+    #[must_use]
+    pub fn is_alive(&self) -> bool {
+        self.inner
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .alive
+    }
+
+    /// Whether `/readyz` currently reports ready (`true`).
+    #[must_use]
+    pub fn is_ready(&self) -> bool {
+        let guard = self.inner.read().unwrap_or_else(PoisonError::into_inner);
+        guard.alive && guard.unready_reason.is_none()
+    }
+}
+
+fn sanitize_reason(raw: &str, fallback: &str) -> String {
+    let single_line: String = raw
+        .chars()
+        .map(|c| if c == '\r' || c == '\n' { ' ' } else { c })
+        .collect();
+    let trimmed = single_line.trim();
+    if trimmed.is_empty() {
+        fallback.to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+/// Evaluated HTTP response produced by [`handle_observability_request`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AdminHttpResponse {
+    /// Numeric HTTP status code (`200`, `400`, `404`, `405`, `408`, `431`, `503`).
+    pub status_code: u16,
+    /// HTTP reason phrase (`"OK"`, `"Service Unavailable"`, etc.).
+    pub reason_phrase: &'static str,
+    /// Response `Content-Type` header value.
+    pub content_type: &'static str,
+    /// Optional `Allow` header value on `405 Method Not Allowed`.
+    pub allow: Option<&'static str>,
+    /// Full body payload (used for `Content-Length`; omitted on the wire when `head_only` is `true`).
+    pub body: String,
+    /// Whether the request method was `HEAD` (suppresses response body bytes while keeping headers).
+    pub head_only: bool,
+}
+
+impl AdminHttpResponse {
+    fn encode_wire(&self) -> Vec<u8> {
+        let mut head =
+            String::with_capacity(256 + if self.head_only { 0 } else { self.body.len() });
+        let _ = write!(
+            head,
+            "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n",
+            self.status_code,
+            self.reason_phrase,
+            self.content_type,
+            self.body.len()
+        );
+        if let Some(allow) = self.allow {
+            let _ = write!(head, "Allow: {allow}\r\n");
+        }
+        head.push_str("\r\n");
+        if !self.head_only {
+            head.push_str(&self.body);
+        }
+        head.into_bytes()
+    }
+}
+
+/// Evaluates an admin HTTP request (`GET` / `HEAD` for `/healthz`, `/readyz`, `/metrics`) deterministically.
+#[must_use]
+pub fn handle_observability_request(
+    method: &str,
+    target: &str,
+    metrics: &OperatorMetrics,
+    readiness: &ReadinessState,
+    now: Timestamp,
+) -> AdminHttpResponse {
+    let head_only = match method {
+        "GET" => false,
+        "HEAD" => true,
+        _ => {
+            return AdminHttpResponse {
+                status_code: 405,
+                reason_phrase: "Method Not Allowed",
+                content_type: PLAIN_TEXT_CONTENT_TYPE,
+                allow: Some("GET, HEAD"),
+                body: "method not allowed; use GET or HEAD\n".to_string(),
+                head_only: false,
+            };
+        }
+    };
+
+    let path = target.split_once('?').map_or(target, |(p, _)| p);
+    match path {
+        "/healthz" => {
+            if readiness.is_alive() {
+                AdminHttpResponse {
+                    status_code: 200,
+                    reason_phrase: "OK",
+                    content_type: PLAIN_TEXT_CONTENT_TYPE,
+                    allow: None,
+                    body: "ok\n".to_string(),
+                    head_only,
+                }
+            } else {
+                AdminHttpResponse {
+                    status_code: 503,
+                    reason_phrase: "Service Unavailable",
+                    content_type: PLAIN_TEXT_CONTENT_TYPE,
+                    allow: None,
+                    body: "not alive: operator shutting down\n".to_string(),
+                    head_only,
+                }
+            }
+        }
+        "/readyz" => {
+            let (alive, unready_reason) = {
+                let guard = readiness
+                    .inner
+                    .read()
+                    .unwrap_or_else(PoisonError::into_inner);
+                (guard.alive, guard.unready_reason.clone())
+            };
+            if !alive {
+                AdminHttpResponse {
+                    status_code: 503,
+                    reason_phrase: "Service Unavailable",
+                    content_type: PLAIN_TEXT_CONTENT_TYPE,
+                    allow: None,
+                    body: "not ready: operator shutting down\n".to_string(),
+                    head_only,
+                }
+            } else if let Some(reason) = unready_reason {
+                AdminHttpResponse {
+                    status_code: 503,
+                    reason_phrase: "Service Unavailable",
+                    content_type: PLAIN_TEXT_CONTENT_TYPE,
+                    allow: None,
+                    body: format!("not ready: {reason}\n"),
+                    head_only,
+                }
+            } else {
+                AdminHttpResponse {
+                    status_code: 200,
+                    reason_phrase: "OK",
+                    content_type: PLAIN_TEXT_CONTENT_TYPE,
+                    allow: None,
+                    body: "ready\n".to_string(),
+                    head_only,
+                }
+            }
+        }
+        "/metrics" => AdminHttpResponse {
+            status_code: 200,
+            reason_phrase: "OK",
+            content_type: METRICS_CONTENT_TYPE,
+            allow: None,
+            body: metrics.render_prometheus_at(now),
+            head_only,
+        },
+        _ => AdminHttpResponse {
+            status_code: 404,
+            reason_phrase: "Not Found",
+            content_type: PLAIN_TEXT_CONTENT_TYPE,
+            allow: None,
+            body: "not found; valid endpoints are /healthz, /readyz, /metrics\n".to_string(),
+            head_only,
+        },
+    }
+}
+
+/// Async TCP HTTP server exposing `/metrics`, `/healthz`, and `/readyz` on the operator admin port.
+#[derive(Debug)]
+pub struct ObservabilityServer {
+    listener: TcpListener,
+    local_addr: SocketAddr,
+    metrics: Arc<OperatorMetrics>,
+    readiness: Arc<ReadinessState>,
+}
+
+impl ObservabilityServer {
+    /// Binds the admin HTTP listener to `addr` (pass `127.0.0.1:0` in tests for an ephemeral port).
+    pub async fn bind(
+        addr: SocketAddr,
+        metrics: Arc<OperatorMetrics>,
+        readiness: Arc<ReadinessState>,
+    ) -> Result<Self, io::Error> {
+        let listener = TcpListener::bind(addr).await?;
+        let local_addr = listener.local_addr()?;
+        Ok(Self {
+            listener,
+            local_addr,
+            metrics,
+            readiness,
+        })
+    }
+
+    /// Bound local socket address (useful when bound to port `0`).
+    #[must_use]
+    pub const fn local_addr(&self) -> SocketAddr {
+        self.local_addr
+    }
+
+    /// Spawns the server loop onto the Tokio runtime until `shutdown` signals `true`.
+    #[must_use]
+    pub fn spawn(self, shutdown: watch::Receiver<bool>) -> JoinHandle<Result<(), io::Error>> {
+        tokio::spawn(self.serve_until(shutdown))
+    }
+
+    /// Serves `/metrics`, `/healthz`, and `/readyz` until `shutdown` becomes `true` (or its sender drops).
+    pub async fn serve_until(self, mut shutdown: watch::Receiver<bool>) -> Result<(), io::Error> {
+        if *shutdown.borrow() {
+            return Ok(());
+        }
+        let sem = Arc::new(Semaphore::new(MAX_CONCURRENT_ADMIN_CONNS));
+        loop {
+            tokio::select! {
+                changed = shutdown.changed() => {
+                    if changed.is_err() || *shutdown.borrow() {
+                        return Ok(());
+                    }
+                }
+                accepted = self.listener.accept() => {
+                    let (stream, _peer) = accepted?;
+                    let Ok(permit) = Arc::clone(&sem).try_acquire_owned() else {
+                        drop(stream);
+                        continue;
+                    };
+                    let metrics = Arc::clone(&self.metrics);
+                    let readiness = Arc::clone(&self.readiness);
+                    tokio::spawn(async move {
+                        let _permit = permit;
+                        let _ = serve_one_connection(stream, &metrics, &readiness).await;
+                    });
+                }
+            }
+        }
+    }
+}
+
+enum HeaderReadOutcome {
+    Complete(usize),
+    TooLarge,
+    EofBeforeEnd(usize),
+    Timeout,
+}
+
+async fn read_http_header_bytes(
+    stream: &mut TcpStream,
+    buf: &mut Vec<u8>,
+) -> Result<HeaderReadOutcome, io::Error> {
+    let read_fut = async {
+        let mut scratch = [0_u8; 1024];
+        loop {
+            if let Some(pos) = find_header_terminator(buf) {
+                return Ok(HeaderReadOutcome::Complete(pos));
+            }
+            if buf.len() >= MAX_HTTP_HEADER_BYTES {
+                return Ok(HeaderReadOutcome::TooLarge);
+            }
+            let max_chunk = (MAX_HTTP_HEADER_BYTES - buf.len()).min(scratch.len());
+            let n = stream.read(&mut scratch[..max_chunk]).await?;
+            if n == 0 {
+                return Ok(HeaderReadOutcome::EofBeforeEnd(buf.len()));
+            }
+            buf.extend_from_slice(&scratch[..n]);
+        }
+    };
+    match tokio::time::timeout(ADMIN_READ_TIMEOUT, read_fut).await {
+        Ok(res) => res,
+        Err(_) => Ok(HeaderReadOutcome::Timeout),
+    }
+}
+
+fn find_header_terminator(buf: &[u8]) -> Option<usize> {
+    buf.windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .map(|idx| idx + 4)
+        .or_else(|| buf.windows(2).position(|w| w == b"\n\n").map(|idx| idx + 2))
+}
+
+fn parse_request_line(header_bytes: &[u8]) -> Option<(&str, &str)> {
+    let header_str = std::str::from_utf8(header_bytes).ok()?;
+    let first_line = header_str.lines().next()?.trim_end_matches('\r');
+    let mut parts = first_line.split_ascii_whitespace();
+    let method = parts.next()?;
+    let target = parts.next()?;
+    let version = parts.next()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    if !(version == "HTTP/1.1" || version == "HTTP/1.0") {
+        return None;
+    }
+    if !target.starts_with('/') {
+        return None;
+    }
+    Some((method, target))
+}
+
+async fn serve_one_connection(
+    mut stream: TcpStream,
+    metrics: &OperatorMetrics,
+    readiness: &ReadinessState,
+) -> Result<(), io::Error> {
+    let mut buf = Vec::with_capacity(512);
+    let response = match read_http_header_bytes(&mut stream, &mut buf).await? {
+        HeaderReadOutcome::Complete(end_idx) => match parse_request_line(&buf[..end_idx]) {
+            Some((method, target)) => {
+                handle_observability_request(method, target, metrics, readiness, Timestamp::now())
+            }
+            None => AdminHttpResponse {
+                status_code: 400,
+                reason_phrase: "Bad Request",
+                content_type: PLAIN_TEXT_CONTENT_TYPE,
+                allow: None,
+                body: "malformed HTTP request line\n".to_string(),
+                head_only: false,
+            },
+        },
+        HeaderReadOutcome::TooLarge => AdminHttpResponse {
+            status_code: 431,
+            reason_phrase: "Request Header Fields Too Large",
+            content_type: PLAIN_TEXT_CONTENT_TYPE,
+            allow: None,
+            body: "request headers exceed 8192 bytes\n".to_string(),
+            head_only: false,
+        },
+        HeaderReadOutcome::Timeout => AdminHttpResponse {
+            status_code: 408,
+            reason_phrase: "Request Timeout",
+            content_type: PLAIN_TEXT_CONTENT_TYPE,
+            allow: None,
+            body: "timed out reading HTTP request headers\n".to_string(),
+            head_only: false,
+        },
+        HeaderReadOutcome::EofBeforeEnd(0) => return Ok(()),
+        HeaderReadOutcome::EofBeforeEnd(_) => AdminHttpResponse {
+            status_code: 400,
+            reason_phrase: "Bad Request",
+            content_type: PLAIN_TEXT_CONTENT_TYPE,
+            allow: None,
+            body: "incomplete HTTP request headers\n".to_string(),
+            head_only: false,
+        },
+    };
+
+    let wire = response.encode_wire();
+    stream.write_all(&wire).await?;
+    stream.shutdown().await?;
+    Ok(())
+}
+
+/// Configuration parameters for rendering a Prometheus Operator `ServiceMonitor` manifest.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ServiceMonitorConfig {
+    /// Metadata `name` of the `ServiceMonitor` (default `"fwe-operator"`).
+    pub name: String,
+    /// Metadata `namespace` of the `ServiceMonitor` (default `"fwe-system"`).
+    pub namespace: String,
+    /// Extra metadata labels added to the `ServiceMonitor` (for Prometheus Operator `serviceMonitorSelector`).
+    pub extra_labels: BTreeMap<String, String>,
+    /// Label selector matching the `fwe-operator` admin `Service`.
+    pub selector_labels: BTreeMap<String, String>,
+    /// Named `Service` port exposing `/metrics` (default `"admin"`).
+    pub port_name: String,
+    /// HTTP metrics scrape path (default `"/metrics"`).
+    pub path: String,
+    /// Prometheus scrape interval duration string (default `"30s"`).
+    pub interval: String,
+    /// Prometheus scrape timeout duration string (default `"10s"`, must be `<= interval`).
+    pub scrape_timeout: String,
+}
+
+impl Default for ServiceMonitorConfig {
+    fn default() -> Self {
+        let mut selector_labels = BTreeMap::new();
+        selector_labels.insert(
+            "app.kubernetes.io/name".to_string(),
+            "fwe-operator".to_string(),
+        );
+        selector_labels.insert(
+            "app.kubernetes.io/component".to_string(),
+            "controller".to_string(),
+        );
+        Self {
+            name: "fwe-operator".to_string(),
+            namespace: DEFAULT_OPERATOR_NAMESPACE.to_string(),
+            extra_labels: BTreeMap::new(),
+            selector_labels,
+            port_name: DEFAULT_ADMIN_PORT_NAME.to_string(),
+            path: "/metrics".to_string(),
+            interval: DEFAULT_SCRAPE_INTERVAL.to_string(),
+            scrape_timeout: DEFAULT_SCRAPE_TIMEOUT.to_string(),
+        }
+    }
+}
+
+/// Typed `monitoring.coreos.com/v1` `ServiceMonitor` manifest rendered by [`build_service_monitor`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ServiceMonitorManifest {
+    /// `"monitoring.coreos.com/v1"`.
+    pub api_version: String,
+    /// `"ServiceMonitor"`.
+    pub kind: String,
+    /// Kubernetes object metadata (`name`, `namespace`, `labels`).
+    pub metadata: ServiceMonitorMetadata,
+    /// Prometheus Operator `ServiceMonitorSpec`.
+    pub spec: ServiceMonitorSpec,
+}
+
+/// Object metadata on [`ServiceMonitorManifest`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ServiceMonitorMetadata {
+    /// `ServiceMonitor` resource name.
+    pub name: String,
+    /// `ServiceMonitor` resource namespace.
+    pub namespace: String,
+    /// Ordered metadata labels.
+    pub labels: BTreeMap<String, String>,
+}
+
+/// Specification block on [`ServiceMonitorManifest`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ServiceMonitorSpec {
+    /// Label selector matching the `fwe-operator` admin `Service`.
+    pub selector: ServiceMonitorLabelSelector,
+    /// Namespace selector restricting discovery to the operator's namespace.
+    pub namespace_selector: ServiceMonitorNamespaceSelector,
+    /// Scrape endpoint definitions.
+    pub endpoints: Vec<ServiceMonitorEndpoint>,
+}
+
+/// `matchLabels` selector on [`ServiceMonitorSpec`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ServiceMonitorLabelSelector {
+    /// Exact label key/value pairs matched against `Service` metadata labels.
+    pub match_labels: BTreeMap<String, String>,
+}
+
+/// `matchNames` namespace selector on [`ServiceMonitorSpec`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ServiceMonitorNamespaceSelector {
+    /// Explicit list of namespaces in which matching `Service` objects are scraped.
+    pub match_names: Vec<String>,
+}
+
+/// Single HTTP metrics endpoint entry on [`ServiceMonitorSpec`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ServiceMonitorEndpoint {
+    /// Named port on the target `Service`.
+    pub port: String,
+    /// HTTP request path (`"/metrics"`).
+    pub path: String,
+    /// Scrape interval (`"30s"`).
+    pub interval: String,
+    /// Per-scrape timeout (`"10s"`).
+    pub scrape_timeout: String,
+    /// Preserve target labels (`node`, `model`, `namespace`, `serving`, `placement`) emitted by `fwe-operator`.
+    pub honor_labels: bool,
+}
+
+fn is_dns1123_label(s: &str, max_len: usize) -> bool {
+    if s.is_empty() || s.len() > max_len {
+        return false;
+    }
+    let bytes = s.as_bytes();
+    let first_last_ok = bytes[0].is_ascii_lowercase() || bytes[0].is_ascii_digit();
+    let end_ok =
+        bytes[bytes.len() - 1].is_ascii_lowercase() || bytes[bytes.len() - 1].is_ascii_digit();
+    first_last_ok
+        && end_ok
+        && bytes
+            .iter()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-')
+}
+
+fn is_dns1123_subdomain(s: &str) -> bool {
+    !s.is_empty() && s.len() <= 253 && s.split('.').all(|part| is_dns1123_label(part, 63))
+}
+
+fn is_valid_k8s_label_name(name: &str) -> bool {
+    if name.is_empty() || name.len() > 63 {
+        return false;
+    }
+    let bytes = name.as_bytes();
+    let first_ok = bytes[0].is_ascii_alphanumeric();
+    let last_ok = bytes[bytes.len() - 1].is_ascii_alphanumeric();
+    first_ok
+        && last_ok
+        && bytes
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(*b, b'-' | b'_' | b'.'))
+}
+
+fn is_valid_k8s_label_key(key: &str) -> bool {
+    match key.split_once('/') {
+        Some((prefix, name)) => is_dns1123_subdomain(prefix) && is_valid_k8s_label_name(name),
+        None => is_valid_k8s_label_name(key),
+    }
+}
+
+fn is_valid_k8s_label_value(val: &str) -> bool {
+    val.is_empty() || is_valid_k8s_label_name(val)
+}
+
+/// Parses a single-unit Prometheus duration token (`<positive_u64><ms|s|m|h|d|w|y>`) into milliseconds.
+fn parse_prom_duration_ms(raw: &str) -> Option<u64> {
+    if raw.is_empty() {
+        return None;
+    }
+    let split_at = raw
+        .find(|c: char| !c.is_ascii_digit())
+        .filter(|&idx| idx > 0)?;
+    let (digits, unit) = raw.split_at(split_at);
+    let num: u64 = digits.parse().ok()?;
+    if num == 0 {
+        return None;
+    }
+    let mult_ms: u64 = match unit {
+        "ms" => 1,
+        "s" => 1_000,
+        "m" => 60_000,
+        "h" => 3_600_000,
+        "d" => 86_400_000,
+        "w" => 604_800_000,
+        "y" => 31_536_000_000,
+        _ => return None,
+    };
+    num.checked_mul(mult_ms)
+}
+
+/// Validates `cfg` and constructs a [`ServiceMonitorManifest`] targeting `fwe-operator`'s `/metrics` endpoint.
+pub fn build_service_monitor(
+    cfg: &ServiceMonitorConfig,
+) -> Result<ServiceMonitorManifest, ObservabilityError> {
+    if !is_dns1123_subdomain(&cfg.name) {
+        return Err(ObservabilityError::InvalidServiceMonitor(format!(
+            "name `{}` must be a valid DNS-1123 subdomain",
+            cfg.name
+        )));
+    }
+    if !is_dns1123_label(&cfg.namespace, 63) {
+        return Err(ObservabilityError::InvalidServiceMonitor(format!(
+            "namespace `{}` must be a valid DNS-1123 label",
+            cfg.namespace
+        )));
+    }
+    if !is_dns1123_label(&cfg.port_name, 15) {
+        return Err(ObservabilityError::InvalidServiceMonitor(format!(
+            "port_name `{}` must be a valid IANA port name (1..=15 lowercase alphanumeric or '-')",
+            cfg.port_name
+        )));
+    }
+    if !cfg.path.starts_with('/') || cfg.path.chars().any(char::is_whitespace) {
+        return Err(ObservabilityError::InvalidServiceMonitor(format!(
+            "path `{}` must start with '/' and contain no whitespace",
+            cfg.path
+        )));
+    }
+    let interval_ms = parse_prom_duration_ms(&cfg.interval).ok_or_else(|| {
+        ObservabilityError::InvalidServiceMonitor(format!(
+            "invalid Prometheus interval duration `{}`",
+            cfg.interval
+        ))
+    })?;
+    let timeout_ms = parse_prom_duration_ms(&cfg.scrape_timeout).ok_or_else(|| {
+        ObservabilityError::InvalidServiceMonitor(format!(
+            "invalid Prometheus scrape_timeout duration `{}`",
+            cfg.scrape_timeout
+        ))
+    })?;
+    if timeout_ms > interval_ms {
+        return Err(ObservabilityError::InvalidServiceMonitor(format!(
+            "scrape_timeout `{}` exceeds interval `{}`",
+            cfg.scrape_timeout, cfg.interval
+        )));
+    }
+    if cfg.selector_labels.is_empty() {
+        return Err(ObservabilityError::InvalidServiceMonitor(
+            "selector_labels cannot be empty".to_string(),
+        ));
+    }
+    for (k, v) in cfg.selector_labels.iter().chain(cfg.extra_labels.iter()) {
+        if !is_valid_k8s_label_key(k) || !is_valid_k8s_label_value(v) {
+            return Err(ObservabilityError::InvalidServiceMonitor(format!(
+                "invalid Kubernetes label `{k}={v}`"
+            )));
+        }
+    }
+
+    let mut labels = cfg.selector_labels.clone();
+    for (k, v) in &cfg.extra_labels {
+        labels.insert(k.clone(), v.clone());
+    }
+
+    Ok(ServiceMonitorManifest {
+        api_version: "monitoring.coreos.com/v1".to_string(),
+        kind: "ServiceMonitor".to_string(),
+        metadata: ServiceMonitorMetadata {
+            name: cfg.name.clone(),
+            namespace: cfg.namespace.clone(),
+            labels,
+        },
+        spec: ServiceMonitorSpec {
+            selector: ServiceMonitorLabelSelector {
+                match_labels: cfg.selector_labels.clone(),
+            },
+            namespace_selector: ServiceMonitorNamespaceSelector {
+                match_names: vec![cfg.namespace.clone()],
+            },
+            endpoints: vec![ServiceMonitorEndpoint {
+                port: cfg.port_name.clone(),
+                path: cfg.path.clone(),
+                interval: cfg.interval.clone(),
+                scrape_timeout: cfg.scrape_timeout.clone(),
+                honor_labels: true,
+            }],
+        },
+    })
+}
+
+/// Validates `cfg` and renders the `ServiceMonitor` manifest as deterministic YAML.
+pub fn render_service_monitor_yaml(
+    cfg: &ServiceMonitorConfig,
+) -> Result<String, ObservabilityError> {
+    let manifest = build_service_monitor(cfg)?;
+    let mut yaml = serde_saphyr::to_string(&manifest)?;
+    if !yaml.ends_with('\n') {
+        yaml.push('\n');
+    }
+    Ok(yaml)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use fwe_operator_api::{
+        BackendRolloutState, CanaryResult, ComputeKind, ComputeSpec, FweExpertPlacement,
+        FweExpertPlacementSpec, FweExpertPlacementStatus, FweModel, FweModelSpec, FweModelStatus,
+        FweNode, FweNodeSpec, FweNodeStatus, FweServing, FweServingSpec, FweServingStatus,
+        GpuDriver, GpuVendor, ModelFamily, ModelFileMemo, ModelFileSpec, ModelNodeRootSpec,
+        ModelNodeVerificationStatus, ModelSnapshotStatus, NodeArch, NodeBandwidthInfo,
+        NodeMemoryInfo, PlacementBankSpec, PlacementBoxSetStatus, PlacementBoxSpec,
+        PlacementConfigMapRef, PlacementCoverageStatus, PlacementPlanStatus, PlacementRank,
+        PlacementRoutingSpec, PlacementServedBoxStatus, ServingBackendSpec, ServingBackendStatus,
+        ServingCanarySpec, ServingCanaryStatus, ServingPhase, ServingResourcesSpec,
+        ServingSlotsSpec,
+    };
+    use jiff::Timestamp;
+    use k8s_openapi::api::batch::v1::{Job, JobStatus};
+    use k8s_openapi::apimachinery::pkg::apis::meta::v1::{ObjectMeta, Time};
+    use serde::Deserialize;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpStream;
+    use tokio::sync::watch;
+
+    use super::{
+        ALL_OPERATOR_METRIC_NAMES, ClusterMetricsSnapshot, ControllerKind, METRICS_CONTENT_TYPE,
+        ObservabilityServer, OperatorMetrics, ReadinessState, ServiceMonitorConfig,
+        ServiceMonitorManifest, build_service_monitor, handle_observability_request,
+        render_service_monitor_yaml,
+    };
+
+    const GOLDEN_SERVICEMONITOR_YAML: &str =
+        include_str!("../../../deploy/monitoring/servicemonitor.yaml");
+    const ALERT_RULES_YAML: &str = include_str!("../../../deploy/monitoring/alert-rules.yaml");
+
+    fn sample_snapshot() -> ClusterMetricsSnapshot {
+        let model = FweModel {
+            metadata: ObjectMeta {
+                name: Some("model-q4".to_string()),
+                namespace: Some("inference".to_string()),
+                ..ObjectMeta::default()
+            },
+            spec: FweModelSpec {
+                family: ModelFamily::Glm5,
+                quant: "UD-Q4_K_XL".to_string(),
+                files: vec![ModelFileSpec {
+                    path: "model-00001.gguf".to_string(),
+                    sha256: "a".repeat(64),
+                }],
+                store: None,
+                snapshot: None,
+                roots: vec![
+                    ModelNodeRootSpec {
+                        node: "node-a".to_string(),
+                        host_path: "/var/lib/fwe/models/q4".to_string(),
+                        store_host_path: None,
+                        snapshot_host_path: None,
+                    },
+                    ModelNodeRootSpec {
+                        node: "node-b".to_string(),
+                        host_path: "/var/lib/fwe/models/q4".to_string(),
+                        store_host_path: None,
+                        snapshot_host_path: None,
+                    },
+                ],
+            },
+            status: Some(FweModelStatus {
+                nodes: vec![ModelNodeVerificationStatus {
+                    node: "node-a".to_string(),
+                    verified: true,
+                    files: vec![ModelFileMemo {
+                        path: "model-00001.gguf".to_string(),
+                        sha256: "a".repeat(64),
+                        size_bytes: 10_737_418_240,
+                        mtime_unix: 1_797_634_800,
+                    }],
+                    snapshot: Some(ModelSnapshotStatus {
+                        path: "experts-q4.k3sn".to_string(),
+                        present: true,
+                        sha256: Some("b".repeat(64)),
+                        size_bytes: Some(1_048_576),
+                        mtime_unix: Some(1_797_636_600),
+                    }),
+                    ..ModelNodeVerificationStatus::default()
+                }],
+                ..FweModelStatus::default()
+            }),
+        };
+
+        let serving = FweServing {
+            metadata: ObjectMeta {
+                name: Some("primary-serving".to_string()),
+                namespace: Some("inference".to_string()),
+                ..ObjectMeta::default()
+            },
+            spec: FweServingSpec {
+                phase: ServingPhase::Canary,
+                auto_promote: true,
+                router: None,
+                clients: None,
+                backends: vec![ServingBackendSpec {
+                    name: "backend-a".to_string(),
+                    node: "node-a".to_string(),
+                    model: "model-q4".to_string(),
+                    mmproj: None,
+                    alias: None,
+                    image: "ghcr.io/xerootg/fwe-engine@sha256:1111111111111111111111111111111111111111111111111111111111111111".to_string(),
+                    compute: ComputeSpec {
+                        kind: ComputeKind::Hip,
+                        arch: Some("gfx1151".to_string()),
+                    },
+                    threads: Some(16),
+                    slots: ServingSlotsSpec {
+                        count: 4,
+                        ctx_per_slot: Some(32_768),
+                        per_slot_ctx: Vec::new(),
+                        reserve: 1,
+                    },
+                    bank: None,
+                    prompt_cache_ram_mib: None,
+                    prompt_cache_disk: None,
+                    expert_placement: Some("experts-plan".to_string()),
+                    remote_tier: None,
+                    resources: ServingResourcesSpec {
+                        cpu: "12".to_string(),
+                        memory: "48Gi".to_string(),
+                        gpu: None,
+                    },
+                    runtime_class_name: None,
+                    tolerations: None,
+                    pod_labels: BTreeMap::new(),
+                    termination_grace_period_seconds: 300,
+                    canary: ServingCanarySpec {
+                        order_id: "ieee-lane32@v1".to_string(),
+                        golds: "golds-ieee".to_string(),
+                        soak_hours: 24,
+                    },
+                }],
+            },
+            status: Some(FweServingStatus {
+                observed_generation: Some(1),
+                backends: vec![ServingBackendStatus {
+                    name: "backend-a".to_string(),
+                    deployment: "fwe-serving-primary-serving-backend-a".to_string(),
+                    state: BackendRolloutState::Soaking,
+                    ready: true,
+                    canary: Some(ServingCanaryStatus {
+                        result: CanaryResult::Pass,
+                        order_id: Some("ieee-lane32@v1".to_string()),
+                        digests_checked: 32,
+                        at: Some("2026-12-19T00:00:00Z".to_string()),
+                        report: None,
+                    }),
+                    soak_started_at: Some("2026-12-18T22:00:00Z".to_string()),
+                    in_router: true,
+                }],
+                conditions: Vec::new(),
+            }),
+        };
+
+        let mut boxes_cov = BTreeMap::new();
+        boxes_cov.insert("box-a".to_string(), 0.35);
+        let mut down_cov = BTreeMap::new();
+        down_cov.insert("box-a".to_string(), 0.45);
+        let mut sets = BTreeMap::new();
+        sets.insert(
+            "box-a".to_string(),
+            PlacementBoxSetStatus {
+                config_map: "fwe-placement-experts-plan-box-a-set".to_string(),
+                records: 512,
+                bytes: 536_870_912,
+                sha256: "c".repeat(64),
+            },
+        );
+        let mut served = BTreeMap::new();
+        served.insert(
+            "box-a".to_string(),
+            PlacementServedBoxStatus {
+                matches_plan: true,
+                advertised_at: Some("2026-12-19T00:00:00Z".to_string()),
+                advertised_records: Some(512),
+                missing_records: None,
+                extra_records: None,
+                message: None,
+            },
+        );
+
+        let placement = FweExpertPlacement {
+            metadata: ObjectMeta {
+                name: Some("experts-plan".to_string()),
+                namespace: Some("inference".to_string()),
+                ..ObjectMeta::default()
+            },
+            spec: FweExpertPlacementSpec {
+                model: "model-q4".to_string(),
+                layers: Vec::new(),
+                routing: PlacementRoutingSpec {
+                    csv: PlacementConfigMapRef {
+                        config_map: "routing-trace".to_string(),
+                        key: None,
+                    },
+                    rank: PlacementRank::Decode,
+                },
+                bank: PlacementBankSpec {
+                    mib: Some(32_768.0),
+                    ..PlacementBankSpec::default()
+                },
+                boxes: vec![PlacementBoxSpec {
+                    name: "box-a".to_string(),
+                    node: Some("node-b".to_string()),
+                    budget_gib: Some(16.0),
+                    budget_mib: None,
+                    budget_bytes: None,
+                    compute: None,
+                    combos: None,
+                    advertised_set: None,
+                }],
+            },
+            status: Some(FweExpertPlacementStatus {
+                observed_generation: Some(1),
+                plan: Some(PlacementPlanStatus {
+                    bank_slots: Vec::new(),
+                    coverage: PlacementCoverageStatus {
+                        bank: 0.55,
+                        boxes: boxes_cov,
+                        nvme: 0.10,
+                        nvme_if_box_down: down_cov,
+                    },
+                }),
+                sets,
+                served,
+                conditions: Vec::new(),
+            }),
+        };
+
+        let node = FweNode {
+            metadata: ObjectMeta {
+                name: Some("node-a".to_string()),
+                ..ObjectMeta::default()
+            },
+            spec: FweNodeSpec::default(),
+            status: Some(FweNodeStatus {
+                arch: Some(NodeArch::Amd64),
+                vendor: Some(GpuVendor::Amd),
+                driver: Some(GpuDriver::Amdgpu),
+                memory: Some(NodeMemoryInfo {
+                    system_bytes: 137_438_953_472,
+                    vram_bytes: Some(51_539_607_552),
+                    gtt_bytes: Some(85_899_345_920),
+                    page_size: Some(4096),
+                }),
+                bandwidth: Some(NodeBandwidthInfo {
+                    gpu_gbps: 241.5,
+                    cpu_gbps: 118.2,
+                    measured_at: Some("2026-12-19T00:00:00Z".to_string()),
+                }),
+                ..FweNodeStatus::default()
+            }),
+        };
+
+        ClusterMetricsSnapshot {
+            models: vec![model],
+            servings: vec![serving],
+            placements: vec![placement],
+            nodes: vec![node],
+        }
+    }
+
+    #[test]
+    fn metrics_exposition_emits_every_registered_metric_name_and_expected_values()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let now: Timestamp = "2026-12-19T00:00:00Z".parse()?;
+        let metrics = OperatorMetrics::new();
+        metrics.set_snapshot(sample_snapshot());
+
+        let verify_job = Job {
+            status: Some(JobStatus {
+                start_time: Some(Time("2026-12-18T23:58:00Z".parse()?)),
+                completion_time: Some(Time("2026-12-18T23:59:12Z".parse()?)),
+                ..JobStatus::default()
+            }),
+            ..Job::default()
+        };
+        assert_eq!(
+            metrics.observe_verify_job_duration("inference", "model-q4", "node-a", &verify_job),
+            Some(72.0)
+        );
+        metrics.observe_reconcile(ControllerKind::FweModel, Duration::from_millis(40), true);
+        metrics.observe_reconcile_result::<(), &str>(
+            ControllerKind::FweServing,
+            Duration::from_millis(320),
+            &Err("canary mismatch"),
+        );
+
+        let body = metrics.render_prometheus_at(now);
+
+        for metric_name in ALL_OPERATOR_METRIC_NAMES {
+            assert!(
+                body.contains(&format!("# HELP {metric_name} ")),
+                "missing # HELP header for `{metric_name}`"
+            );
+            assert!(
+                body.contains(&format!("# TYPE {metric_name} ")),
+                "missing # TYPE header for `{metric_name}`"
+            );
+        }
+
+        for expected_line in [
+            r#"fwe_model_verified{namespace="inference",model="model-q4",node="node-a"} 1"#,
+            r#"fwe_model_verified{namespace="inference",model="model-q4",node="node-b"} 0"#,
+            r#"fwe_model_verify_seconds{namespace="inference",model="model-q4",node="node-a"} 72"#,
+            r#"fwe_model_file_age_seconds{namespace="inference",model="model-q4",node="node-a",file="model-00001.gguf"} 3600"#,
+            r#"fwe_model_file_age_seconds{namespace="inference",model="model-q4",node="node-a",file="experts-q4.k3sn"} 1800"#,
+            r#"fwe_serving_phase{namespace="inference",serving="primary-serving",backend="backend-a",model="model-q4",node="node-a",phase="Soaking"} 1"#,
+            r#"fwe_serving_phase{namespace="inference",serving="primary-serving",backend="backend-a",model="model-q4",node="node-a",phase="Serving"} 0"#,
+            r#"fwe_serving_canary_result{namespace="inference",serving="primary-serving",backend="backend-a"} 1"#,
+            r#"fwe_serving_canary_digests_checked{namespace="inference",serving="primary-serving",backend="backend-a"} 32"#,
+            r#"fwe_serving_in_router{namespace="inference",serving="primary-serving",backend="backend-a"} 1"#,
+            r#"fwe_serving_soak_remaining_seconds{namespace="inference",serving="primary-serving",backend="backend-a"} 79200"#,
+            r#"fwe_placement_coverage{namespace="inference",placement="experts-plan",target="bank"} 0.55"#,
+            r#"fwe_placement_coverage{namespace="inference",placement="experts-plan",target="box:box-a"} 0.35"#,
+            r#"fwe_placement_coverage{namespace="inference",placement="experts-plan",target="nvme"} 0.1"#,
+            r#"fwe_placement_coverage{namespace="inference",placement="experts-plan",target="nvme_if_box_down:box-a"} 0.45"#,
+            r#"fwe_placement_set_bytes{namespace="inference",placement="experts-plan",box="box-a"} 536870912"#,
+            r#"fwe_placement_served_matches_plan{namespace="inference",placement="experts-plan",box="box-a"} 1"#,
+            r#"fwe_node_memory_bytes{node="node-a",kind="system"} 137438953472"#,
+            r#"fwe_node_memory_bytes{node="node-a",kind="vram"} 51539607552"#,
+            r#"fwe_node_memory_bytes{node="node-a",kind="gtt"} 85899345920"#,
+            r#"fwe_node_bandwidth_gbps{node="node-a",device="gpu"} 241.5"#,
+            r#"fwe_node_bandwidth_gbps{node="node-a",device="cpu"} 118.2"#,
+            r#"fwe_node_page_size_bytes{node="node-a"} 4096"#,
+            r#"fwe_reconcile_total{controller="fwemodel",result="ok"} 1"#,
+            r#"fwe_reconcile_total{controller="fweserving",result="error"} 1"#,
+            r#"fwe_reconcile_seconds_bucket{controller="fwemodel",le="0.05"} 1"#,
+            r#"fwe_reconcile_seconds_bucket{controller="fweserving",le="+Inf"} 1"#,
+            r#"fwe_reconcile_seconds_count{controller="fwemodel"} 1"#,
+            r#"fwe_reconcile_errors_total{controller="fweserving"} 1"#,
+        ] {
+            assert!(
+                body.lines().any(|line| line == expected_line),
+                "expected exact metric sample `{expected_line}` in:\n{body}"
+            );
+        }
+
+        // Verify label escaping and pruning of deleted FweModel verify durations.
+        metrics.record_model_verify_seconds("inference", "temp\"model\n\\x", "node-a", 12.5);
+        let escaped_body = metrics.render_prometheus_at(now);
+        assert!(escaped_body.contains(r#"model="temp\"model\n\\x""#));
+        metrics.set_snapshot(ClusterMetricsSnapshot::default());
+        let cleared_body = metrics.render_prometheus_at(now);
+        assert!(!cleared_body.contains("temp\\\"model"));
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn admin_http_server_serves_healthz_readyz_metrics_and_method_guards()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let metrics = Arc::new(OperatorMetrics::new());
+        metrics.set_snapshot(sample_snapshot());
+        let readiness = Arc::new(ReadinessState::unready("waiting for CRD discovery"));
+
+        let bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+        let server =
+            ObservabilityServer::bind(bind_addr, Arc::clone(&metrics), Arc::clone(&readiness))
+                .await?;
+        let addr = server.local_addr();
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let handle = server.spawn(shutdown_rx);
+
+        async fn send_raw(addr: SocketAddr, req: &[u8]) -> Result<String, std::io::Error> {
+            let mut stream = TcpStream::connect(addr).await?;
+            stream.write_all(req).await?;
+            let mut resp = Vec::new();
+            stream.read_to_end(&mut resp).await?;
+            Ok(String::from_utf8_lossy(&resp).into_owned())
+        }
+
+        // /healthz returns 200 OK while /readyz returns 503 with specific reason before ready.
+        let health_resp =
+            send_raw(addr, b"GET /healthz HTTP/1.1\r\nHost: localhost\r\n\r\n").await?;
+        assert!(health_resp.starts_with("HTTP/1.1 200 OK\r\n"));
+        assert!(health_resp.ends_with("\r\nok\n"));
+
+        let unready_resp = send_raw(
+            addr,
+            b"GET /readyz?verbose=1 HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        )
+        .await?;
+        assert!(unready_resp.starts_with("HTTP/1.1 503 Service Unavailable\r\n"));
+        assert!(unready_resp.ends_with("not ready: waiting for CRD discovery\n"));
+
+        // Flip readiness to ready -> /readyz returns 200 OK, HEAD omits body bytes.
+        readiness.set_ready();
+        let ready_resp = send_raw(addr, b"GET /readyz HTTP/1.1\r\nHost: localhost\r\n\r\n").await?;
+        assert!(ready_resp.starts_with("HTTP/1.1 200 OK\r\n"));
+        assert!(ready_resp.ends_with("\r\nready\n"));
+
+        let head_resp = send_raw(addr, b"HEAD /readyz HTTP/1.1\r\nHost: localhost\r\n\r\n").await?;
+        assert!(head_resp.starts_with("HTTP/1.1 200 OK\r\n"));
+        assert!(head_resp.contains("Content-Length: 6\r\n"));
+        assert!(head_resp.ends_with("\r\n\r\n"));
+
+        // /metrics returns 200 OK with Prometheus 0.0.4 Content-Type and all 17 metric families.
+        let metrics_resp =
+            send_raw(addr, b"GET /metrics HTTP/1.1\r\nHost: localhost\r\n\r\n").await?;
+        assert!(metrics_resp.starts_with("HTTP/1.1 200 OK\r\n"));
+        assert!(metrics_resp.contains(&format!("Content-Type: {METRICS_CONTENT_TYPE}\r\n")));
+        for metric_name in ALL_OPERATOR_METRIC_NAMES {
+            assert!(metrics_resp.contains(&format!("# TYPE {metric_name} ")));
+        }
+
+        // Non-GET/HEAD -> 405, unknown path -> 404, malformed -> 400, shutting down -> 503 on /healthz.
+        let post_resp =
+            send_raw(addr, b"POST /metrics HTTP/1.1\r\nHost: localhost\r\n\r\n").await?;
+        assert!(post_resp.starts_with("HTTP/1.1 405 Method Not Allowed\r\n"));
+        assert!(post_resp.contains("Allow: GET, HEAD\r\n"));
+
+        let not_found = send_raw(addr, b"GET /unknown HTTP/1.1\r\nHost: localhost\r\n\r\n").await?;
+        assert!(not_found.starts_with("HTTP/1.1 404 Not Found\r\n"));
+
+        let bad_req = send_raw(addr, b"GARBAGE\r\n\r\n").await?;
+        assert!(bad_req.starts_with("HTTP/1.1 400 Bad Request\r\n"));
+
+        readiness.set_alive(false);
+        let dead_resp = send_raw(addr, b"GET /healthz HTTP/1.1\r\nHost: localhost\r\n\r\n").await?;
+        assert!(dead_resp.starts_with("HTTP/1.1 503 Service Unavailable\r\n"));
+
+        let now: Timestamp = "2026-12-19T00:00:00Z".parse()?;
+        let dead_ready = handle_observability_request("GET", "/readyz", &metrics, &readiness, now);
+        assert_eq!(dead_ready.status_code, 503);
+
+        shutdown_tx.send(true)?;
+        handle.await??;
+        Ok(())
+    }
+
+    #[test]
+    fn golden_servicemonitor_matches_committed_yaml_and_validates_inputs()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let cfg = ServiceMonitorConfig::default();
+        let rendered = render_service_monitor_yaml(&cfg)?;
+        assert_eq!(rendered, GOLDEN_SERVICEMONITOR_YAML);
+
+        let parsed: ServiceMonitorManifest = serde_saphyr::from_str(&rendered)?;
+        assert_eq!(parsed, build_service_monitor(&cfg)?);
+
+        // Timeout > interval, invalid namespace, empty selector, and bad label keys are rejected.
+        let mut timeout_exceeds = cfg.clone();
+        timeout_exceeds.interval = "10s".to_string();
+        timeout_exceeds.scrape_timeout = "30s".to_string();
+        assert!(build_service_monitor(&timeout_exceeds).is_err());
+
+        let mut bad_ns = cfg.clone();
+        bad_ns.namespace = "Bad_Namespace".to_string();
+        assert!(build_service_monitor(&bad_ns).is_err());
+
+        let mut empty_sel = cfg.clone();
+        empty_sel.selector_labels.clear();
+        assert!(build_service_monitor(&empty_sel).is_err());
+
+        let mut bad_label = cfg;
+        bad_label
+            .extra_labels
+            .insert("invalid//key".to_string(), "v".to_string());
+        assert!(build_service_monitor(&bad_label).is_err());
+
+        Ok(())
+    }
+
+    #[derive(Debug, Deserialize)]
+    struct RuleFileDoc {
+        groups: Vec<RuleGroupDoc>,
+    }
+
+    #[derive(Debug, Deserialize)]
+    struct RuleGroupDoc {
+        name: String,
+        rules: Vec<AlertRuleDoc>,
+    }
+
+    #[derive(Debug, Deserialize)]
+    struct AlertRuleDoc {
+        alert: String,
+        expr: String,
+    }
+
+    #[test]
+    fn committed_alert_rules_reference_only_registered_operator_metrics()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let doc: RuleFileDoc = serde_saphyr::from_str(ALERT_RULES_YAML)?;
+        assert_eq!(doc.groups.len(), 1);
+        assert_eq!(doc.groups[0].name, "fwe-operator.rules");
+
+        let alert_names: BTreeSet<&str> = doc.groups[0]
+            .rules
+            .iter()
+            .map(|r| r.alert.as_str())
+            .collect();
+        for required_alert in [
+            "FweServingCanaryFailed",
+            "FweServingBackendLeftRouter",
+            "FwePlacementServedSetMismatch",
+            "FweModelFileMtimeChangedWhileServing",
+            "FweOperatorReconcileErrors",
+        ] {
+            assert!(
+                alert_names.contains(required_alert),
+                "missing required alert `{required_alert}` in deploy/monitoring/alert-rules.yaml"
+            );
+        }
+
+        let mut valid_tokens: BTreeSet<String> = ALL_OPERATOR_METRIC_NAMES
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect();
+        for suffix in ["_bucket", "_sum", "_count"] {
+            valid_tokens.insert(format!("fwe_reconcile_seconds{suffix}"));
+        }
+
+        let mut referenced_fwe_metrics = BTreeSet::new();
+        for rule in &doc.groups[0].rules {
+            for token in rule
+                .expr
+                .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            {
+                if token.starts_with("fwe_") {
+                    assert!(
+                        valid_tokens.contains(token),
+                        "alert `{}` references unregistered metric `{token}`",
+                        rule.alert
+                    );
+                    referenced_fwe_metrics.insert(token.to_string());
+                }
+            }
+        }
+        assert!(!referenced_fwe_metrics.is_empty());
+        Ok(())
+    }
+}

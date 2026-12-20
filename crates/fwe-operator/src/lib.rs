@@ -9,6 +9,7 @@ use thiserror::Error;
 pub(crate) mod mock_k8s;
 pub mod model;
 pub mod node;
+pub mod observability;
 pub mod placement;
 pub mod serving;
 
@@ -26,6 +27,10 @@ pub enum OperatorError {
     /// `FweServing` template validation or offline `render` failure.
     #[error(transparent)]
     Serving(#[from] serving::ServingRenderError),
+
+    /// Monitoring manifest (`ServiceMonitor`) validation or YAML serialization failure.
+    #[error(transparent)]
+    Observability(#[from] observability::ObservabilityError),
 
     /// Standard input/output or filesystem failure.
     #[error("I/O error: {0}")]

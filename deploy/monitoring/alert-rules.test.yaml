@@ -1,0 +1,123 @@
+rule_files:
+  - alert-rules.yaml
+
+evaluation_interval: 1m
+
+tests:
+  - interval: 1m
+    input_series:
+      # Canary failure on backend-b, passing on backend-a, not-run (-1) on backend-c.
+      - series: 'fwe_serving_canary_result{namespace="inference",serving="primary",backend="backend-a"}'
+        values: '1+0x10'
+      - series: 'fwe_serving_canary_result{namespace="inference",serving="primary",backend="backend-b"}'
+        values: '-1 -1 0+0x8'
+      - series: 'fwe_serving_canary_result{namespace="inference",serving="primary",backend="backend-c"}'
+        values: '-1+0x10'
+
+      # Router membership:
+      # - backend-a stays Serving and in router (healthy).
+      # - backend-drop transitions from in-router (1) to out-of-router (0) at t=5m while Failed (not Parked) -> alerts at t=6m (for: 1m).
+      # - backend-parked transitions from in-router (1) to out-of-router (0) at t=5m while intentionally Parked -> silent.
+      - series: 'fwe_serving_in_router{namespace="inference",serving="primary",backend="backend-a"}'
+        values: '1+0x10'
+      - series: 'fwe_serving_phase{namespace="inference",serving="primary",backend="backend-a",model="model-q4",node="node-a",phase="Serving"}'
+        values: '1+0x10'
+      - series: 'fwe_serving_phase{namespace="inference",serving="primary",backend="backend-a",model="model-q4",node="node-a",phase="Parked"}'
+        values: '0+0x10'
+
+      - series: 'fwe_serving_in_router{namespace="inference",serving="primary",backend="backend-drop"}'
+        values: '1 1 1 1 1 0 0 0 0 0 0'
+      - series: 'fwe_serving_phase{namespace="inference",serving="primary",backend="backend-drop",model="model-q2",node="node-b",phase="Serving"}'
+        values: '1 1 1 1 1 0 0 0 0 0 0'
+      - series: 'fwe_serving_phase{namespace="inference",serving="primary",backend="backend-drop",model="model-q2",node="node-b",phase="Parked"}'
+        values: '0+0x10'
+
+      - series: 'fwe_serving_in_router{namespace="inference",serving="primary",backend="backend-parked"}'
+        values: '1 1 1 1 1 0 0 0 0 0 0'
+      - series: 'fwe_serving_phase{namespace="inference",serving="primary",backend="backend-parked",model="model-q2",node="node-c",phase="Serving"}'
+        values: '1 1 1 1 1 0 0 0 0 0 0'
+      - series: 'fwe_serving_phase{namespace="inference",serving="primary",backend="backend-parked",model="model-q2",node="node-c",phase="Parked"}'
+        values: '0 0 0 0 0 1 1 1 1 1 1'
+
+      # Placement served set match: box-a matches (1), box-b mismatches (0) for >= 5m.
+      - series: 'fwe_placement_served_matches_plan{namespace="inference",placement="experts",box="box-a"}'
+        values: '1+0x10'
+      - series: 'fwe_placement_served_matches_plan{namespace="inference",placement="experts",box="box-b"}'
+        values: '0+0x10'
+
+      # Model file age:
+      # - shard-1 on node-a (Serving) ages normally by +60s/min -> silent.
+      # - shard-2 on node-a (Serving) is silently re-copied at t=5m (age resets from 3600..3840 to 5) -> alerts at t=5m.
+      # - shard-1 on node-c (Parked at t=5m) is re-copied at t=5m while Parked -> silent.
+      - series: 'fwe_model_file_age_seconds{namespace="inference",model="model-q4",node="node-a",file="model-00001.gguf"}'
+        values: '3600+60x10'
+      - series: 'fwe_model_file_age_seconds{namespace="inference",model="model-q4",node="node-a",file="model-00002.gguf"}'
+        values: '3600 3660 3720 3780 3840 5 65 125 185 245 305'
+      - series: 'fwe_model_file_age_seconds{namespace="inference",model="model-q2",node="node-c",file="model-00001.gguf"}'
+        values: '3600 3660 3720 3780 3840 5 65 125 185 245 305'
+
+      # Reconcile errors: fwemodel stays 0, fweserving increments steadily -> alerts after 5m.
+      - series: 'fwe_reconcile_errors_total{controller="fwemodel"}'
+        values: '0+0x10'
+      - series: 'fwe_reconcile_errors_total{controller="fweserving"}'
+        values: '0+1x10'
+
+    alert_rule_test:
+      - eval_time: 2m
+        alertname: FweServingCanaryFailed
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              namespace: inference
+              serving: primary
+              backend: backend-b
+            exp_annotations:
+              summary: "FweServing canary verification failed for inference/primary backend backend-b"
+              description: "Backend backend-b of FweServing inference/primary recorded canary result 0 (Fail). Keep the backend out of the router and inspect FweServing.status.backends canary report and orderId gold table."
+
+      - eval_time: 6m
+        alertname: FweServingBackendLeftRouter
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              namespace: inference
+              serving: primary
+              backend: backend-drop
+            exp_annotations:
+              summary: "FweServing backend backend-drop (inference/primary) is absent from the router"
+              description: "Backend backend-drop of FweServing inference/primary left the router ConfigMap without being Parked. Check backend Deployment readiness, canary state, and router ConfigMap reconciliation."
+
+      - eval_time: 5m
+        alertname: FwePlacementServedSetMismatch
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              namespace: inference
+              placement: experts
+              box: box-b
+            exp_annotations:
+              summary: "Remote expert box box-b served set differs from FweExpertPlacement inference/experts"
+              description: "Advertised expert set on box box-b does not match the planned set for FweExpertPlacement inference/experts. Inspect FweExpertPlacement.status.served and reload the remote expert service set file."
+
+      - eval_time: 5m
+        alertname: FweModelFileMtimeChangedWhileServing
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              namespace: inference
+              model: model-q4
+              node: node-a
+              file: model-00002.gguf
+            exp_annotations:
+              summary: "Model file model-00002.gguf (inference/model-q4) mtime changed on node node-a while Serving"
+              description: "Observed file age of model-00002.gguf for FweModel inference/model-q4 on node node-a shifted unexpectedly while at least one FweServing backend on that node is Serving. Park the affected backend and re-verify FweModel digests before resuming traffic."
+
+      - eval_time: 6m
+        alertname: FweOperatorReconcileErrors
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              controller: fweserving
+            exp_annotations:
+              summary: "fwe-operator controller fweserving is recording reconciliation errors"
+              description: "Controller fweserving recorded reconciliation failures over the last 5 minutes. Inspect fwe-operator logs and custom resource status conditions."

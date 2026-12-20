@@ -1,0 +1,63 @@
+groups:
+  - name: fwe-operator.rules
+    rules:
+      - alert: FweServingCanaryFailed
+        expr: fwe_serving_canary_result == 0
+        for: 0m
+        labels:
+          severity: critical
+        annotations:
+          summary: "FweServing canary verification failed for {{ $labels.namespace }}/{{ $labels.serving }} backend {{ $labels.backend }}"
+          description: "Backend {{ $labels.backend }} of FweServing {{ $labels.namespace }}/{{ $labels.serving }} recorded canary result 0 (Fail). Keep the backend out of the router and inspect FweServing.status.backends canary report and orderId gold table."
+
+      - alert: FweServingBackendLeftRouter
+        expr: |
+          fwe_serving_in_router == 0
+          and on(namespace, serving, backend)
+          (
+            max by (namespace, serving, backend) (fwe_serving_phase{phase=~"Soaking|Serving"}) == 1
+            or
+            (
+              fwe_serving_in_router offset 5m == 1
+              and on(namespace, serving, backend)
+              max by (namespace, serving, backend) (fwe_serving_phase{phase="Parked"}) == 0
+            )
+          )
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "FweServing backend {{ $labels.backend }} ({{ $labels.namespace }}/{{ $labels.serving }}) is absent from the router"
+          description: "Backend {{ $labels.backend }} of FweServing {{ $labels.namespace }}/{{ $labels.serving }} left the router ConfigMap without being Parked. Check backend Deployment readiness, canary state, and router ConfigMap reconciliation."
+
+      - alert: FwePlacementServedSetMismatch
+        expr: fwe_placement_served_matches_plan == 0
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Remote expert box {{ $labels.box }} served set differs from FweExpertPlacement {{ $labels.namespace }}/{{ $labels.placement }}"
+          description: "Advertised expert set on box {{ $labels.box }} does not match the planned set for FweExpertPlacement {{ $labels.namespace }}/{{ $labels.placement }}. Inspect FweExpertPlacement.status.served and reload the remote expert service set file."
+
+      - alert: FweModelFileMtimeChangedWhileServing
+        expr: |
+          abs((fwe_model_file_age_seconds - fwe_model_file_age_seconds offset 5m) - 300) > 60
+          and on(namespace, model, node)
+          (
+            max by (namespace, model, node) (fwe_serving_phase{phase="Serving"}) == 1
+          )
+        for: 0m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Model file {{ $labels.file }} ({{ $labels.namespace }}/{{ $labels.model }}) mtime changed on node {{ $labels.node }} while Serving"
+          description: "Observed file age of {{ $labels.file }} for FweModel {{ $labels.namespace }}/{{ $labels.model }} on node {{ $labels.node }} shifted unexpectedly while at least one FweServing backend on that node is Serving. Park the affected backend and re-verify FweModel digests before resuming traffic."
+
+      - alert: FweOperatorReconcileErrors
+        expr: increase(fwe_reconcile_errors_total[5m]) > 0
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "fwe-operator controller {{ $labels.controller }} is recording reconciliation errors"
+          description: "Controller {{ $labels.controller }} recorded reconciliation failures over the last 5 minutes. Inspect fwe-operator logs and custom resource status conditions."
