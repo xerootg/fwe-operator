@@ -450,6 +450,28 @@ mod tests {
     }
 
     #[test]
+    fn mixed_cached_and_zero_slot_groups_plan_json_is_byte_equal_to_python()
+    -> Result<(), PlaceError> {
+        let (layers, _) = layers_from_gguf_shards(&[SHARD_1, SHARD_2])?.into_parts();
+        let counts = read_routing_csvs(&[ROUTING_CSV], RoutingRank::Decode)?;
+        let rec3 = layers[&3].record_bytes();
+        let boxes = vec![RemoteBoxSpec::new("box-a", 6 * rec3, None)?];
+        let input = PlacementInput::new(layers, counts, None, 13 * rec3, 4096, 2 * rec3, boxes)?;
+        let plan = make_plan(&input)?;
+
+        assert_eq!(
+            plan.to_plan_json()?,
+            include_str!("../testdata/mixed_zero_slot/plan.json")
+        );
+        assert_eq!(plan.bank_set_text(), "4 0\n");
+        assert_eq!(
+            plan.assigned_boxes()[0].set_text(),
+            "6 4\n4 2\n6 3\n3 2\n4 3\n"
+        );
+        Ok(())
+    }
+
+    #[test]
     fn load_follows_budget_and_invalid_box_configs_are_rejected() -> Result<(), PlaceError> {
         let dummy = [PartSource::new(0, 0, 10); 3];
         let mut layers = BTreeMap::new();

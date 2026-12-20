@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::io;
 
-use fwe_core::expert_bank::{BankError, BankGeometry, BankGroupLayout, Routing};
+use fwe_core::expert_bank::{BankGeometry, BankGroupLayout, Routing};
 use serde::Serialize;
 use serde::ser::{SerializeMap, Serializer};
 use serde_json::ser::PrettyFormatter;
@@ -516,55 +516,8 @@ pub fn bank_slots(
         layouts.push(BankGroupLayout::new(layer_ids, rec, rec).map_err(PlaceError::Bank)?);
     }
 
-    match BankGeometry::plan(bank_bytes, align_bytes, routing, layouts.clone()) {
-        Ok(geom) => Ok(geom.groups().iter().map(|g| g.n_slots()).collect()),
-        Err(BankError::GroupTooSmall { .. }) => {
-            // At least one group received 0 slots (uncached by the host bank, e.g. bank_bytes == 0
-            // or a small bank). Compute each group's exact byte share with single-rounded
-            // u128/u128 -> f64 division (matching f53place.py's int(bank_bytes * host[g] / total))
-            // and compensate if BankGeometry::plan's internal (budget * hb / hb) round-trips 1 ULP low.
-            let mut group_host_bytes = Vec::with_capacity(groups.len());
-            let mut total_host_bytes: u64 = 0;
-            for (_, ls) in groups {
-                let hb = u64::try_from(ls.len())
-                    .ok()
-                    .and_then(|n| n.checked_mul(u64::from(ls[0].n_expert())))
-                    .and_then(|n| n.checked_mul(ls[0].record_bytes()))
-                    .ok_or(PlaceError::ArithmeticOverflow)?;
-                total_host_bytes = total_host_bytes
-                    .checked_add(hb)
-                    .ok_or(PlaceError::ArithmeticOverflow)?;
-                group_host_bytes.push(hb);
-            }
-
-            let mut out = Vec::with_capacity(groups.len());
-            for (layout, hb) in layouts.into_iter().zip(group_host_bytes) {
-                let numer = u128::from(bank_bytes) * u128::from(hb);
-                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-                let target_budget = div_u128_to_f64(numer, u128::from(total_host_bytes)) as u64;
-                #[allow(
-                    clippy::cast_precision_loss,
-                    clippy::cast_possible_truncation,
-                    clippy::cast_sign_loss
-                )]
-                let roundtrip_budget = (target_budget as f64 * hb as f64 / hb as f64) as u64;
-                let adjusted_budget = if roundtrip_budget < target_budget {
-                    target_budget.saturating_add(1)
-                } else {
-                    target_budget
-                };
-                let single_slots =
-                    match BankGeometry::plan(adjusted_budget, align_bytes, routing, vec![layout]) {
-                        Ok(geom) => geom.groups()[0].n_slots(),
-                        Err(BankError::GroupTooSmall { n_slots, .. }) => n_slots,
-                        Err(other) => return Err(PlaceError::Bank(other)),
-                    };
-                out.push(single_slots);
-            }
-            Ok(out)
-        }
-        Err(other) => Err(PlaceError::Bank(other)),
-    }
+    let geom = BankGeometry::plan(bank_bytes, align_bytes, routing, layouts)?;
+    Ok(geom.groups().iter().map(|g| g.n_slots()).collect())
 }
 
 /// Steady-state predicted host bank membership, layout groups, and per-group slot counts.
