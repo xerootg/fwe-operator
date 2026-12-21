@@ -17,8 +17,10 @@ jobs:
         include:
           - arch: amd64
             runner: ubuntu-latest
+            prom_sha256: 9a73a05033c76ccec9dba2285eabdd897d347186908fa79417356f915fdb9427
           - arch: arm64
             runner: ubuntu-24.04-arm
+            prom_sha256: 149efa3659ecb9b656f49ed1c3f6527e5d069730a0f7f54e072afa8f2377ae04
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v4
@@ -40,3 +42,17 @@ jobs:
         env:
           RUSTDOCFLAGS: -D warnings
         run: cargo doc -p fwe-core -p fwe-place -p fwe-operator-api -p fwe-operator --no-deps
+      - name: Prometheus alert rules check
+        run: |
+          set -euo pipefail
+          PROM_VER="3.17.0"
+          ARCHIVE="prometheus-${PROM_VER}.linux-${{ matrix.arch }}.tar.gz"
+          TMPD="$(mktemp -d)"
+          trap 'rm -rf "$TMPD"' EXIT
+          curl -fsSL --retry 3 --retry-delay 5 -o "${TMPD}/${ARCHIVE}" \
+            "https://github.com/prometheus/prometheus/releases/download/v${PROM_VER}/${ARCHIVE}"
+          echo "${{ matrix.prom_sha256 }}  ${TMPD}/${ARCHIVE}" | sha256sum -c -
+          tar -xzf "${TMPD}/${ARCHIVE}" -C "${TMPD}" "prometheus-${PROM_VER}.linux-${{ matrix.arch }}/promtool"
+          PROMTOOL="${TMPD}/prometheus-${PROM_VER}.linux-${{ matrix.arch }}/promtool"
+          "$PROMTOOL" check rules deploy/monitoring/alert-rules.yaml
+          "$PROMTOOL" test rules deploy/monitoring/alert-rules.test.yaml

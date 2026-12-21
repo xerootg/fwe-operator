@@ -41,6 +41,6 @@ thiserror = "2.0"
 clap = { version = "4.6", features = ["derive"] }
 http = "1.6"
 jiff = { version = "0.2", default-features = false, features = ["std"] }
-tokio = { version = "1.51", default-features = false, features = ["macros", "rt-multi-thread", "signal", "sync", "time"] }
+tokio = { version = "1.51", default-features = false, features = ["io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
 tower = "0.5"
 tempfile = "3.19"
