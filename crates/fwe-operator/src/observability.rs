@@ -1644,8 +1644,8 @@ parsed_string!(
 
 /// Longest accepted scrape interval or timeout: an instant query stops returning a series 5m (the
 /// lookback delta) after its last sample, and the committed gauge rules bridge scrape gaps with
-/// `last_over_time(...[2m])`, so a slower interval leaves every bridge window without a good
-/// sample and makes the gauge rules go blank between scrapes.
+/// `last_over_time(...[2m])`, so a slower interval leaves bridge windows empty for the tail of
+/// each scrape interval and the gauge rules go blank between scrapes.
 pub const MAX_SCRAPE_DURATION_MS: u64 = 120_000;
 
 /// A positive Prometheus duration of at most 2m — for example `1m30s` — kept as written and as

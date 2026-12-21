@@ -83,7 +83,8 @@ tests:
       #   the gap is in the window (no scrape-gap false positive).
       # - shard-2 on node-a (Serving) is silently re-copied at t=5m (mtime 1700000000 -> 1700000300)
       #   -> alerts at t=5m and keeps firing while a subquery step holding the old value is
-      #   inside the 5m window (the t=4m30s step, through t=9m); silent from t=10m.
+      #   inside the 5m window (the last pre-change step, t=4m30s, through t=9m); silent from
+      #   t=10m.
       # - shard-1 on node-c (Parked at t=5m) is re-copied at t=5m while Parked -> silent (serving gate).
       # - shard-1 on node-e (Serving) is exported by two operator pods during a rolling update
       #   (old pod until t=6m, new pod from t=5m) with equal values: the overlap neither fails
