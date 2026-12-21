@@ -1643,8 +1643,9 @@ parsed_string!(
 );
 
 /// Longest accepted scrape interval or timeout: an instant query stops returning a series 5m (the
-/// lookback delta) after its last sample, and 2m is Prometheus's guidance ceiling, so slower
-/// scrapes make every gauge rule go blank between samples.
+/// lookback delta) after its last sample, and the committed gauge rules bridge scrape gaps with
+/// `last_over_time(...[2m])`, so a slower interval leaves every bridge window without a good
+/// sample and makes the gauge rules go blank between scrapes.
 pub const MAX_SCRAPE_DURATION_MS: u64 = 120_000;
 
 /// A positive Prometheus duration of at most 2m — for example `1m30s` — kept as written and as
@@ -2713,7 +2714,7 @@ mod tests {
             ),
             (
                 "max by (namespace, serving, backend) (fwe_serving_in_router == 0) unless max by (namespace, serving, backend) (fwe_serving_phase) == 1",
-                "explicit",
+                "directly",
             ),
         ] {
             match check_rule_labels(probe, &exported) {
@@ -2730,7 +2731,7 @@ mod tests {
     ///   `by` label exists on each `fwe_*` metric in its body (so no rule keeps per-pod series);
     /// - every `{label=...}` matcher exists on its metric;
     /// - every `on (labels)` list is kept by every aggregation in the rule;
-    /// - every binary join (`and`, `unless`, `or`) carries an explicit `on (...)` list (implicit
+    /// - every binary join (`and`, `unless`, `or`) carries its `on (...)` directly (implicit
     ///   all-label matching would make a mask silently dead, and is not vouched for);
     /// - no postfix `by`, `without`, `ignoring`, `group_left`, `group_right`, `pod` or
     ///   `instance` (scrape-target labels must never matter to a rule).
@@ -2753,15 +2754,16 @@ mod tests {
                 return Err(format!("forbidden token `{forbidden}`"));
             }
         }
-        let join_count = expr
-            .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
-            .filter(|t| matches!(*t, "and" | "unless" | "or"))
-            .count();
-        if join_count > on_clauses(expr).len() {
-            return Err(
-                "a binary join (`and`/`unless`/`or`) without an explicit `on (...)` list"
-                    .to_string(),
-            );
+        for keyword in ["and", "unless", "or"] {
+            for idx in keyword_offsets(expr, keyword) {
+                let rest = expr[idx + keyword.len()..].trim_start();
+                let carries_on = rest.starts_with("on") && rest[2..].trim_start().starts_with('(');
+                if !carries_on {
+                    return Err(format!(
+                        "a `{keyword}` join without a directly following `on (...)` list"
+                    ));
+                }
+            }
         }
         let by_lists = by_clauses(expr);
         if keyword_paren_offsets(expr, "by").len() != by_lists.len() {
@@ -2851,6 +2853,25 @@ mod tests {
         expr.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
             .filter(|t| t.starts_with("fwe_"))
             .map(str::to_string)
+            .collect()
+    }
+
+    /// Byte offsets of every standalone `keyword` token (not part of a longer identifier).
+    fn keyword_offsets(expr: &str, keyword: &str) -> Vec<usize> {
+        expr.match_indices(keyword)
+            .filter(|(idx, _)| {
+                let before_ok = expr[..*idx]
+                    .chars()
+                    .next_back()
+                    .is_none_or(|c| !(c.is_ascii_alphanumeric() || c == '_'));
+                let after = &expr[*idx + keyword.len()..];
+                let after_ok = after
+                    .chars()
+                    .next()
+                    .is_none_or(|c| !(c.is_ascii_alphanumeric() || c == '_'));
+                before_ok && after_ok
+            })
+            .map(|(idx, _)| idx)
             .collect()
     }
 
