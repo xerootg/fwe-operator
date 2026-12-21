@@ -49,7 +49,7 @@ jobs:
           ARCHIVE="prometheus-${PROM_VER}.linux-${{ matrix.arch }}.tar.gz"
           TMPD="$(mktemp -d)"
           trap 'rm -rf "$TMPD"' EXIT
-          curl -fsSL -o "${TMPD}/${ARCHIVE}" \
+          curl -fsSL --retry 3 --retry-delay 5 -o "${TMPD}/${ARCHIVE}" \
             "https://github.com/prometheus/prometheus/releases/download/v${PROM_VER}/${ARCHIVE}"
           echo "${{ matrix.prom_sha256 }}  ${TMPD}/${ARCHIVE}" | sha256sum -c -
           tar -xzf "${TMPD}/${ARCHIVE}" -C "${TMPD}" "prometheus-${PROM_VER}.linux-${{ matrix.arch }}/promtool"
