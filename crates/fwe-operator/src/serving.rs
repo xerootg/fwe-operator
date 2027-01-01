@@ -5386,20 +5386,18 @@ async fn cleanup_orphaned_resources(
 }
 
 /// Desired `backends.yaml` payload for the router `ConfigMap` plus the effective
-/// membership state needed to roll the router `Deployment` checksum.
+/// membership payload needed to roll the router `Deployment` checksum.
 struct RouterPlan {
     /// Payload to write, or `None` when the zero-write invariant or byte-identical
     /// skip applies.
     desired_yaml: Option<String>,
-    /// Effective `backends.yaml` whenever the membership is active and non-empty
-    /// (`desired_count > 0`), even when `desired_yaml` is `None` because the
-    /// `ConfigMap` is already byte-identical. A previously missed router `Deployment`
-    /// checksum patch therefore self-heals on the next reconcile. Always `None` when
-    /// `desired_count == 0`: `llm-router` refuses `backends: []` at startup, so an
-    /// emptied membership must never roll the router `Deployment`.
+    /// Effective `backends.yaml` whenever the membership is active and non-empty,
+    /// even when `desired_yaml` is `None` because the `ConfigMap` is already
+    /// byte-identical. A previously missed router `Deployment` checksum patch
+    /// therefore self-heals on the next reconcile. Always `None` when `desired` is
+    /// empty: `llm-router` refuses `backends: []` at startup, so an emptied
+    /// membership must never roll the router `Deployment`.
     effective_yaml: Option<String>,
-    /// Number of desired backend entries (`backends` list length).
-    desired_count: usize,
     managed_names: Vec<String>,
 }
 
@@ -5413,7 +5411,6 @@ fn compute_router_plan(
         return Ok(RouterPlan {
             desired_yaml: None,
             effective_yaml: None,
-            desired_count: 0,
             managed_names: Vec::new(),
         });
     };
@@ -5468,7 +5465,6 @@ fn compute_router_plan(
         return Ok(RouterPlan {
             desired_yaml: None,
             effective_yaml: None,
-            desired_count: 0,
             managed_names,
         });
     }
@@ -5480,12 +5476,11 @@ fn compute_router_plan(
                 router_spec.config_map
             ))
         })?;
-    let desired_count = desired.len();
-    if desired.is_empty() && router_cm.is_none() {
+    let has_backends = !desired.is_empty();
+    if !has_backends && router_cm.is_none() {
         return Ok(RouterPlan {
             desired_yaml: None,
             effective_yaml: None,
-            desired_count,
             managed_names,
         });
     }
@@ -5497,11 +5492,10 @@ fn compute_router_plan(
     }
     let needs_write = !existing_raw.is_some_and(|raw| raw == desired_yaml.as_str());
     let desired_yaml_opt = needs_write.then(|| desired_yaml.clone());
-    let effective_yaml = (desired_count > 0).then_some(desired_yaml);
+    let effective_yaml = has_backends.then_some(desired_yaml);
     Ok(RouterPlan {
         desired_yaml: desired_yaml_opt,
         effective_yaml,
-        desired_count,
         managed_names,
     })
 }
@@ -5540,10 +5534,28 @@ async fn apply_router_config_map(
 /// [`FIELD_MANAGER_ROUTER`] so `spec.replicas`, container args, and foreign annotations
 /// of the externally managed `llm-router` `Deployment` are never touched, and a
 /// checksum that already matches performs zero writes.
+fn is_serving_backend_deployment(meta: &ObjectMeta) -> bool {
+    let component_is_backend = meta
+        .labels
+        .as_ref()
+        .and_then(|l| l.get("app.kubernetes.io/component"))
+        .map(String::as_str)
+        == Some(COMPONENT_SERVING_BACKEND);
+    if component_is_backend {
+        return true;
+    }
+    let kind = FweServing::kind(&());
+    let api_version = FweServing::api_version(&());
+    meta.owner_references.as_ref().is_some_and(|owners| {
+        owners
+            .iter()
+            .any(|o| o.kind == kind.as_ref() && o.api_version == api_version.as_ref())
+    })
+}
+
 async fn sync_router_deployment_checksum(
     client: &Client,
     namespace: &str,
-    serving: &FweServing,
     router: &ServingRouterSpec,
     effective_yaml: Option<&str>,
     outcome: &mut ServingReconcileOutcome,
@@ -5563,10 +5575,9 @@ async fn sync_router_deployment_checksum(
         }
         return Ok(());
     };
-    if resource_is_owned_by_serving(&existing.metadata, serving, COMPONENT_SERVING_BACKEND, None) {
+    if is_serving_backend_deployment(&existing.metadata) {
         return Err(OperatorError::Reconcile(format!(
-            "router Deployment `{dep_name}` in namespace `{namespace}` is a backend Deployment owned by FweServing `{}`; `spec.router.deployment` must name the `llm-router` Deployment instead",
-            serving.name_any()
+            "router Deployment `{dep_name}` in namespace `{namespace}` is a backend Deployment owned by FweServing; `spec.router.deployment` must name the `llm-router` Deployment instead"
         )));
     }
     let ann_key = annotation_router_backends_checksum_key();
@@ -5883,18 +5894,13 @@ pub async fn reconcile_fweserving(
         }
         None => None,
     };
-    let (router_write, router_effective_yaml, router_desired_count, router_parse_err) =
+    let (router_write, router_effective_yaml, router_parse_err) =
         match compute_router_plan(serving, &decisions, &prev_status, router_cm.as_ref()) {
             Ok(plan) => {
                 outcome.router_managed_backends = plan.managed_names;
-                (
-                    plan.desired_yaml,
-                    plan.effective_yaml,
-                    plan.desired_count,
-                    None,
-                )
+                (plan.desired_yaml, plan.effective_yaml, None)
             }
-            Err(err) if parked => (None, None, 0, Some(err)),
+            Err(err) if parked => (None, None, Some(err)),
             Err(err) => return Err(err),
         };
 
@@ -5914,19 +5920,14 @@ pub async fn reconcile_fweserving(
             apply_router_config_map(client, &namespace, &router.config_map, yaml).await?;
             outcome.router_updated = true;
         }
-        // An emptied membership renders `backends: []`, which `llm-router` refuses at
-        // startup; skip the checksum evaluation (and its apiserver GET) entirely then.
-        if router_desired_count > 0 {
-            sync_router_deployment_checksum(
-                client,
-                &namespace,
-                serving,
-                router,
-                router_effective_yaml.as_deref(),
-                &mut outcome,
-            )
-            .await?;
-        }
+        sync_router_deployment_checksum(
+            client,
+            &namespace,
+            router,
+            router_effective_yaml.as_deref(),
+            &mut outcome,
+        )
+        .await?;
     }
 
     cleanup_orphaned_resources(client, &namespace, serving, parked, &mut outcome).await?;
@@ -5991,19 +5992,14 @@ pub async fn reconcile_fweserving(
             apply_router_config_map(client, &namespace, &router.config_map, yaml).await?;
             outcome.router_updated = true;
         }
-        // An emptied membership renders `backends: []`, which `llm-router` refuses at
-        // startup; skip the checksum evaluation (and its apiserver GET) entirely then.
-        if router_desired_count > 0 {
-            sync_router_deployment_checksum(
-                client,
-                &namespace,
-                serving,
-                router,
-                router_effective_yaml.as_deref(),
-                &mut outcome,
-            )
-            .await?;
-        }
+        sync_router_deployment_checksum(
+            client,
+            &namespace,
+            router,
+            router_effective_yaml.as_deref(),
+            &mut outcome,
+        )
+        .await?;
     }
 
     let serving_api: Api<FweServing> = Api::namespaced(client.clone(), &namespace);
@@ -10685,6 +10681,61 @@ exit "${MOCK_EXIT:-0}"
                 ),
                 "backend Deployment must never receive the router checksum annotation"
             );
+        }
+
+        // 3b. Explicit `router.deployment: Some("custom-router-dep")` (distinct from
+        //     `router.configMap: "router-cm"`) patches `custom-router-dep` without creating
+        //     a `router-cm` Deployment, and pointing `router.deployment` at a sibling
+        //     serving's backend Deployment is rejected as well.
+        {
+            let server = MockApiserver::new();
+            let mut serving = sample_serving(ServingPhase::Parked, true, 0, None);
+            if let Some(router) = serving.spec.router.as_mut() {
+                router.deployment = Some("custom-router-dep".to_string());
+            }
+            server.seed(
+                &deployments_col(),
+                &sample_router_deployment("custom-router-dep"),
+            )?;
+            let out = walk_to_first_router_membership(&server, &serving, t0).await?;
+            assert!(out.router_updated);
+            assert!(out.router_deployment_rolled);
+            assert!(
+                server
+                    .get_stored::<k8s_openapi::api::apps::v1::Deployment>(
+                        &deployments_col(),
+                        "router-cm"
+                    )
+                    .is_none(),
+                "distinct `router.deployment` must never create a `router-cm` Deployment"
+            );
+            assert_eq!(
+                stored_router_checksum(&server, "custom-router-dep")?,
+                out.router_backends_sha256
+            );
+
+            // Seed a backend Deployment owned by a different FweServing (`other-serving`) and
+            // point `router.deployment` at it: rejected by `is_serving_backend_deployment`.
+            let mut foreign_backend = sample_router_deployment("other-serving-backend");
+            foreign_backend.metadata.labels = Some(BTreeMap::from([(
+                "app.kubernetes.io/component".to_string(),
+                super::COMPONENT_SERVING_BACKEND.to_string(),
+            )]));
+            server.seed(&deployments_col(), &foreign_backend)?;
+            let mut bad_srv = stored_serving(&server)?;
+            if let Some(router) = bad_srv.spec.router.as_mut() {
+                router.deployment = Some("other-serving-backend".to_string());
+            }
+            server.seed(&fweservings_col(), &bad_srv)?;
+            let client = server.client();
+            let err = reconcile_fweserving(
+                &client,
+                &bad_srv,
+                &ServingReconcileConfig::default(),
+                t0 + SignedDuration::from_secs(150),
+            )
+            .await;
+            assert!(err.is_err());
         }
 
         // 4. Draining ONE backend (model digest change) while `backend-a` and an external
