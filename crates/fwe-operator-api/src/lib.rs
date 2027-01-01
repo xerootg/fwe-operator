@@ -188,8 +188,16 @@ pub enum CanaryResult {
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct ServingRouterSpec {
-    /// Name of the `llm-router` `ConfigMap` in the same namespace.
+    /// Name of the `llm-router` `ConfigMap` in the same namespace (each router `ConfigMap`
+    /// belongs to at most one `FweServing`, enforced via `fwe.xerootg.github.io/serving-name`).
     pub config_map: String,
+    /// Name of the `llm-router` `Deployment` in the same namespace whose pod-template
+    /// checksum annotation is rolled whenever a non-empty `backends.yaml` change is
+    /// rendered (each router `Deployment` belongs to at most one `FweServing`). When
+    /// omitted, a `Deployment` named `configMap` is checksummed if it exists, but never
+    /// created, and `backends: []` never triggers a rollout.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deployment: Option<String>,
     /// Non-empty ordered backend preference list applied once backends reach `Serving`.
     pub backend_order: Vec<String>,
 }
@@ -398,8 +406,40 @@ const fn default_termination_grace_secs() -> i64 {
     300
 }
 
+/// Per-backend `llm-router` scoring, seeding, and health-hysteresis tuning declared on
+/// `ServingBackendSpec` and rendered into the router `backends.yaml` entry.
+///
+/// These fields only change how `llm-router` scores, seeds throughput estimates, and
+/// health-gates this backend; they never alter `fwe-engine` inference exactness. Editing
+/// them therefore updates `router.configMap` and rolls the router `Deployment` checksum
+/// without re-running the backend's exactness canary.
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ServingBackendRouterSpec {
+    /// Seed prefill throughput estimate in tokens per second (`seed_prefill_tok_per_s`;
+    /// must be finite and `> 0` when specified).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seed_prefill_tok_per_s: Option<f64>,
+    /// Seed decode throughput estimate in tokens per second (`seed_decode_tok_per_s`;
+    /// must be finite and `> 0` when specified).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seed_decode_tok_per_s: Option<f64>,
+    /// Busy-slot ceiling at which the router stops starting new conversations on this
+    /// backend (`max_busy_slots`; must be between `1` and `slots.count` when specified).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_busy_slots: Option<u32>,
+    /// Consecutive health-check successes that mark a down backend up (`health.rise`;
+    /// must be `>= 1` when specified).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub health_rise: Option<u32>,
+    /// Consecutive health-check failures that mark a healthy backend down (`health.fall`;
+    /// must be `>= 1` when specified).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub health_fall: Option<u32>,
+}
+
 /// One hardware-pinned `fwe-engine` serving backend Deployment specification within `FweServingSpec`.
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct ServingBackendSpec {
     /// Unique backend identifier within this `FweServing` (used in `Deployment`/`Service` names and `router.backendOrder`).
@@ -442,6 +482,10 @@ pub struct ServingBackendSpec {
     /// Optional remote expert box tier configuration (`remote.conf` `ConfigMap` + `/placement` mount).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remote_tier: Option<ServingRemoteTierSpec>,
+    /// Optional `llm-router` scoring and health-hysteresis tuning rendered into this
+    /// backend's `backends.yaml` entry only; changes here never re-canary the backend.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub router: Option<ServingBackendRouterSpec>,
     /// CPU, memory request, and accelerator device resource sizing.
     pub resources: ServingResourcesSpec,
     /// Optional pod `runtimeClassName` override (defaults to `"nvidia"` for `cuda`, `None` otherwise).
@@ -1778,6 +1822,7 @@ spec:
   phase: Canary
   router:
     configMap: inference-router
+    deployment: llm-router
     backendOrder:
       - backend-b
       - backend-a
@@ -1796,6 +1841,12 @@ spec:
         count: 5
         ctxPerSlot: 204800
         reserve: 1
+      router:
+        seedPrefillTokPerS: 950.5
+        seedDecodeTokPerS: 42.25
+        maxBusySlots: 3
+        healthRise: 3
+        healthFall: 5
       bank:
         hostMiB: 58000
         hbmMiB: 0
@@ -1818,8 +1869,21 @@ spec:
         let mut serving: FweServing = serde_saphyr::from_str(&yaml)?;
         assert_eq!(serving.spec.phase, ServingPhase::Canary);
         assert!(serving.spec.auto_promote);
+        let router = serving.spec.router.as_ref().ok_or("spec.router missing")?;
+        assert_eq!(router.config_map, "inference-router");
+        assert_eq!(router.deployment.as_deref(), Some("llm-router"));
         assert_eq!(serving.spec.backends.len(), 1);
         let b0 = &serving.spec.backends[0];
+        assert_eq!(
+            b0.router,
+            Some(super::ServingBackendRouterSpec {
+                seed_prefill_tok_per_s: Some(950.5),
+                seed_decode_tok_per_s: Some(42.25),
+                max_busy_slots: Some(3),
+                health_rise: Some(3),
+                health_fall: Some(5),
+            })
+        );
         assert_eq!(
             b0.compute,
             ComputeSpec {

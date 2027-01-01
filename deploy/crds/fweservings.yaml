@@ -305,6 +305,51 @@ spec:
                       - cpu
                       - memory
                       type: object
+                    router:
+                      description: |-
+                        Optional `llm-router` scoring and health-hysteresis tuning rendered into this
+                        backend's `backends.yaml` entry only; changes here never re-canary the backend.
+                      nullable: true
+                      properties:
+                        healthFall:
+                          description: |-
+                            Consecutive health-check failures that mark a healthy backend down (`health.fall`;
+                            must be `>= 1` when specified).
+                          format: uint32
+                          minimum: 0.0
+                          nullable: true
+                          type: integer
+                        healthRise:
+                          description: |-
+                            Consecutive health-check successes that mark a down backend up (`health.rise`;
+                            must be `>= 1` when specified).
+                          format: uint32
+                          minimum: 0.0
+                          nullable: true
+                          type: integer
+                        maxBusySlots:
+                          description: |-
+                            Busy-slot ceiling at which the router stops starting new conversations on this
+                            backend (`max_busy_slots`; must be between `1` and `slots.count` when specified).
+                          format: uint32
+                          minimum: 0.0
+                          nullable: true
+                          type: integer
+                        seedDecodeTokPerS:
+                          description: |-
+                            Seed decode throughput estimate in tokens per second (`seed_decode_tok_per_s`;
+                            must be finite and `> 0` when specified).
+                          format: double
+                          nullable: true
+                          type: number
+                        seedPrefillTokPerS:
+                          description: |-
+                            Seed prefill throughput estimate in tokens per second (`seed_prefill_tok_per_s`;
+                            must be finite and `> 0` when specified).
+                          format: double
+                          nullable: true
+                          type: number
+                      type: object
                     runtimeClassName:
                       description: >-
                         Optional pod `runtimeClassName` override (defaults to `"nvidia"` for `cuda`,
@@ -445,7 +490,18 @@ spec:
                       type: string
                     type: array
                   configMap:
-                    description: Name of the `llm-router` `ConfigMap` in the same namespace.
+                    description: |-
+                      Name of the `llm-router` `ConfigMap` in the same namespace (each router `ConfigMap`
+                      belongs to at most one `FweServing`, enforced via `fwe.xerootg.github.io/serving-name`).
+                    type: string
+                  deployment:
+                    description: |-
+                      Name of the `llm-router` `Deployment` in the same namespace whose pod-template
+                      checksum annotation is rolled whenever a non-empty `backends.yaml` change is
+                      rendered (each router `Deployment` belongs to at most one `FweServing`). When
+                      omitted, a `Deployment` named `configMap` is checksummed if it exists, but never
+                      created, and `backends: []` never triggers a rollout.
+                    nullable: true
                     type: string
                 required:
                 - backendOrder

@@ -2099,6 +2099,7 @@ mod tests {
                 auto_promote: true,
                 router: Some(ServingRouterSpec {
                     config_map: "inference-router".to_string(),
+                    deployment: None,
                     backend_order: vec!["backend-a".to_string()],
                 }),
                 clients: None,
@@ -2125,6 +2126,7 @@ mod tests {
                     prompt_cache_disk: None,
                     expert_placement: Some("experts-plan".to_string()),
                     remote_tier: None,
+                    router: None,
                     resources: ServingResourcesSpec {
                         cpu: "12".to_string(),
                         memory: "48Gi".to_string(),
@@ -2301,6 +2303,7 @@ mod tests {
             prompt_cache_disk: None,
             expert_placement: None,
             remote_tier: None,
+            router: None,
             resources: fwe_operator_api::ServingResourcesSpec {
                 cpu: "4".to_string(),
                 memory: "8Gi".to_string(),
@@ -2350,6 +2353,7 @@ mod tests {
                 auto_promote: true,
                 router: Some(ServingRouterSpec {
                     config_map: "inference-router".to_string(),
+                    deployment: None,
                     backend_order: vec![
                         "backend-a".to_string(),
                         "backend-b".to_string(),
