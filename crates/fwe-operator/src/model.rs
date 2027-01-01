@@ -4671,12 +4671,20 @@ mod tests {
         )?;
         let cfg = ModelReconcileConfig::new("ghcr.io/xerootg/fwe-engine:test");
 
-        // A completed Job without startTime/completionTime ingests without a duration.
+        // A completed Job with `completionTime` only (missing `startTime`) ingests without a duration.
         let first_job = verify_job_name("glm-5-3-flash-q2", "node-a");
         let out1 =
             reconcile_fwemodel(&client, &cfg, "inference", "glm-5-3-flash-q2", None, t0).await?;
         assert_eq!(out1.scheduled_jobs, vec![first_job.clone()]);
         server.complete_job_with_log("inference", &first_job, &report)?;
+        let mut half_timed: Job = server
+            .get_stored(jobs_col, &first_job)
+            .ok_or("first job missing")?;
+        if let Some(st) = half_timed.status.as_mut() {
+            st.start_time = None;
+            st.completion_time = Some(Time("2026-12-19T12:00:00Z".parse::<Timestamp>()?));
+        }
+        server.seed(jobs_col, &half_timed)?;
         let out2 =
             reconcile_fwemodel(&client, &cfg, "inference", "glm-5-3-flash-q2", None, t0).await?;
         assert!(out2.all_verified);

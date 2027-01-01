@@ -434,6 +434,7 @@ pub async fn run_reconcile_pass(
         if namespace.is_empty() || serving_name.is_empty() {
             continue;
         }
+        let fetch_started = Instant::now();
         let fetched = Api::<FweServing>::namespaced(client.clone(), &namespace)
             .get_opt(&serving_name)
             .await;
@@ -441,6 +442,11 @@ pub async fn run_reconcile_pass(
             Ok(Some(serving)) => serving,
             Ok(None) => continue,
             Err(err) => {
+                metrics.observe_reconcile(
+                    ControllerKind::FweServing,
+                    fetch_started.elapsed(),
+                    false,
+                );
                 summary.errors.push((
                     ControllerKind::FweServing,
                     format!("{namespace}/{serving_name}"),
@@ -621,9 +627,12 @@ mod tests {
     }
 
     fn sample_cluster_node(name: &str) -> Node {
+        use k8s_openapi::apimachinery::pkg::api::resource::Quantity;
+
         let mut labels = BTreeMap::new();
         labels.insert("kubernetes.io/hostname".to_string(), name.to_string());
         labels.insert("kubernetes.io/arch".to_string(), "amd64".to_string());
+        labels.insert("nvidia.com/gpu.present".to_string(), "true".to_string());
         Node {
             metadata: ObjectMeta {
                 name: Some(name.to_string()),
@@ -639,7 +648,13 @@ mod tests {
                 }]),
                 ..Default::default()
             }),
-            status: Some(NodeStatus::default()),
+            status: Some(NodeStatus {
+                allocatable: Some(BTreeMap::from([(
+                    "nvidia.com/gpu".to_string(),
+                    Quantity("1".to_string()),
+                )])),
+                ..Default::default()
+            }),
         }
     }
 
@@ -1270,16 +1285,30 @@ mod tests {
     async fn namespace_scoping_verify_parked_opt_in_multi_root_placement_and_probe_suppression()
     -> Result<(), Box<dyn std::error::Error>> {
         use fwe_operator_api::{
-            FweExpertPlacement, FweExpertPlacementSpec, FweNode, FweNodeSpec, PlacementBankSpec,
-            PlacementBoxSpec, PlacementConfigMapRef, PlacementRank, PlacementRoutingSpec,
+            FweExpertPlacement, FweExpertPlacementSpec, FweNode, FweNodeSpec, FweServingStatus,
+            PlacementBankSpec, PlacementBoxSpec, PlacementConfigMapRef, PlacementRank,
+            PlacementRoutingSpec, ServingBackendStatus,
         };
+        use kube::api::DeleteParams;
+        use std::convert::Infallible;
 
         let t0: Timestamp = "2026-12-19T12:00:00Z".parse()?;
         let server = MockApiserver::new();
-        server.seed("/api/v1/nodes", &sample_cluster_node(NODE))?;
-        server.seed("/api/v1/nodes", &sample_cluster_node("node-b"))?;
+        for n in [
+            NODE,
+            "node-b",
+            "node-c",
+            "node-other",
+            "node-opt",
+            "node-drain",
+        ] {
+            server.seed("/api/v1/nodes", &sample_cluster_node(n))?;
+        }
+        server.seed(&cms_col(), &gold_table_cm())?;
+        server.seed(&cms_col(), &canary_golds_cm())?;
 
-        // Two-root FweModel in `inference` + an FweModel in `other` that namespace-scoping ignores.
+        // Multi-root FweModel in `inference` (`node-a`, `node-b`) + an unparked FweModel/FweServing
+        // on dedicated `node-other` in namespace `other` that `namespace = Some("inference")` MUST ignore.
         let mut two_root = sample_model();
         two_root.spec.roots.push(ModelNodeRootSpec {
             node: "node-b".to_string(),
@@ -1290,48 +1319,74 @@ mod tests {
         server.seed(&fwemodels_col(), &two_root)?;
         let mut other_model = sample_model();
         other_model.metadata.namespace = Some("other".to_string());
+        other_model.spec.roots[0].node = "node-other".to_string();
         server.seed(
             &format!("/apis/{API_GROUP}/{API_VERSION}/namespaces/other/fwemodels"),
             &other_model,
         )?;
         let mut other_serving = sample_serving(ServingPhase::Canary);
         other_serving.metadata.namespace = Some("other".to_string());
+        other_serving.spec.backends[0].node = "node-other".to_string();
         server.seed(
             &format!("/apis/{API_GROUP}/{API_VERSION}/namespaces/other/fweservings"),
             &other_serving,
         )?;
-
-        // 1. Scoped to `inference`, `verify_parked_models = true` schedules verification Jobs in
-        //    `inference` even while `FweServing` is Parked, and never touches namespace `other`.
         server.seed(&fweservings_col(), &sample_serving(ServingPhase::Parked))?;
+
         let metrics = OperatorMetrics::new();
-        let opt_in_cfg = OperatorRunConfig {
+        let default_scoped = OperatorRunConfig {
             namespace: Some(NS.to_string()),
-            verify_parked_models: true,
+            verify_parked_models: false,
             ..OperatorRunConfig::default()
         };
-        let s1 = run_pass(&server, &metrics, &opt_in_cfg, t0).await?;
-        assert!(s1.errors.is_empty(), "{:?}", s1.errors);
+
+        // 1. Negative control + namespace scoping: with `verify_parked_models = false`, a Parked
+        //    FweServing, and NO FweExpertPlacement, neither `node-a` nor `node-b` schedules a
+        //    verify Job (`ParkedDeferral`), and namespace `other` is completely untouched.
+        let s0 = run_pass(&server, &metrics, &default_scoped, t0).await?;
+        assert!(s0.errors.is_empty(), "{:?}", s0.errors);
+        assert_eq!(
+            s0.models, 1,
+            "namespace-scoped pass must reconcile only `inference`"
+        );
+        assert_eq!(
+            s0.servings, 1,
+            "namespace-scoped pass must reconcile only `inference`"
+        );
         assert!(
             server
-                .get_stored::<Job>(&jobs_col(), &verify_job_name(MODEL_NAME, NODE))
-                .is_some(),
-            "verify_parked_models=true must schedule verify Jobs even while Parked"
+                .get_stored::<FweModel>(
+                    &format!("/apis/{API_GROUP}/{API_VERSION}/namespaces/other/fwemodels"),
+                    MODEL_NAME
+                )
+                .ok_or("other FweModel missing")?
+                .status
+                .is_none(),
+            "namespace-scoped pass must leave `other` FweModel status untouched"
         );
         assert!(
             server
                 .get_stored::<Job>(
                     "/apis/batch/v1/namespaces/other/jobs",
-                    &verify_job_name(MODEL_NAME, NODE)
+                    &verify_job_name(MODEL_NAME, "node-other")
                 )
                 .is_none(),
-            "namespace-scoped pass must ignore resources in other namespaces"
+            "namespace-scoped pass must schedule zero Jobs in namespace `other`"
         );
+        for root_node in [NODE, "node-b"] {
+            assert!(
+                server
+                    .get_stored::<Job>(&jobs_col(), &verify_job_name(MODEL_NAME, root_node))
+                    .is_none(),
+                "Parked model without placement must defer `{root_node}`"
+            );
+        }
+        assert_eq!(stored_model_condition(&server)?.reason, "ParkedDeferral");
 
-        // Complete `node-a` only, leaving `node-b` unverified; then switch to default
-        // `verify_parked_models = false` with an `FweExpertPlacement` referencing `MODEL_NAME`.
-        // Both roots must remain eligible so `node-b` also reaches `Verified=True`.
-        complete_verify_job_with_times(&server, t0, t0 + SignedDuration::from_secs(10))?;
+        // 2. Multi-root placement eligibility (`verify_parked_models = false`, serving still Parked):
+        //    adding an `FweExpertPlacement` referencing `MODEL_NAME` schedules verify Jobs on BOTH
+        //    `node-a` and `node-b`; after `node-a` verifies, adding a third root `node-c` STILL
+        //    schedules verification on `node-c` so model-wide `Verified=True` can be reached.
         let mut placement = FweExpertPlacement::new(
             "place-a",
             FweExpertPlacementSpec {
@@ -1367,11 +1422,26 @@ mod tests {
             &format!("/apis/{API_GROUP}/{API_VERSION}/namespaces/{NS}/fweexpertplacements"),
             &placement,
         )?;
-        let default_scoped = OperatorRunConfig {
-            namespace: Some(NS.to_string()),
-            verify_parked_models: false,
-            ..OperatorRunConfig::default()
-        };
+        let s1 = run_pass(
+            &server,
+            &metrics,
+            &default_scoped,
+            t0 + SignedDuration::from_secs(10),
+        )
+        .await?;
+        assert!(s1.errors.is_empty(), "{:?}", s1.errors);
+        for root_node in [NODE, "node-b"] {
+            assert!(
+                server
+                    .get_stored::<Job>(&jobs_col(), &verify_job_name(MODEL_NAME, root_node))
+                    .is_some(),
+                "placement-referenced model must schedule verify Job on `{root_node}` while Parked"
+            );
+        }
+
+        // Complete `node-a`, ingest it (`node-a` becomes `verified = true`), then add `node-c` to
+        // `MODEL_NAME` and assert the next pass schedules `node-c` even though `node-a` is verified!
+        complete_verify_job_with_times(&server, t0, t0 + SignedDuration::from_secs(15))?;
         let s2 = run_pass(
             &server,
             &metrics,
@@ -1380,73 +1450,278 @@ mod tests {
         )
         .await?;
         assert!(s2.errors.is_empty(), "{:?}", s2.errors);
-        // Pass `s2` ingested `node-a` (so `node-a` is now `verified = true`) and scheduled `node-b`;
-        // a subsequent pass must still keep `node-b` eligible rather than reverting it to `ParkedDeferral`.
+        let mut three_root: FweModel = server
+            .get_stored(&fwemodels_col(), MODEL_NAME)
+            .ok_or("stored FweModel missing")?;
         assert!(
-            server
-                .get_stored::<Job>(&jobs_col(), &verify_job_name(MODEL_NAME, "node-b"))
-                .is_some(),
-            "placement-referenced multi-root model must schedule verification on its remaining root"
+            three_root
+                .status
+                .as_ref()
+                .is_some_and(|st| st.nodes.iter().any(|n| n.node == NODE && n.verified)),
+            "node-a must already be verified before adding node-c"
         );
-        let report_b = serde_json::to_string(&crate::model::VerifyJobReport {
-            node: "node-b".to_string(),
-            verified_at: None,
-            files: vec![ModelFileMemo {
-                path: "model.gguf".to_string(),
-                sha256: MODEL_SHA.to_string(),
-                size_bytes: 1024,
-                mtime_unix: 1_766_140_000,
-            }],
-            store: None,
-            snapshot: None,
-            inspect_gguf_stdout: "GGUF v3 (1 shard(s)): 10 tensors (0 IQ4_XS), payload=1.0 MiB"
-                .to_string(),
-            verify_store_stdout: None,
-            routed_layers: Vec::new(),
-        })?;
-        server.complete_job_with_log(NS, &verify_job_name(MODEL_NAME, "node-b"), &report_b)?;
-        let s3 = run_pass(
+        three_root.spec.roots.push(ModelNodeRootSpec {
+            node: "node-c".to_string(),
+            host_path: "/var/lib/fwe/models/q4".to_string(),
+            store_host_path: None,
+            snapshot_host_path: None,
+        });
+        server.seed(&fwemodels_col(), &three_root)?;
+        let s2b = run_pass(
             &server,
             &metrics,
             &default_scoped,
-            t0 + SignedDuration::from_secs(40),
+            t0 + SignedDuration::from_secs(30),
         )
         .await?;
-        assert!(s3.errors.is_empty(), "{:?}", s3.errors);
-        assert_eq!(
-            stored_model_condition(&server)?.status,
-            ConditionStatus::True
+        assert!(s2b.errors.is_empty(), "{:?}", s2b.errors);
+        assert!(
+            server
+                .get_stored::<Job>(&jobs_col(), &verify_job_name(MODEL_NAME, "node-c"))
+                .is_some(),
+            "placement-referenced model must schedule new root `node-c` even after `node-a` is verified"
         );
 
-        // 2. Active serving suppresses opt-in `FweNode` bandwidth probe Jobs on that node.
+        // 3. `verify_parked_models = true` schedules verification on an unreferenced Parked model
+        //    (`opt-model` on `node-opt`) that `verify_parked_models = false` deferred.
+        let mut opt_model = sample_model();
+        opt_model.metadata.name = Some("opt-model".to_string());
+        opt_model.spec.roots[0].node = "node-opt".to_string();
+        server.seed(&fwemodels_col(), &opt_model)?;
+        let _ = run_pass(
+            &server,
+            &metrics,
+            &default_scoped,
+            t0 + SignedDuration::from_secs(35),
+        )
+        .await?;
+        assert!(
+            server
+                .get_stored::<Job>(&jobs_col(), &verify_job_name("opt-model", "node-opt"))
+                .is_none(),
+            "verify_parked_models=false must defer unreferenced opt-model"
+        );
+        let opt_in_cfg = OperatorRunConfig {
+            namespace: Some(NS.to_string()),
+            verify_parked_models: true,
+            ..OperatorRunConfig::default()
+        };
+        let _ = run_pass(
+            &server,
+            &metrics,
+            &opt_in_cfg,
+            t0 + SignedDuration::from_secs(36),
+        )
+        .await?;
+        assert!(
+            server
+                .get_stored::<Job>(&jobs_col(), &verify_job_name("opt-model", "node-opt"))
+                .is_some(),
+            "verify_parked_models=true must schedule unreferenced opt-model"
+        );
+
+        // 4. Positive + negative control for opt-in `FweNode` bandwidth probe suppression:
+        //    when `FweServing` on `node-a` is Parked (idle), `spec.probe = true` schedules the
+        //    probe Job; after deleting that uncompleted probe Job and unparking `FweServing`,
+        //    active serving suppresses recreating the probe Job.
         let mut fwenode: FweNode = server
             .get_stored(&fwenodes_col(), NODE)
             .ok_or("FweNode missing")?;
         fwenode.spec = FweNodeSpec { probe: true };
         server.seed(&fwenodes_col(), &fwenode)?;
-        server.seed(&cms_col(), &gold_table_cm())?;
-        server.seed(&cms_col(), &canary_golds_cm())?;
+        let s_idle_probe = run_pass(
+            &server,
+            &metrics,
+            &default_scoped,
+            t0 + SignedDuration::from_secs(45),
+        )
+        .await?;
+        assert!(s_idle_probe.errors.is_empty(), "{:?}", s_idle_probe.errors);
+        let probe_name = crate::node::probe_job_name(NODE);
+        assert!(
+            server
+                .get_stored::<Job>("/apis/batch/v1/namespaces/fwe-system/jobs", &probe_name)
+                .is_some(),
+            "idle node with `spec.probe = true` must schedule a bandwidth probe Job"
+        );
+        let _ = kube::Api::<Job>::namespaced(server.client(), "fwe-system")
+            .delete(&probe_name, &DeleteParams::default())
+            .await?;
+        assert!(
+            server
+                .get_stored::<Job>("/apis/batch/v1/namespaces/fwe-system/jobs", &probe_name)
+                .is_none()
+        );
+
         let mut active_srv: FweServing = server
             .get_stored(&fweservings_col(), SERVING_NAME)
             .ok_or("stored FweServing missing")?;
         active_srv.spec.phase = ServingPhase::Canary;
         server.seed(&fweservings_col(), &active_srv)?;
-        let s4 = run_pass(
+        let s_active_probe = run_pass(
             &server,
             &metrics,
             &default_scoped,
             t0 + SignedDuration::from_secs(60),
         )
         .await?;
-        assert!(s4.errors.is_empty(), "{:?}", s4.errors);
+        assert!(
+            s_active_probe.errors.is_empty(),
+            "{:?}",
+            s_active_probe.errors
+        );
+        assert!(
+            server
+                .get_stored::<Job>("/apis/batch/v1/namespaces/fwe-system/jobs", &probe_name)
+                .is_none(),
+            "active serving node must suppress opt-in node bandwidth probe Jobs"
+        );
+
+        // 5. `status_active` during drain (`spec.phase == Parked` while `status.backends[].state`
+        //    is still `Soaking`): `node-drain` remains active for model verification eligibility
+        //    and probe suppression until the backend finishes draining to `Parked`.
+        let mut drain_model = sample_model();
+        drain_model.metadata.name = Some("drain-model".to_string());
+        drain_model.spec.roots[0].node = "node-drain".to_string();
+        server.seed(&fwemodels_col(), &drain_model)?;
+        let mut drain_srv = sample_serving(ServingPhase::Parked);
+        drain_srv.metadata.name = Some("drain-srv".to_string());
+        drain_srv.spec.router = None;
+        drain_srv.spec.backends[0].name = "drain-b".to_string();
+        drain_srv.spec.backends[0].node = "node-drain".to_string();
+        drain_srv.spec.backends[0].model = "drain-model".to_string();
+        drain_srv.status = Some(FweServingStatus {
+            backends: vec![ServingBackendStatus {
+                name: "drain-b".to_string(),
+                deployment: "fwe-drain-srv-drain-b".to_string(),
+                state: BackendRolloutState::Soaking,
+                ready: true,
+                canary: None,
+                soak_started_at: None,
+                in_router: false,
+                last_applied_phase: Some(ServingPhase::Canary),
+                canary_spec_digest: None,
+                last_canary_job_uid: None,
+                soak_baseline_restarts: None,
+                soak_baseline_router_5xx: None,
+                failure_reason: None,
+            }],
+            observed_generation: Some(1),
+            conditions: Vec::new(),
+        });
+        server.seed(&fweservings_col(), &drain_srv)?;
+        let mut drain_fwenode = crate::node::new_fwe_node("node-drain");
+        drain_fwenode.spec = FweNodeSpec { probe: true };
+        server.seed(&fwenodes_col(), &drain_fwenode)?;
+        let s_drain = run_pass(
+            &server,
+            &metrics,
+            &default_scoped,
+            t0 + SignedDuration::from_secs(75),
+        )
+        .await?;
+        assert!(s_drain.errors.is_empty(), "{:?}", s_drain.errors);
+        assert!(
+            server
+                .get_stored::<Job>(&jobs_col(), &verify_job_name("drain-model", "node-drain"))
+                .is_some(),
+            "backend still Soaking in status under spec.phase=Parked must keep its node eligible"
+        );
         assert!(
             server
                 .get_stored::<Job>(
                     "/apis/batch/v1/namespaces/fwe-system/jobs",
-                    &crate::node::probe_job_name(NODE)
+                    &crate::node::probe_job_name("node-drain")
                 )
                 .is_none(),
-            "active serving node must suppress opt-in node bandwidth probe Jobs"
+            "backend still Soaking in status under spec.phase=Parked must suppress node probes"
+        );
+
+        // 6. Error counter attribution on `sync_cluster_nodes` failure (`fwenode`) and `FweServing`
+        //    re-fetch failure (`fweserving`).
+        let err_metrics = OperatorMetrics::new();
+        let err_mock = server.clone();
+        let err_client = kube::Client::new(
+            tower::service_fn(move |req: http::Request<kube::client::Body>| {
+                let inner = err_mock.clone();
+                async move {
+                    let path = req.uri().path();
+                    if path == "/api/v1/nodes"
+                        || path
+                            == format!(
+                                "/apis/{API_GROUP}/{API_VERSION}/namespaces/{NS}/fweservings/{SERVING_NAME}"
+                            )
+                    {
+                        let body = serde_json::to_vec(&serde_json::json!({
+                            "apiVersion": "v1",
+                            "kind": "Status",
+                            "status": "Failure",
+                            "message": "injected endpoint error",
+                            "reason": "InternalError",
+                            "code": 500
+                        }))
+                        .unwrap_or_default();
+                        let resp = http::Response::builder()
+                            .status(http::StatusCode::INTERNAL_SERVER_ERROR)
+                            .header("content-type", "application/json")
+                            .body(kube::client::Body::from(body))
+                            .unwrap_or_else(|_| http::Response::new(kube::client::Body::empty()));
+                        Ok::<http::Response<kube::client::Body>, Infallible>(resp)
+                    } else {
+                        Ok::<http::Response<kube::client::Body>, Infallible>(
+                            inner.handle(req).await,
+                        )
+                    }
+                }
+            }),
+            "default",
+        );
+        let s_err = run_reconcile_pass(
+            &err_client,
+            &default_scoped,
+            &err_metrics,
+            t0 + SignedDuration::from_secs(90),
+        )
+        .await?;
+        assert!(
+            s_err
+                .errors
+                .iter()
+                .any(|(kind, key, _)| *kind == ControllerKind::FweNode && key == "cluster/nodes"),
+            "{:?}",
+            s_err.errors
+        );
+        assert!(
+            s_err.errors.iter().any(|(kind, key, _)| {
+                *kind == ControllerKind::FweServing && key == &format!("{NS}/{SERVING_NAME}")
+            }),
+            "{:?}",
+            s_err.errors
+        );
+        let err_body = err_metrics.render_prometheus_at(t0 + SignedDuration::from_secs(90));
+        assert_eq!(
+            metric_value(
+                &err_body,
+                r#"fwe_reconcile_errors_total{controller="fwenode"} "#
+            ),
+            Some(1),
+            "{err_body}"
+        );
+        assert_eq!(
+            metric_value(
+                &err_body,
+                r#"fwe_reconcile_errors_total{controller="fweserving"} "#
+            ),
+            Some(1),
+            "{err_body}"
+        );
+        assert_eq!(
+            metric_value(
+                &err_body,
+                r#"fwe_reconcile_errors_total{controller="fwemodel"} "#
+            ),
+            Some(0),
+            "{err_body}"
         );
         Ok(())
     }

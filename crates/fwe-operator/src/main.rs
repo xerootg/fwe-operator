@@ -177,18 +177,12 @@ async fn main() -> Result<(), OperatorError> {
             let client = kube::Client::try_default().await?;
 
             let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+            #[cfg(unix)]
+            let mut sigterm =
+                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
             tokio::spawn(async move {
                 #[cfg(unix)]
                 {
-                    let mut sigterm = match tokio::signal::unix::signal(
-                        tokio::signal::unix::SignalKind::terminate(),
-                    ) {
-                        Ok(sigterm) => sigterm,
-                        Err(err) => {
-                            eprintln!("failed to install SIGTERM handler: {err}");
-                            return;
-                        }
-                    };
                     tokio::select! {
                         _ = tokio::signal::ctrl_c() => {}
                         _ = sigterm.recv() => {}
@@ -450,6 +444,17 @@ mod tests {
             Ok(()) => return Err("invalid namespace must be rejected".into()),
         };
         assert!(err.to_string().contains("Bad_Namespace"), "{err}");
+
+        let bad_probe_namespace =
+            Cli::try_parse_from(["fwe-operator", "run", "--probe-namespace", "Bad_Probe"])?;
+        let Command::Run(args) = bad_probe_namespace.command else {
+            return Err("expected the run subcommand".into());
+        };
+        let err = match args.into_config().validate() {
+            Err(err) => err,
+            Ok(()) => return Err("invalid probe namespace must be rejected".into()),
+        };
+        assert!(err.to_string().contains("Bad_Probe"), "{err}");
 
         let negative_deadline =
             Cli::try_parse_from(["fwe-operator", "run", "--canary-deadline-secs=-1"])?;
