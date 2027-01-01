@@ -1,13 +1,21 @@
 //! `fwe-operator` command-line entry point.
 
 use std::io::{self, Write as _};
+use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
 
 use clap::{Args, Parser, Subcommand};
+use fwe_operator::controller::{
+    DEFAULT_ADMIN_LISTEN, DEFAULT_OPERATOR_IMAGE, DEFAULT_RECONCILE_INTERVAL_SECS,
+    DEFAULT_RUN_CANARY_ACTIVE_DEADLINE_SECS, OperatorRunConfig, run_controller_until,
+};
 use fwe_operator::observability::{
     DEFAULT_ADMIN_PORT_NAME, DEFAULT_OPERATOR_NAMESPACE, DEFAULT_SCRAPE_INTERVAL,
     DEFAULT_SCRAPE_TIMEOUT, DEFAULT_SERVICE_MONITOR_NAME, Dns1123Label, Dns1123Subdomain,
-    IanaPortName, LabelPair, ScrapeDuration, ServiceMonitorConfig, render_service_monitor_yaml,
+    IanaPortName, LabelPair, OperatorMetrics, ReadinessState, ScrapeDuration, ServiceMonitorConfig,
+    render_service_monitor_yaml,
 };
 use fwe_operator::serving::render_serving_from_path;
 use fwe_operator::{OperatorError, bundled_crds_yaml};
@@ -40,6 +48,56 @@ enum Command {
     },
     /// Render the Prometheus Operator `ServiceMonitor` manifest for `fwe-operator`'s `/metrics` admin endpoint.
     Servicemonitor(ServiceMonitorArgs),
+    /// Run the live reconciliation loop for all four controllers with the admin HTTP server.
+    Run(RunArgs),
+}
+
+/// Flags of `fwe-operator run`, parsed straight into [`OperatorRunConfig`] fields.
+#[derive(Debug, Args)]
+struct RunArgs {
+    /// Admin HTTP listener address serving `/metrics`, `/healthz`, and `/readyz`.
+    #[arg(long, default_value = DEFAULT_ADMIN_LISTEN)]
+    admin_listen: SocketAddr,
+    /// Optional single namespace to watch; omit to watch all namespaces.
+    #[arg(long)]
+    namespace: Option<String>,
+    /// Seconds between reconciliation passes (at least 1).
+    #[arg(long, default_value_t = DEFAULT_RECONCILE_INTERVAL_SECS)]
+    reconcile_interval_secs: u64,
+    /// Container image providing `fwe inspect-gguf` / `fwe verify-store` for model verification Jobs.
+    #[arg(long, default_value = DEFAULT_OPERATOR_IMAGE)]
+    verify_image: String,
+    /// Container image providing `fwe probe-node` for node probe Jobs.
+    #[arg(long, default_value = DEFAULT_OPERATOR_IMAGE)]
+    probe_image: String,
+    /// Namespace in which node probe Jobs are created.
+    #[arg(long, default_value = DEFAULT_OPERATOR_NAMESPACE)]
+    probe_namespace: String,
+    /// Optional dedicated canary container image; defaults to each backend's `image`.
+    #[arg(long)]
+    canary_image: Option<String>,
+    /// Maximum runtime (`activeDeadlineSeconds`) for exactness canary Jobs.
+    #[arg(long, default_value_t = DEFAULT_RUN_CANARY_ACTIVE_DEADLINE_SECS)]
+    canary_deadline_secs: i64,
+    /// Also verify models on nodes without an active serving or placement need.
+    #[arg(long, default_value_t = false)]
+    verify_parked_models: bool,
+}
+
+impl RunArgs {
+    fn into_config(self) -> OperatorRunConfig {
+        OperatorRunConfig {
+            admin_listen: self.admin_listen,
+            namespace: self.namespace,
+            reconcile_interval: Duration::from_secs(self.reconcile_interval_secs),
+            verify_image: self.verify_image,
+            probe_image: self.probe_image,
+            probe_namespace: self.probe_namespace,
+            canary_image: self.canary_image,
+            canary_active_deadline_secs: self.canary_deadline_secs,
+            verify_parked_models: self.verify_parked_models,
+        }
+    }
 }
 
 /// Flags of `fwe-operator servicemonitor`, parsed straight into the typed config fields.
@@ -109,6 +167,37 @@ async fn main() -> Result<(), OperatorError> {
             io::stdout().write_all(yaml.as_bytes())?;
             Ok(())
         }
+        Command::Run(args) => {
+            // Validate before connecting to Kubernetes so a bad flag fails fast with a clear message.
+            let config = args.into_config();
+            config.validate()?;
+
+            let metrics = Arc::new(OperatorMetrics::new());
+            let readiness = Arc::new(ReadinessState::default());
+            let client = kube::Client::try_default().await?;
+
+            let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+            #[cfg(unix)]
+            let mut sigterm =
+                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+            tokio::spawn(async move {
+                #[cfg(unix)]
+                {
+                    tokio::select! {
+                        _ = tokio::signal::ctrl_c() => {}
+                        _ = sigterm.recv() => {}
+                    }
+                }
+                #[cfg(not(unix))]
+                {
+                    let _ = tokio::signal::ctrl_c().await;
+                }
+                let _ = shutdown_tx.send(true);
+                drop(shutdown_tx);
+            });
+
+            run_controller_until(client, config, metrics, readiness, shutdown_rx).await
+        }
     }
 }
 
@@ -120,7 +209,7 @@ mod tests {
 
     use fwe_operator::observability::{ServiceMonitorConfig, render_service_monitor_yaml};
 
-    use super::{Cli, Command, ServiceMonitorArgs};
+    use super::{Cli, Command, OperatorRunConfig, ServiceMonitorArgs};
 
     #[test]
     fn cli_parses_crds_and_render_subcommands() -> Result<(), clap::Error> {
@@ -253,6 +342,126 @@ mod tests {
             render_service_monitor_yaml(&cfg)?,
             include_str!("../../../deploy/monitoring/servicemonitor.yaml")
         );
+        Ok(())
+    }
+
+    #[test]
+    fn run_subcommand_defaults_match_operator_run_config() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let cli = Cli::try_parse_from(["fwe-operator", "run"])?;
+        let Command::Run(args) = cli.command else {
+            return Err("expected the run subcommand".into());
+        };
+        let config = args.into_config();
+        assert_eq!(config, OperatorRunConfig::default());
+        assert!(config.validate().is_ok(), "defaults must validate");
+        Ok(())
+    }
+
+    #[test]
+    fn run_subcommand_custom_flags_reach_the_config() -> Result<(), Box<dyn std::error::Error>> {
+        let cli = Cli::try_parse_from([
+            "fwe-operator",
+            "run",
+            "--admin-listen",
+            "127.0.0.1:9443",
+            "--namespace",
+            "inference",
+            "--reconcile-interval-secs",
+            "5",
+            "--verify-image",
+            "ghcr.io/xerootg/fwe-engine:v1",
+            "--probe-image",
+            "ghcr.io/xerootg/fwe-engine:v2",
+            "--probe-namespace",
+            "ops",
+            "--canary-image",
+            "ghcr.io/xerootg/fwe-engine:canary",
+            "--canary-deadline-secs",
+            "900",
+            "--verify-parked-models",
+        ])?;
+        let Command::Run(args) = cli.command else {
+            return Err("expected the run subcommand".into());
+        };
+        let config = args.into_config();
+        assert_eq!(config.admin_listen.to_string(), "127.0.0.1:9443");
+        assert_eq!(config.namespace.as_deref(), Some("inference"));
+        assert_eq!(config.reconcile_interval, std::time::Duration::from_secs(5));
+        assert_eq!(config.verify_image, "ghcr.io/xerootg/fwe-engine:v1");
+        assert_eq!(config.probe_image, "ghcr.io/xerootg/fwe-engine:v2");
+        assert_eq!(config.probe_namespace, "ops");
+        assert_eq!(
+            config.canary_image.as_deref(),
+            Some("ghcr.io/xerootg/fwe-engine:canary")
+        );
+        assert_eq!(config.canary_active_deadline_secs, 900);
+        assert!(config.verify_parked_models);
+        assert!(config.validate().is_ok());
+        Ok(())
+    }
+
+    #[test]
+    fn run_subcommand_rejects_invalid_flags_and_config_values()
+    -> Result<(), Box<dyn std::error::Error>> {
+        // Malformed values are rejected by clap's parser.
+        for (flag, bad) in [
+            ("--admin-listen", "not-an-address"),
+            ("--reconcile-interval-secs", "abc"),
+            ("--canary-deadline-secs", "1.5"),
+        ] {
+            assert!(
+                Cli::try_parse_from(["fwe-operator", "run", flag, bad]).is_err(),
+                "expected `{flag} {bad}` to be rejected"
+            );
+        }
+
+        // Cross-field rules are rejected by OperatorRunConfig::validate.
+        let zero_interval =
+            Cli::try_parse_from(["fwe-operator", "run", "--reconcile-interval-secs", "0"])?;
+        let Command::Run(args) = zero_interval.command else {
+            return Err("expected the run subcommand".into());
+        };
+        let err = match args.into_config().validate() {
+            Err(err) => err,
+            Ok(()) => return Err("zero reconcile interval must be rejected".into()),
+        };
+        assert!(err.to_string().contains("reconcile interval"), "{err}");
+
+        let blank_image = Cli::try_parse_from(["fwe-operator", "run", "--verify-image", "   "])?;
+        let Command::Run(args) = blank_image.command else {
+            return Err("expected the run subcommand".into());
+        };
+        assert!(args.into_config().validate().is_err());
+
+        let bad_namespace =
+            Cli::try_parse_from(["fwe-operator", "run", "--namespace", "Bad_Namespace"])?;
+        let Command::Run(args) = bad_namespace.command else {
+            return Err("expected the run subcommand".into());
+        };
+        let err = match args.into_config().validate() {
+            Err(err) => err,
+            Ok(()) => return Err("invalid namespace must be rejected".into()),
+        };
+        assert!(err.to_string().contains("Bad_Namespace"), "{err}");
+
+        let bad_probe_namespace =
+            Cli::try_parse_from(["fwe-operator", "run", "--probe-namespace", "Bad_Probe"])?;
+        let Command::Run(args) = bad_probe_namespace.command else {
+            return Err("expected the run subcommand".into());
+        };
+        let err = match args.into_config().validate() {
+            Err(err) => err,
+            Ok(()) => return Err("invalid probe namespace must be rejected".into()),
+        };
+        assert!(err.to_string().contains("Bad_Probe"), "{err}");
+
+        let negative_deadline =
+            Cli::try_parse_from(["fwe-operator", "run", "--canary-deadline-secs=-1"])?;
+        let Command::Run(args) = negative_deadline.command else {
+            return Err("expected the run subcommand".into());
+        };
+        assert!(args.into_config().validate().is_err());
         Ok(())
     }
 }

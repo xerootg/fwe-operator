@@ -134,6 +134,10 @@ pub struct ModelReconcileConfig {
     pub verify_retry_interval_secs: i64,
     /// Maximum runtime (`activeDeadlineSeconds`) allowed for a model verification `Job`.
     pub verify_active_deadline_secs: i64,
+    /// Nodes on which new verification `Job`s may be scheduled. `None` verifies every declared
+    /// root; `Some(set)` defers any root whose node is missing from the set (for example a
+    /// parked/idle node with no active `FweServing` or `FweExpertPlacement` requiring it).
+    pub eligible_nodes: Option<BTreeSet<String>>,
 }
 
 impl ModelReconcileConfig {
@@ -144,12 +148,20 @@ impl ModelReconcileConfig {
             verify_image: verify_image.into(),
             verify_retry_interval_secs: DEFAULT_VERIFY_RETRY_INTERVAL_SECS,
             verify_active_deadline_secs: DEFAULT_VERIFY_ACTIVE_DEADLINE_SECS,
+            eligible_nodes: None,
         }
+    }
+
+    /// Restricts new verification `Job`s to `nodes` (see [`ModelReconcileConfig::eligible_nodes`]).
+    #[must_use]
+    pub fn with_eligible_nodes(mut self, nodes: BTreeSet<String>) -> Self {
+        self.eligible_nodes = Some(nodes);
+        self
     }
 }
 
 /// Action summary returned by [`reconcile_fwemodel`].
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct ModelReconcileOutcome {
     /// Verification `Job` names newly created during this reconcile call.
     pub scheduled_jobs: Vec<String>,
@@ -161,6 +173,9 @@ pub struct ModelReconcileOutcome {
     pub failed_jobs: Vec<(String, String)>,
     /// Target nodes skipped on this tick due to per-node single-Job concurrency, node readiness, or retry backoff.
     pub deferred_nodes: Vec<String>,
+    /// `(root.node, wall-clock seconds)` for verification `Job`s newly ingested this reconcile
+    /// call whose `status` carried valid `startTime`/`completionTime` values.
+    pub completed_durations: Vec<(String, f64)>,
     /// Whether all declared roots in `FweModel.spec.roots` are verified at the end of this reconcile call.
     pub all_verified: bool,
 }
@@ -1611,6 +1626,20 @@ pub(crate) fn classify_job(job: &Job) -> JobPhase {
     JobPhase::Running
 }
 
+/// Extracts the wall-clock runtime in seconds of a terminal verification `Job` from its
+/// `status.startTime` / `status.completionTime` pair, or `None` when either is missing,
+/// unparseable, or yields a non-finite duration. Negative durations clamp to `0.0`.
+fn completed_job_duration_secs(job: &Job) -> Option<f64> {
+    let status = job.status.as_ref()?;
+    let start = status.start_time.as_ref()?.0;
+    let end = status.completion_time.as_ref()?.0;
+    let secs = end.duration_since(start).as_secs_f64();
+    if !secs.is_finite() {
+        return None;
+    }
+    Some(secs.max(0.0))
+}
+
 fn job_target_node_name(job: &Job) -> Option<String> {
     let ann_key = annotation_node_name_key();
     if let Some(v) = job
@@ -2371,6 +2400,8 @@ pub async fn reconcile_fwemodel(
     let mut any_failed_on_current_gen = false;
     let mut any_busy_deferred = false;
     let mut any_stale_after_complete = false;
+    let mut any_parked_deferred = false;
+    let mut parked_deferred_nodes: Vec<String> = Vec::new();
     let mut first_unschedulable_msg: Option<String> = None;
     let mut terminal_jobs_to_delete: Vec<String> = Vec::new();
 
@@ -2451,6 +2482,7 @@ pub async fn reconcile_fwemodel(
                 }
             } else {
                 let checked_stats_digest = job_stats_digest(&job).map(ToString::to_string);
+                let completed_secs = completed_job_duration_secs(&job);
 
                 match classify_job(&job) {
                     JobPhase::Running => {
@@ -2580,6 +2612,11 @@ pub async fn reconcile_fwemodel(
                                             continue;
                                         }
                                         outcome.completed_jobs.push(job_name.clone());
+                                        if let Some(secs) = completed_secs {
+                                            outcome
+                                                .completed_durations
+                                                .push((root.node.clone(), secs));
+                                        }
                                         next_nodes.push(verified_st);
                                         terminal_jobs_to_delete.push(job_name);
                                         continue;
@@ -2676,6 +2713,25 @@ pub async fn reconcile_fwemodel(
             let mut clean = prev.clone();
             clean.message = None;
             next_nodes.push(clean);
+            continue;
+        }
+
+        if config
+            .eligible_nodes
+            .as_ref()
+            .is_some_and(|set| !set.contains(&root.node))
+        {
+            any_parked_deferred = true;
+            parked_deferred_nodes.push(root.node.clone());
+            outcome.deferred_nodes.push(root.node.clone());
+            next_nodes.push(pending_node_status(
+                prev_node_st,
+                root,
+                format!(
+                    "Deferred model verification on idle node `{}` while no active FweServing or FweExpertPlacement requires it",
+                    root.node
+                ),
+            ));
             continue;
         }
 
@@ -2866,6 +2922,18 @@ pub async fn reconcile_fwemodel(
             generation,
             now,
         )
+    } else if any_parked_deferred {
+        build_verified_condition(
+            prev_conditions,
+            ConditionStatus::False,
+            "ParkedDeferral",
+            format!(
+                "Model verification deferred on idle node root(s): {}",
+                parked_deferred_nodes.join(", ")
+            ),
+            generation,
+            now,
+        )
     } else {
         build_verified_condition(
             prev_conditions,
@@ -2903,21 +2971,21 @@ pub async fn reconcile_fwemodel(
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeMap;
+    use std::collections::{BTreeMap, BTreeSet};
     use std::fs;
     #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
     use std::process::Command;
 
     use fwe_operator_api::{
-        API_GROUP, ConditionStatus, FweModel, FweModelSpec, ModelFamily, ModelFileMemo,
+        API_GROUP, Condition, ConditionStatus, FweModel, FweModelSpec, ModelFamily, ModelFileMemo,
         ModelFileSpec, ModelNodeRootSpec, ModelSnapshotSpec, ModelSnapshotStatus, ModelStoreSpec,
         StoreFormat,
     };
     use jiff::{SignedDuration, Timestamp};
     use k8s_openapi::api::batch::v1::Job;
     use k8s_openapi::api::core::v1::{ConfigMap, Node, NodeSpec, NodeStatus, Taint};
-    use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
+    use k8s_openapi::apimachinery::pkg::apis::meta::v1::{ObjectMeta, Time};
     use kube::Resource;
 
     use crate::mock_k8s::MockApiserver;
@@ -4496,6 +4564,178 @@ mod tests {
                 .as_ref()
                 .is_some_and(|s| s.routed_layers.is_empty()),
             "stale routedLayers from previous model digest must not leak onto new model"
+        );
+        Ok(())
+    }
+
+    fn verified_condition_of(stored: &FweModel) -> Result<&Condition, Box<dyn std::error::Error>> {
+        stored
+            .status
+            .as_ref()
+            .ok_or("FweModel status missing")?
+            .conditions
+            .iter()
+            .find(|c| c.type_ == CONDITION_VERIFIED)
+            .ok_or_else(|| "Verified condition missing".into())
+    }
+
+    #[tokio::test]
+    async fn eligible_nodes_defer_new_verification_jobs_and_park_the_condition()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let server = MockApiserver::new();
+        let client = server.client();
+        let t0: Timestamp = "2026-12-19T12:00:00Z".parse()?;
+        let models_col = format!(
+            "/apis/{}/namespaces/inference/{}",
+            FweModel::api_version(&()),
+            FweModel::plural(&())
+        );
+        let jobs_col = "/apis/batch/v1/namespaces/inference/jobs";
+
+        server.seed("/api/v1/nodes", &sample_cluster_node("node-a"))?;
+        server.seed(
+            &models_col,
+            &sample_fwemodel("glm-5-3-flash-q2", "inference", &["node-a"]),
+        )?;
+
+        let mut eligible = BTreeSet::new();
+        eligible.insert("node-a".to_string());
+        let active_cfg = ModelReconcileConfig::new("ghcr.io/xerootg/fwe-engine:test")
+            .with_eligible_nodes(eligible);
+        let parked_cfg = ModelReconcileConfig::new("ghcr.io/xerootg/fwe-engine:test")
+            .with_eligible_nodes(BTreeSet::new());
+
+        // An empty eligible set defers the unverified root and records ParkedDeferral.
+        let out_parked = reconcile_fwemodel(
+            &client,
+            &parked_cfg,
+            "inference",
+            "glm-5-3-flash-q2",
+            None,
+            t0,
+        )
+        .await?;
+        assert_eq!(out_parked.deferred_nodes, vec!["node-a".to_string()]);
+        assert!(out_parked.scheduled_jobs.is_empty());
+        assert!(!out_parked.all_verified);
+        let stored: FweModel = server
+            .get_stored(&models_col, "glm-5-3-flash-q2")
+            .ok_or("model missing")?;
+        let condition = verified_condition_of(&stored)?;
+        assert_eq!(condition.status, ConditionStatus::False);
+        assert_eq!(condition.reason, "ParkedDeferral");
+        assert!(
+            condition.message.contains("node-a"),
+            "{}",
+            condition.message
+        );
+        assert!(
+            server
+                .get_stored::<Job>(jobs_col, &verify_job_name("glm-5-3-flash-q2", "node-a"))
+                .is_none(),
+            "parked deferral must not schedule a verification Job"
+        );
+
+        // An eligible node schedules normally.
+        let out_active = reconcile_fwemodel(
+            &client,
+            &active_cfg,
+            "inference",
+            "glm-5-3-flash-q2",
+            None,
+            t0,
+        )
+        .await?;
+        assert_eq!(out_active.scheduled_jobs.len(), 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn completed_durations_come_from_job_times_and_survive_parked_reruns()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let server = MockApiserver::new();
+        let client = server.client();
+        let t0: Timestamp = "2026-12-19T12:00:00Z".parse()?;
+        let models_col = format!(
+            "/apis/{}/namespaces/inference/{}",
+            FweModel::api_version(&()),
+            FweModel::plural(&())
+        );
+        let jobs_col = "/apis/batch/v1/namespaces/inference/jobs";
+        let report = sample_report_json("node-a", 1_766_140_000, 1_766_140_000);
+
+        server.seed("/api/v1/nodes", &sample_cluster_node("node-a"))?;
+        server.seed(
+            &models_col,
+            &sample_fwemodel("glm-5-3-flash-q2", "inference", &["node-a"]),
+        )?;
+        let cfg = ModelReconcileConfig::new("ghcr.io/xerootg/fwe-engine:test");
+
+        // A completed Job with `completionTime` only (missing `startTime`) ingests without a duration.
+        let first_job = verify_job_name("glm-5-3-flash-q2", "node-a");
+        let out1 =
+            reconcile_fwemodel(&client, &cfg, "inference", "glm-5-3-flash-q2", None, t0).await?;
+        assert_eq!(out1.scheduled_jobs, vec![first_job.clone()]);
+        server.complete_job_with_log("inference", &first_job, &report)?;
+        let mut half_timed: Job = server
+            .get_stored(jobs_col, &first_job)
+            .ok_or("first job missing")?;
+        if let Some(st) = half_timed.status.as_mut() {
+            st.start_time = None;
+            st.completion_time = Some(Time("2026-12-19T12:00:00Z".parse::<Timestamp>()?));
+        }
+        server.seed(jobs_col, &half_timed)?;
+        let out2 =
+            reconcile_fwemodel(&client, &cfg, "inference", "glm-5-3-flash-q2", None, t0).await?;
+        assert!(out2.all_verified);
+        assert!(out2.completed_jobs.contains(&first_job));
+        assert!(out2.completed_durations.is_empty());
+
+        // A parked rerun keeps the fresh Verified=True condition and schedules nothing.
+        let parked_cfg = ModelReconcileConfig::new("ghcr.io/xerootg/fwe-engine:test")
+            .with_eligible_nodes(BTreeSet::new());
+        let out3 = reconcile_fwemodel(
+            &client,
+            &parked_cfg,
+            "inference",
+            "glm-5-3-flash-q2",
+            None,
+            t0,
+        )
+        .await?;
+        assert!(out3.all_verified);
+        assert!(out3.deferred_nodes.is_empty());
+        assert!(out3.scheduled_jobs.is_empty());
+        let stored: FweModel = server
+            .get_stored(&models_col, "glm-5-3-flash-q2")
+            .ok_or("model missing")?;
+        let condition = verified_condition_of(&stored)?;
+        assert_eq!(condition.status, ConditionStatus::True);
+        assert_eq!(condition.reason, "AllRootsVerified");
+
+        // A newly ingested Job with valid times records (node, seconds) on the outcome.
+        let second = sample_fwemodel("glm-second", "inference", &["node-a"]);
+        server.seed(&models_col, &second)?;
+        let second_job = verify_job_name("glm-second", "node-a");
+        let out4 = reconcile_fwemodel(&client, &cfg, "inference", "glm-second", None, t0).await?;
+        assert_eq!(out4.scheduled_jobs, vec![second_job.clone()]);
+        server.complete_job_with_log("inference", &second_job, &report)?;
+        let mut timed: Job = server
+            .get_stored(jobs_col, &second_job)
+            .ok_or("second job missing")?;
+        let status = timed.status.as_mut().ok_or("second job status missing")?;
+        status.start_time = Some(Time("2026-12-19T11:58:00Z".parse::<Timestamp>()?));
+        status.completion_time = Some(Time("2026-12-19T12:00:00Z".parse::<Timestamp>()?));
+        server.seed(jobs_col, &timed)?;
+
+        let out5 = reconcile_fwemodel(&client, &cfg, "inference", "glm-second", None, t0).await?;
+        assert_eq!(out5.completed_jobs, vec![second_job]);
+        assert_eq!(out5.completed_durations.len(), 1);
+        assert_eq!(out5.completed_durations[0].0, "node-a");
+        assert!(
+            (out5.completed_durations[0].1 - 120.0).abs() < 1e-9,
+            "{:?}",
+            out5.completed_durations
         );
         Ok(())
     }
