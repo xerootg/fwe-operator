@@ -5,6 +5,7 @@ use std::io;
 use fwe_operator_api::{ApiError, render_crd_stream};
 use thiserror::Error;
 
+pub mod controller;
 #[cfg(test)]
 pub(crate) mod mock_k8s;
 pub mod model;
