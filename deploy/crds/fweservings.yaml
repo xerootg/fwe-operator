@@ -498,13 +498,42 @@ spec:
                       required:
                       - result
                       type: object
+                    canarySpecDigest:
+                      description: |-
+                        Controller memo: 16-hex FNV-1a digest of the backend's canary/exactness inputs evaluated
+                        by the latest canary or preflight verdict. A recorded verdict is only reused while this
+                        digest matches the current inputs; any spec/golds/model change forces a fresh canary.
+                      nullable: true
+                      type: string
                     deployment:
                       description: Name of the operator-managed `Deployment` for this backend.
+                      type: string
+                    failureReason:
+                      description: |-
+                        Controller memo: stable failure classification of the last backend failure
+                        (`OrderMismatch`, `GoldConfigMapMismatch`, `NodeMismatch`, `CanaryFailed`, or
+                        `SoakFailed`), used to keep the `Failed` status condition reason deterministic
+                        across operator restarts. Cleared whenever the backend leaves `Failed`.
+                      nullable: true
                       type: string
                     inRouter:
                       default: false
                       description: Whether this backend is currently registered in the router `ConfigMap`.
                       type: boolean
+                    lastAppliedPhase:
+                      description: Git-declared serving rollout phase (`Parked`, `Canary`, or `Serving`).
+                      enum:
+                      - Parked
+                      - Canary
+                      - Serving
+                      nullable: true
+                      type: string
+                    lastCanaryJobUid:
+                      description: |-
+                        Controller memo: Kubernetes `metadata.uid` of the last terminal canary `Job` ingested,
+                        so a completed `Job` is never ingested twice across operator restarts.
+                      nullable: true
+                      type: string
                     name:
                       description: Backend identifier matching `spec.backends[].name`.
                       type: string
@@ -514,6 +543,21 @@ spec:
                         Whether the backend `Deployment` currently reports a ready replica answering
                         `/health`.
                       type: boolean
+                    soakBaselineRestarts:
+                      description: |-
+                        Controller memo: sum of pod container restart counts observed when `Soaking` started,
+                        so container restarts during the soak window are detected accurately.
+                      format: int32
+                      nullable: true
+                      type: integer
+                    soakBaselineRouter5xx:
+                      description: |-
+                        Controller memo: cumulative router 5xx count observed for this backend when `Soaking`
+                        started, so pre-existing historical 5xx counts do not fail a new soak window.
+                      format: uint64
+                      minimum: 0.0
+                      nullable: true
+                      type: integer
                     soakStartedAt:
                       description: RFC 3339 timestamp when spill soak began after a passing canary.
                       nullable: true

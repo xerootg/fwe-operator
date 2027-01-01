@@ -975,7 +975,7 @@ fn build_verify_tolerations(cluster_node: Option<&Node>) -> Vec<Toleration> {
     out
 }
 
-fn sh_single_quote(s: &str) -> String {
+pub(crate) fn sh_single_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
 }
 
@@ -1571,13 +1571,13 @@ pub fn apply_verify_job_report(
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-enum JobPhase {
+pub(crate) enum JobPhase {
     Running,
     Succeeded,
     Failed(String),
 }
 
-fn classify_job(job: &Job) -> JobPhase {
+pub(crate) fn classify_job(job: &Job) -> JobPhase {
     let backoff_limit = job
         .spec
         .as_ref()
@@ -1704,7 +1704,7 @@ fn job_is_owned_by_fwemodel(job: &Job, model: &FweModel, expected_node: Option<&
     }
 }
 
-fn pod_belongs_to_job(pod: &Pod, job_uid: Option<&str>) -> bool {
+pub(crate) fn pod_belongs_to_job(pod: &Pod, job_uid: Option<&str>) -> bool {
     let Some(uid) = job_uid.filter(|u| !u.is_empty()) else {
         return true;
     };
@@ -1735,11 +1735,15 @@ fn pod_phase_rank(pod: &Pod) -> u8 {
     }
 }
 
-async fn fetch_verify_job_pod_log(
+/// Fetches the pod log of a terminal operator-managed `Job`, preferring pods owned by the
+/// `Job`'s current `uid` and returning `None` when no matching pod or log exists.
+pub(crate) async fn fetch_job_pod_log(
     client: &Client,
     namespace: &str,
     job_name: &str,
     job_uid: Option<&str>,
+    container_name: &str,
+    max_log_bytes: usize,
 ) -> Result<Option<String>, OperatorError> {
     let pods_api: Api<Pod> = Api::namespaced(client.clone(), namespace);
     let selector = match job_uid.filter(|u| !u.is_empty()) {
@@ -1774,9 +1778,9 @@ async fn fetch_verify_job_pod_log(
         .logs(
             pod_name,
             &LogParams {
-                container: Some(VERIFY_CONTAINER_NAME.to_string()),
+                container: Some(container_name.to_string()),
                 tail_lines: Some(VERIFY_POD_LOG_TAIL_LINES),
-                limit_bytes: Some(i64::try_from(MAX_VERIFY_POD_LOG_BYTES + 1).unwrap_or(1_048_577)),
+                limit_bytes: Some(i64::try_from(max_log_bytes + 1).unwrap_or(1_048_577)),
                 ..Default::default()
             },
         )
@@ -1786,6 +1790,23 @@ async fn fetch_verify_job_pod_log(
         Err(kube::Error::Api(resp)) if matches!(resp.code, 400 | 404) => Ok(None),
         Err(err) => Err(err.into()),
     }
+}
+
+async fn fetch_verify_job_pod_log(
+    client: &Client,
+    namespace: &str,
+    job_name: &str,
+    job_uid: Option<&str>,
+) -> Result<Option<String>, OperatorError> {
+    fetch_job_pod_log(
+        client,
+        namespace,
+        job_name,
+        job_uid,
+        VERIFY_CONTAINER_NAME,
+        MAX_VERIFY_POD_LOG_BYTES,
+    )
+    .await
 }
 
 fn prev_status_matches_current_spec_files(
@@ -1831,7 +1852,10 @@ fn prev_status_matches_current_spec_files(
     })
 }
 
-async fn delete_job_if_exists(jobs_api: &Api<Job>, job_name: &str) -> Result<(), OperatorError> {
+pub(crate) async fn delete_job_if_exists(
+    jobs_api: &Api<Job>,
+    job_name: &str,
+) -> Result<(), OperatorError> {
     match jobs_api.delete(job_name, &DeleteParams::foreground()).await {
         Ok(_) => Ok(()),
         Err(kube::Error::Api(resp)) if resp.code == 404 => Ok(()),

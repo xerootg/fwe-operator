@@ -805,6 +805,34 @@ pub struct ServingBackendStatus {
     /// Whether this backend is currently registered in the router `ConfigMap`.
     #[serde(default)]
     pub in_router: bool,
+    /// Controller memo: the last `FweServing.spec.phase` for which `Deployment.spec.replicas`
+    /// was driven. Replicas are only re-driven on a `spec.phase` transition (or deliberate
+    /// bring-up), so manual `kubectl scale` during maintenance windows survives reconciles.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_applied_phase: Option<ServingPhase>,
+    /// Controller memo: 16-hex FNV-1a digest of the backend's canary/exactness inputs evaluated
+    /// by the latest canary or preflight verdict. A recorded verdict is only reused while this
+    /// digest matches the current inputs; any spec/golds/model change forces a fresh canary.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub canary_spec_digest: Option<String>,
+    /// Controller memo: Kubernetes `metadata.uid` of the last terminal canary `Job` ingested,
+    /// so a completed `Job` is never ingested twice across operator restarts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_canary_job_uid: Option<String>,
+    /// Controller memo: sum of pod container restart counts observed when `Soaking` started,
+    /// so container restarts during the soak window are detected accurately.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub soak_baseline_restarts: Option<i32>,
+    /// Controller memo: cumulative router 5xx count observed for this backend when `Soaking`
+    /// started, so pre-existing historical 5xx counts do not fail a new soak window.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub soak_baseline_router_5xx: Option<u64>,
+    /// Controller memo: stable failure classification of the last backend failure
+    /// (`OrderMismatch`, `GoldConfigMapMismatch`, `NodeMismatch`, `CanaryFailed`, or
+    /// `SoakFailed`), used to keep the `Failed` status condition reason deterministic
+    /// across operator restarts. Cleared whenever the backend leaves `Failed`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure_reason: Option<String>,
 }
 
 /// Observed status subresource for `FweServing`.
@@ -1820,6 +1848,12 @@ spec:
                 }),
                 soak_started_at: Some("2026-12-19T12:00:00Z".to_string()),
                 in_router: true,
+                last_applied_phase: Some(ServingPhase::Canary),
+                canary_spec_digest: Some("0123456789abcdef".to_string()),
+                last_canary_job_uid: Some("uid-canary-1".to_string()),
+                soak_baseline_restarts: Some(0),
+                soak_baseline_router_5xx: Some(0),
+                failure_reason: None,
             }],
             conditions: vec![Condition {
                 type_: "Ready".to_string(),
