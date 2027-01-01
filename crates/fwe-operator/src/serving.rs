@@ -5414,6 +5414,23 @@ fn compute_router_plan(
             managed_names: Vec::new(),
         });
     };
+    let serving_name = serving.name_any();
+    let namespace = serving
+        .namespace()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "default".to_string());
+    let serving_ann_key = annotation_serving_name_key();
+    if let Some(claimed_by) = router_cm
+        .and_then(|cm| cm.metadata.annotations.as_ref())
+        .and_then(|a| a.get(&serving_ann_key))
+        .map(String::as_str)
+        .filter(|s| !s.is_empty() && *s != serving_name.as_str())
+    {
+        return Err(OperatorError::Reconcile(format!(
+            "router ConfigMap `{}` in namespace `{namespace}` is already claimed by FweServing `{claimed_by}`; each router ConfigMap belongs to at most one FweServing",
+            router_spec.config_map
+        )));
+    }
     let states: BTreeMap<String, BackendRolloutState> = decisions
         .iter()
         .map(|d| (d.backend_name.clone(), d.status.state))
@@ -5490,7 +5507,12 @@ fn compute_router_plan(
     if !desired_yaml.ends_with('\n') {
         desired_yaml.push('\n');
     }
-    let needs_write = !existing_raw.is_some_and(|raw| raw == desired_yaml.as_str());
+    let has_serving_claim = router_cm
+        .and_then(|cm| cm.metadata.annotations.as_ref())
+        .and_then(|a| a.get(&serving_ann_key))
+        .is_some_and(|v| v == serving_name.as_str());
+    let needs_write =
+        !has_serving_claim || !existing_raw.is_some_and(|raw| raw == desired_yaml.as_str());
     let desired_yaml_opt = needs_write.then(|| desired_yaml.clone());
     let effective_yaml = has_backends.then_some(desired_yaml);
     Ok(RouterPlan {
@@ -5503,6 +5525,7 @@ fn compute_router_plan(
 async fn apply_router_config_map(
     client: &Client,
     namespace: &str,
+    serving_name: &str,
     router_cm_name: &str,
     desired_yaml: &str,
 ) -> Result<(), OperatorError> {
@@ -5510,6 +5533,10 @@ async fn apply_router_config_map(
         metadata: ObjectMeta {
             name: Some(router_cm_name.to_string()),
             namespace: Some(namespace.to_string()),
+            annotations: Some(BTreeMap::from([(
+                annotation_serving_name_key(),
+                serving_name.to_string(),
+            )])),
             ..Default::default()
         },
         data: Some(BTreeMap::from([(
@@ -5521,19 +5548,9 @@ async fn apply_router_config_map(
     apply_config_map_object(client, namespace, &cm).await
 }
 
-/// Rolls the router `Deployment` pod-template checksum annotation to the SHA-256 of the
-/// effective `backends.yaml` payload so `llm-router` pods restart whenever the rendered
-/// membership changes.
-///
-/// When `effective_yaml` is `None` — the serving declares no router, the zero-write
-/// inactive invariant applied, or the desired membership is empty (`backends: []`,
-/// which `llm-router` refuses at startup and would CrashLoop on) — nothing is patched
-/// and no checksum is recorded. When `spec.router.deployment` is `None` the checksum
-/// targets a `Deployment` named after `router.configMap` if one exists, but never
-/// creates one. The patch is scoped to a single annotation under
-/// [`FIELD_MANAGER_ROUTER`] so `spec.replicas`, container args, and foreign annotations
-/// of the externally managed `llm-router` `Deployment` are never touched, and a
-/// checksum that already matches performs zero writes.
+/// Reports whether `meta` identifies an `fwe-engine` serving backend `Deployment` (by
+/// component label or `FweServing` `OwnerReference`), which may never be targeted as an
+/// `llm-router` `Deployment`.
 fn is_serving_backend_deployment(meta: &ObjectMeta) -> bool {
     let component_is_backend = meta
         .labels
@@ -5553,9 +5570,23 @@ fn is_serving_backend_deployment(meta: &ObjectMeta) -> bool {
     })
 }
 
+/// Rolls the router `Deployment` pod-template checksum annotation to the SHA-256 of the
+/// effective `backends.yaml` payload so `llm-router` pods restart whenever the rendered
+/// membership changes.
+///
+/// When `effective_yaml` is `None` — the serving declares no router, the zero-write
+/// inactive invariant applied, or the desired membership is empty (`backends: []`,
+/// which `llm-router` refuses at startup and would CrashLoop on) — nothing is patched
+/// and no checksum is recorded. When `spec.router.deployment` is `None` the checksum
+/// targets a `Deployment` named after `router.configMap` if one exists, but never
+/// creates one. Each router `Deployment` belongs to at most one `FweServing`, enforced
+/// via `fwe.xerootg.github.io/serving-name` on the pod template alongside the checksum
+/// under [`FIELD_MANAGER_ROUTER`], leaving `spec.replicas`, container args, and foreign
+/// annotations untouched, and performing zero writes when both annotations already match.
 async fn sync_router_deployment_checksum(
     client: &Client,
     namespace: &str,
+    serving_name: &str,
     router: &ServingRouterSpec,
     effective_yaml: Option<&str>,
     outcome: &mut ServingReconcileOutcome,
@@ -5580,14 +5611,27 @@ async fn sync_router_deployment_checksum(
             "router Deployment `{dep_name}` in namespace `{namespace}` is a backend Deployment owned by FweServing; `spec.router.deployment` must name the `llm-router` Deployment instead"
         )));
     }
-    let ann_key = annotation_router_backends_checksum_key();
-    let current_checksum = existing
+    let serving_ann_key = annotation_serving_name_key();
+    let template_annotations = existing
         .spec
         .as_ref()
         .and_then(|s| s.template.metadata.as_ref())
-        .and_then(|m| m.annotations.as_ref())
-        .and_then(|a| a.get(&ann_key));
-    if current_checksum == Some(&checksum) {
+        .and_then(|m| m.annotations.as_ref());
+    if let Some(claimed_by) = template_annotations
+        .and_then(|a| a.get(&serving_ann_key))
+        .map(String::as_str)
+        .filter(|s| !s.is_empty() && *s != serving_name)
+    {
+        return Err(OperatorError::Reconcile(format!(
+            "router Deployment `{dep_name}` in namespace `{namespace}` is already claimed by FweServing `{claimed_by}`; each router Deployment belongs to at most one FweServing"
+        )));
+    }
+    let ann_key = annotation_router_backends_checksum_key();
+    let current_checksum = template_annotations.and_then(|a| a.get(&ann_key));
+    let current_owner = template_annotations
+        .and_then(|a| a.get(&serving_ann_key))
+        .map(String::as_str);
+    if current_checksum == Some(&checksum) && current_owner == Some(serving_name) {
         return Ok(());
     }
     let body = serde_json::json!({
@@ -5597,7 +5641,10 @@ async fn sync_router_deployment_checksum(
         "spec": {
             "template": {
                 "metadata": {
-                    "annotations": { (ann_key): checksum },
+                    "annotations": {
+                        (ann_key): checksum,
+                        (serving_ann_key): serving_name,
+                    },
                 },
             },
         },
@@ -5917,12 +5964,14 @@ pub async fn reconcile_fweserving(
         });
     if removing_from_router && let Some(router) = serving.spec.router.as_ref() {
         if let Some(yaml) = &router_write {
-            apply_router_config_map(client, &namespace, &router.config_map, yaml).await?;
+            apply_router_config_map(client, &namespace, &serving_name, &router.config_map, yaml)
+                .await?;
             outcome.router_updated = true;
         }
         sync_router_deployment_checksum(
             client,
             &namespace,
+            &serving_name,
             router,
             router_effective_yaml.as_deref(),
             &mut outcome,
@@ -5989,12 +6038,14 @@ pub async fn reconcile_fweserving(
         // (when it changed) and roll the router `Deployment` checksum (when the
         // effective payload changed or a previously missed patch needs self-healing).
         if let Some(yaml) = &router_write {
-            apply_router_config_map(client, &namespace, &router.config_map, yaml).await?;
+            apply_router_config_map(client, &namespace, &serving_name, &router.config_map, yaml)
+                .await?;
             outcome.router_updated = true;
         }
         sync_router_deployment_checksum(
             client,
             &namespace,
+            &serving_name,
             router,
             router_effective_yaml.as_deref(),
             &mut outcome,
@@ -10437,14 +10488,24 @@ exit "${MOCK_EXIT:-0}"
         let backend_dep = serving_backend_resource_name(SERVING_NAME, BACKEND_NAME);
         let backend_writes = deployment_write_indexes(&server, &backend_dep);
         let router_writes = deployment_write_indexes(&server, "router-cm");
+        let (cm_writes, _) = router_write_indexes(&server);
         assert_eq!(
             router_writes.len(),
             1,
             "exactly one router Deployment patch"
         );
+        assert_eq!(
+            cm_writes.len(),
+            1,
+            "exactly one router ConfigMap write on bring-up"
+        );
         assert!(
-            !backend_writes.is_empty() && backend_writes.iter().all(|b| *b < router_writes[0]),
-            "checksum must be patched after the backend Deployment writes (backend={backend_writes:?}, router={router_writes:?})"
+            !backend_writes.is_empty() && backend_writes.iter().all(|b| *b < cm_writes[0]),
+            "router ConfigMap write must follow backend Deployment writes (backend={backend_writes:?}, cm={cm_writes:?})"
+        );
+        assert!(
+            cm_writes[0] < router_writes[0],
+            "bring-up must write router.configMap BEFORE patching the router Deployment checksum (cm={cm_writes:?}, router={router_writes:?})"
         );
 
         // 4. Steady Soaking reconcile with no membership change: zero writes to the router
@@ -10904,6 +10965,159 @@ exit "${MOCK_EXIT:-0}"
             );
         }
 
+        // 5. `backend.router` with seed rates only (both health thresholds unset) omits `health:`,
+        //    a label-less Deployment carrying an `FweServing` OwnerReference is rejected as a
+        //    `router.deployment` target, and a second `FweServing` pointing at an already-claimed
+        //    `router.configMap` or `router.deployment` is rejected without rewriting or rolling.
+        {
+            let server = MockApiserver::new();
+            let mut serving = sample_serving(ServingPhase::Parked, true, 0, None);
+            serving.spec.backends[0].router = Some(fwe_operator_api::ServingBackendRouterSpec {
+                seed_prefill_tok_per_s: Some(750.0),
+                ..Default::default()
+            });
+            server.seed(&deployments_col(), &sample_router_deployment("router-cm"))?;
+            let out = walk_to_first_router_membership(&server, &serving, t0).await?;
+            assert!(out.router_updated);
+            assert!(out.router_deployment_rolled);
+            let router_cm: k8s_openapi::api::core::v1::ConfigMap = server
+                .get_stored(&cms_col(), "router-cm")
+                .ok_or("router ConfigMap missing")?;
+            let yaml = router_cm
+                .data
+                .as_ref()
+                .and_then(|d| d.get("backends.yaml"))
+                .ok_or("backends.yaml missing")?;
+            assert!(yaml.contains("seed_prefill_tok_per_s: 750"), "{yaml}");
+            assert!(
+                !yaml.contains("health"),
+                "backend with router seeds only must not render an empty `health` block: {yaml}"
+            );
+
+            // Seed a label-less Deployment whose `ownerReferences` names an `FweServing`:
+            // rejected by the `OwnerReference` branch of `is_serving_backend_deployment`.
+            let mut owner_ref_only = sample_router_deployment("owner-ref-backend");
+            owner_ref_only.metadata.labels = None;
+            owner_ref_only.metadata.owner_references = Some(vec![
+                k8s_openapi::apimachinery::pkg::apis::meta::v1::OwnerReference {
+                    api_version: format!("{API_GROUP}/{API_VERSION}"),
+                    kind: "FweServing".to_string(),
+                    name: "other-serving".to_string(),
+                    uid: "00000000-0000-0000-0000-000000009999".to_string(),
+                    controller: Some(true),
+                    block_owner_deletion: Some(true),
+                },
+            ]);
+            server.seed(&deployments_col(), &owner_ref_only)?;
+            let mut bad_owner_srv = stored_serving(&server)?;
+            if let Some(router) = bad_owner_srv.spec.router.as_mut() {
+                router.deployment = Some("owner-ref-backend".to_string());
+            }
+            let client = server.client();
+            let err_owner = reconcile_fweserving(
+                &client,
+                &bad_owner_srv,
+                &ServingReconcileConfig::default(),
+                t0 + SignedDuration::from_secs(150),
+            )
+            .await;
+            assert!(
+                err_owner.is_err(),
+                "Deployment with FweServing OwnerReference (even without labels) must be rejected"
+            );
+            assert_eq!(
+                stored_router_checksum(&server, "owner-ref-backend")?,
+                None,
+                "rejected target must not be stamped"
+            );
+
+            // A second `FweServing` (`other-pool`) pointing at the already-claimed `router-cm`
+            // is refused with zero writes to `router-cm` or the router Deployment.
+            let mut other_serving = sample_serving(ServingPhase::Canary, true, 0, None);
+            other_serving.metadata.name = Some("other-pool".to_string());
+            other_serving.metadata.uid = Some("00000000-0000-0000-0000-000000007777".to_string());
+            other_serving.spec.backends[0].name = "other-backend".to_string();
+            if let Some(router) = other_serving.spec.router.as_mut() {
+                router.backend_order = vec!["other-backend".to_string()];
+            }
+            server.seed(&fweservings_col(), &other_serving)?;
+            server.clear_writes();
+            let err_shared_cm = reconcile_fweserving(
+                &client,
+                &other_serving,
+                &ServingReconcileConfig::default(),
+                t0 + SignedDuration::from_secs(180),
+            )
+            .await;
+            assert!(
+                matches!(&err_shared_cm, Err(crate::OperatorError::Reconcile(msg)) if msg.contains("already claimed by FweServing")),
+                "shared router.configMap across two FweServings must be refused: {err_shared_cm:?}"
+            );
+            assert!(
+                !server
+                    .writes()
+                    .iter()
+                    .any(|w| w.path.contains("/configmaps/router-cm")),
+                "refused second FweServing must not write router-cm"
+            );
+            assert!(deployment_write_indexes(&server, "router-cm").is_empty());
+
+            // Likewise, a second `FweServing` with its own `router.configMap` (`router-cm-b`)
+            // that points `router.deployment` at the already-claimed `router-cm` Deployment is
+            // refused before rolling `router-cm`.
+            if let Some(router) = other_serving.spec.router.as_mut() {
+                router.config_map = "router-cm-b".to_string();
+                router.deployment = Some("router-cm".to_string());
+                router.backend_order = vec!["other-backend".to_string()];
+            }
+            server.seed(&fweservings_col(), &other_serving)?;
+            reconcile_at(&server, &other_serving, t0, 200).await?;
+            mark_named_backend_ready_for(&server, "other-pool", "other-backend")?;
+            let other_srv = server
+                .get_stored::<FweServing>(&fweservings_col(), "other-pool")
+                .ok_or("other-pool missing")?;
+            reconcile_at(&server, &other_srv, t0, 210).await?;
+            let other_job = serving_canary_job_name("other-pool", "other-backend");
+            server.complete_job_with_log(SERVING_NS, &other_job, &pass_report())?;
+            let other_srv = server
+                .get_stored::<FweServing>(&fweservings_col(), "other-pool")
+                .ok_or("other-pool missing")?;
+            server.clear_writes();
+            let err_shared_dep = reconcile_fweserving(
+                &client,
+                &other_srv,
+                &ServingReconcileConfig::default(),
+                t0 + SignedDuration::from_secs(220),
+            )
+            .await;
+            assert!(
+                matches!(&err_shared_dep, Err(crate::OperatorError::Reconcile(msg)) if msg.contains("already claimed by FweServing")),
+                "shared router.deployment across two FweServings must be refused: {err_shared_dep:?}"
+            );
+            assert!(deployment_write_indexes(&server, "router-cm").is_empty());
+        }
+
+        Ok(())
+    }
+
+    fn mark_named_backend_ready_for(
+        server: &MockApiserver,
+        serving_name: &str,
+        backend_name: &str,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let dep_name = serving_backend_resource_name(serving_name, backend_name);
+        let mut dep: k8s_openapi::api::apps::v1::Deployment = server
+            .get_stored(&deployments_col(), &dep_name)
+            .ok_or_else(|| "deployment missing".to_string())?;
+        let generation = dep.metadata.generation.unwrap_or(1);
+        dep.status = Some(DeploymentStatus {
+            observed_generation: Some(generation),
+            ready_replicas: Some(1),
+            updated_replicas: Some(1),
+            replicas: Some(1),
+            ..Default::default()
+        });
+        server.seed(&deployments_col(), &dep)?;
         Ok(())
     }
 }

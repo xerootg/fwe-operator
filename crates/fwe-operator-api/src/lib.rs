@@ -188,12 +188,14 @@ pub enum CanaryResult {
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct ServingRouterSpec {
-    /// Name of the `llm-router` `ConfigMap` in the same namespace.
+    /// Name of the `llm-router` `ConfigMap` in the same namespace (each router `ConfigMap`
+    /// belongs to at most one `FweServing`, enforced via `fwe.xerootg.github.io/serving-name`).
     pub config_map: String,
     /// Name of the `llm-router` `Deployment` in the same namespace whose pod-template
     /// checksum annotation is rolled whenever a non-empty `backends.yaml` change is
-    /// rendered. When omitted, a `Deployment` named `configMap` is checksummed if it
-    /// exists, but never created, and `backends: []` never triggers a rollout.
+    /// rendered (each router `Deployment` belongs to at most one `FweServing`). When
+    /// omitted, a `Deployment` named `configMap` is checksummed if it exists, but never
+    /// created, and `backends: []` never triggers a rollout.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub deployment: Option<String>,
     /// Non-empty ordered backend preference list applied once backends reach `Serving`.
