@@ -2157,6 +2157,11 @@ mod tests {
                     }),
                     soak_started_at: Some("2026-12-18T22:00:00Z".to_string()),
                     in_router: true,
+                    last_applied_phase: Some(ServingPhase::Canary),
+                    canary_spec_digest: Some("0123456789abcdef".to_string()),
+                    last_canary_job_uid: Some("uid-canary-1".to_string()),
+                    soak_baseline_restarts: Some(0),
+                    failure_reason: None,
                 }],
                 conditions: Vec::new(),
             }),
@@ -2268,6 +2273,159 @@ mod tests {
             placements: vec![placement],
             nodes: vec![node],
         }
+    }
+
+    #[test]
+    fn serving_metrics_cover_canary_result_phase_router_and_soak_gauges()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use fwe_operator_api::{
+            BackendRolloutState, CanaryResult, ComputeKind, ComputeSpec, ServingBackendSpec,
+            ServingCanarySpec, ServingCanaryStatus, ServingPhase, ServingSlotsSpec,
+        };
+
+        let now: Timestamp = "2026-12-19T00:00:00Z".parse()?;
+        let backend = |name: &str| {
+            ServingBackendSpec {
+            name: name.to_string(),
+            node: "node-a".to_string(),
+            model: "model-q4".to_string(),
+            mmproj: None,
+            alias: None,
+            image: "ghcr.io/xerootg/fwe-engine@sha256:1111111111111111111111111111111111111111111111111111111111111111".to_string(),
+            compute: ComputeSpec { kind: ComputeKind::Cpu, arch: None },
+            threads: None,
+            slots: ServingSlotsSpec { count: 2, ctx_per_slot: Some(8192), per_slot_ctx: Vec::new(), reserve: 1 },
+            bank: None,
+            prompt_cache_ram_mib: None,
+            prompt_cache_disk: None,
+            expert_placement: None,
+            remote_tier: None,
+            resources: fwe_operator_api::ServingResourcesSpec {
+                cpu: "4".to_string(),
+                memory: "8Gi".to_string(),
+                gpu: None,
+            },
+            runtime_class_name: None,
+            tolerations: None,
+            pod_labels: BTreeMap::new(),
+            termination_grace_period_seconds: 300,
+            canary: ServingCanarySpec {
+                order_id: "ieee-lane32@v1".to_string(),
+                golds: "golds".to_string(),
+                soak_hours: 2,
+            },
+        }
+        };
+        let backend_status = |name: &str,
+                              state: BackendRolloutState,
+                              canary: Option<ServingCanaryStatus>,
+                              in_router: bool,
+                              soak_started_at: Option<String>| {
+            ServingBackendStatus {
+                name: name.to_string(),
+                deployment: format!("fwe-primary-serving-{name}"),
+                state,
+                ready: true,
+                canary,
+                soak_started_at,
+                in_router,
+                last_applied_phase: Some(ServingPhase::Canary),
+                canary_spec_digest: None,
+                last_canary_job_uid: None,
+                soak_baseline_restarts: None,
+                failure_reason: None,
+            }
+        };
+
+        let serving = FweServing {
+            metadata: ObjectMeta {
+                name: Some("primary-serving".to_string()),
+                namespace: Some("inference".to_string()),
+                ..ObjectMeta::default()
+            },
+            spec: fwe_operator_api::FweServingSpec {
+                phase: ServingPhase::Canary,
+                auto_promote: true,
+                router: Some(ServingRouterSpec {
+                    config_map: "inference-router".to_string(),
+                    backend_order: vec![
+                        "backend-a".to_string(),
+                        "backend-b".to_string(),
+                        "backend-c".to_string(),
+                    ],
+                }),
+                clients: None,
+                backends: vec![
+                    backend("backend-a"),
+                    backend("backend-b"),
+                    backend("backend-c"),
+                ],
+            },
+            status: Some(FweServingStatus {
+                observed_generation: Some(1),
+                backends: vec![
+                    backend_status(
+                        "backend-a",
+                        BackendRolloutState::Serving,
+                        Some(ServingCanaryStatus {
+                            result: CanaryResult::Pass,
+                            order_id: Some("ieee-lane32@v1".to_string()),
+                            digests_checked: 24,
+                            at: None,
+                            report: None,
+                        }),
+                        true,
+                        None,
+                    ),
+                    backend_status(
+                        "backend-b",
+                        BackendRolloutState::Failed,
+                        Some(ServingCanaryStatus {
+                            result: CanaryResult::Fail,
+                            order_id: Some("other@v2".to_string()),
+                            digests_checked: 0,
+                            at: None,
+                            report: None,
+                        }),
+                        false,
+                        None,
+                    ),
+                    backend_status(
+                        "backend-c",
+                        BackendRolloutState::Soaking,
+                        None,
+                        true,
+                        Some("2026-12-18T23:30:00Z".to_string()),
+                    ),
+                ],
+                conditions: Vec::new(),
+            }),
+        };
+
+        let metrics = OperatorMetrics::new();
+        metrics.set_snapshot(ClusterMetricsSnapshot {
+            servings: vec![serving],
+            ..ClusterMetricsSnapshot::default()
+        });
+        let body = metrics.render_prometheus_at(now);
+
+        // Canary result gauges: 1 = pass, 0 = fail, -1 = not run.
+        assert!(body.contains(r#"fwe_serving_canary_result{namespace="inference",serving="primary-serving",backend="backend-a"} 1"#));
+        assert!(body.contains(r#"fwe_serving_canary_result{namespace="inference",serving="primary-serving",backend="backend-b"} 0"#));
+        assert!(body.contains(r#"fwe_serving_canary_result{namespace="inference",serving="primary-serving",backend="backend-c"} -1"#));
+        // Digest counts track the recorded verdicts.
+        assert!(body.contains(r#"fwe_serving_canary_digests_checked{namespace="inference",serving="primary-serving",backend="backend-a"} 24"#));
+        assert!(body.contains(r#"fwe_serving_canary_digests_checked{namespace="inference",serving="primary-serving",backend="backend-b"} 0"#));
+        // Router membership gauges.
+        assert!(body.contains(r#"fwe_serving_in_router{namespace="inference",serving="primary-serving",backend="backend-a"} 1"#));
+        assert!(body.contains(r#"fwe_serving_in_router{namespace="inference",serving="primary-serving",backend="backend-b"} 0"#));
+        // One-hot phase gauges for each state.
+        assert!(body.contains(r#"fwe_serving_phase{namespace="inference",serving="primary-serving",backend="backend-a",model="model-q4",node="node-a",phase="Serving"} 1"#));
+        assert!(body.contains(r#"fwe_serving_phase{namespace="inference",serving="primary-serving",backend="backend-b",model="model-q4",node="node-a",phase="Failed"} 1"#));
+        assert!(body.contains(r#"fwe_serving_phase{namespace="inference",serving="primary-serving",backend="backend-c",model="model-q4",node="node-a",phase="Soaking"} 1"#));
+        // Soak remaining seconds: backend-c started 1800s before `now` with a 2h soak.
+        assert!(body.contains(r#"fwe_serving_soak_remaining_seconds{namespace="inference",serving="primary-serving",backend="backend-c"} 5400"#));
+        Ok(())
     }
 
     #[test]

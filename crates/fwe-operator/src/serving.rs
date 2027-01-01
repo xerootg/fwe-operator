@@ -8,30 +8,38 @@ use std::net::{Ipv4Addr, Ipv6Addr};
 use std::path::{Path, PathBuf};
 
 use fwe_operator_api::{
-    API_GROUP, API_VERSION, ComputeKind, ConditionStatus, FweExpertPlacement, FweModel, FweNode,
-    FweServing, FweServingSpec, GpuVendor, ModelNodeRootSpec, ServingBackendSpec, ServingPhase,
-    ServingRemoteBoxEndpointSpec, ServingRemoteTierSpec, ServingTolerationSpec, all_crds,
+    API_GROUP, API_VERSION, BackendRolloutState, CanaryResult, ComputeKind, Condition,
+    ConditionStatus, FweExpertPlacement, FweModel, FweNode, FweServing, FweServingSpec,
+    FweServingStatus, GpuVendor, ModelNodeRootSpec, ServingBackendSpec, ServingBackendStatus,
+    ServingCanaryStatus, ServingPhase, ServingRemoteBoxEndpointSpec, ServingRemoteTierSpec,
+    ServingTolerationSpec, all_crds,
 };
 use fwe_place::MIB;
+use jiff::Timestamp;
 use k8s_openapi::api::apps::v1::{Deployment, DeploymentSpec, DeploymentStrategy};
+use k8s_openapi::api::batch::v1::{Job, JobSpec};
 use k8s_openapi::api::core::v1::{
     Affinity, Capabilities, ConfigMap, ConfigMapProjection, ConfigMapVolumeSource, Container,
     ContainerPort, EnvVar, EnvVarSource, ExecAction, HTTPGetAction, HostPathVolumeSource,
     KeyToPath, Lifecycle, LifecycleHandler, NodeAffinity, NodeSelector, NodeSelectorRequirement,
-    NodeSelectorTerm, PodSpec, PodTemplateSpec, Probe, ProjectedVolumeSource, ResourceRequirements,
-    SecretKeySelector, SecretVolumeSource, SecurityContext, Service, ServicePort, ServiceSpec,
-    Toleration, Volume, VolumeMount, VolumeProjection,
+    NodeSelectorTerm, Pod, PodSpec, PodTemplateSpec, Probe, ProjectedVolumeSource,
+    ResourceRequirements, SecretKeySelector, SecretVolumeSource, SecurityContext, Service,
+    ServicePort, ServiceSpec, Toleration, Volume, VolumeMount, VolumeProjection,
 };
 use k8s_openapi::apimachinery::pkg::api::resource::Quantity;
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::{LabelSelector, ObjectMeta, OwnerReference};
 use k8s_openapi::apimachinery::pkg::util::intstr::IntOrString;
-use kube::{Resource, ResourceExt};
+use kube::api::{Api, DeleteParams, ListParams, Patch, PatchParams, PostParams};
+use kube::{Client, Resource, ResourceExt};
+use serde::Deserialize;
 use serde::Serialize;
 use serde_json::Value;
 use thiserror::Error;
 
+use crate::OperatorError;
 use crate::model::{
-    normalize_sha256, validate_absolute_host_path as validate_model_host_path,
+    JobPhase, classify_job, delete_job_if_exists, fetch_job_pod_log, normalize_sha256,
+    sh_single_quote, validate_absolute_host_path as validate_model_host_path,
     validate_fwemodel_spec, validate_relative_artifact_path,
 };
 use crate::node::{CONDITION_PROBED, parse_k8s_cpu_millicores, parse_k8s_memory_quantity};
@@ -198,6 +206,10 @@ pub enum ServingRenderError {
         /// Mismatch explanation.
         detail: String,
     },
+
+    /// Malformed, oversized, or ambiguous canary `Job` pod log that did not yield a single JSON report line.
+    #[error("invalid canary Job report: {0}")]
+    InvalidCanaryReport(String),
 
     /// Target `FweServing` name was not found in `--from`.
     #[error("FweServing `{name}` was not found{}", namespace.as_deref().map_or_else(String::new, |ns| format!(" in namespace `{ns}`")))]
@@ -1214,6 +1226,173 @@ fn build_backend_annotations(serving_name: &str, backend_name: &str) -> BTreeMap
     annotations
 }
 
+/// Validates a gold-table `ConfigMap` (`canary.golds`) against the backend's expected
+/// `canary.orderId` and the `FweModel` primary shard digest, cross-checking any embedded
+/// `golds.json` payload so digest comparison never runs across arithmetic orders.
+///
+/// The `ConfigMap` must declare `order_id` (or `orderId`) and `model_sha256` (or `modelSha256`)
+/// top-level keys. When a `golds.json` entry is present, its own `order_id`, `model_sha256`, and
+/// non-empty `prompts` array must agree with the top-level keys, the backend's `canary.orderId`,
+/// and `FweModel.spec.files[0].sha256`.
+/// Why a gold-table `ConfigMap` (or its embedded `golds.json`) was rejected during preflight.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum GoldRejection {
+    /// Declared or embedded `order_id` disagrees with `canary.orderId`.
+    Order {
+        /// Observed arithmetic order identifier.
+        observed: String,
+        /// Human-readable mismatch explanation.
+        detail: String,
+    },
+    /// Missing keys, invalid digests, or structural problems that are not order mismatches.
+    Mismatch {
+        /// Human-readable explanation.
+        detail: String,
+    },
+}
+
+fn gold_rejection_error(
+    backend: &ServingBackendSpec,
+    rejection: GoldRejection,
+) -> ServingRenderError {
+    match rejection {
+        GoldRejection::Order { observed, detail } => ServingRenderError::OrderMismatch {
+            backend: backend.name.clone(),
+            node: backend.node.clone(),
+            canary_order_id: backend.canary.order_id.clone(),
+            node_order_id: observed,
+            detail,
+        },
+        GoldRejection::Mismatch { detail } => ServingRenderError::GoldConfigMapMismatch {
+            backend: backend.name.clone(),
+            golds: backend.canary.golds.clone(),
+            detail,
+        },
+    }
+}
+
+const MISSING_GOLD_KEYS_DETAIL: &str = "gold ConfigMap must declare `order_id` and `model_sha256`";
+
+/// Validates a gold-table `ConfigMap` (`canary.golds`) against the backend's expected
+/// `canary.orderId` and the `FweModel` primary shard digest, cross-checking any embedded
+/// `golds.json` payload so digest comparison never runs across arithmetic orders.
+///
+/// The `ConfigMap` must declare `order_id` (or `orderId`) and `model_sha256` (or `modelSha256`)
+/// top-level keys. When a `golds.json` entry is present, its own `order_id`, `model_sha256`, and
+/// non-empty `prompts` array must agree with the top-level keys, the backend's `canary.orderId`,
+/// and `FweModel.spec.files[0].sha256`.
+pub fn validate_gold_config_map(
+    backend: &ServingBackendSpec,
+    model: &FweModel,
+    gold_cm: &ConfigMap,
+) -> Result<(), ServingRenderError> {
+    validate_gold_config_map_inner(backend, model, gold_cm)
+        .map_err(|rejection| gold_rejection_error(backend, rejection))
+}
+
+fn validate_gold_config_map_inner(
+    backend: &ServingBackendSpec,
+    model: &FweModel,
+    gold_cm: &ConfigMap,
+) -> Result<(), GoldRejection> {
+    let golds_name = backend.canary.golds.as_str();
+    let model_name = model.name_any();
+    let mismatch = |detail: String| GoldRejection::Mismatch { detail };
+
+    let Some(data) = gold_cm.data.as_ref() else {
+        return Err(mismatch(MISSING_GOLD_KEYS_DETAIL.to_string()));
+    };
+    let Some(cm_order_raw) = data.get("order_id").or_else(|| data.get("orderId")) else {
+        return Err(mismatch(MISSING_GOLD_KEYS_DETAIL.to_string()));
+    };
+    let Some(cm_sha_raw) = data.get("model_sha256").or_else(|| data.get("modelSha256")) else {
+        return Err(mismatch(MISSING_GOLD_KEYS_DETAIL.to_string()));
+    };
+
+    let cm_order = cm_order_raw.trim();
+    if cm_order != backend.canary.order_id {
+        return Err(GoldRejection::Order {
+            observed: cm_order.to_string(),
+            detail: format!("gold ConfigMap `{golds_name}` declares order_id `{cm_order}`"),
+        });
+    }
+    let primary_sha =
+        normalize_sha256(&model.spec.files[0].sha256).map_err(|err| GoldRejection::Mismatch {
+            detail: format!("FweModel `{model_name}` has an invalid primary shard sha256: {err}"),
+        })?;
+    let cm_sha = normalize_sha256(cm_sha_raw.trim()).map_err(|_| {
+        mismatch(format!(
+            "invalid 64-hex `model_sha256` `{}` in gold ConfigMap",
+            cm_sha_raw.trim()
+        ))
+    })?;
+    if cm_sha != primary_sha {
+        return Err(mismatch(format!(
+            "gold ConfigMap `model_sha256` `{cm_sha}` does not match FweModel `{model_name}` primary shard sha256 `{primary_sha}`"
+        )));
+    }
+
+    if let Some(golds_json_raw) = data.get("golds.json") {
+        validate_golds_json_payload(backend, golds_name, golds_json_raw, cm_order, &cm_sha)?;
+    }
+    Ok(())
+}
+
+fn validate_golds_json_payload(
+    backend: &ServingBackendSpec,
+    golds_name: &str,
+    raw: &str,
+    cm_order: &str,
+    cm_sha: &str,
+) -> Result<(), GoldRejection> {
+    let mismatch = |detail: String| GoldRejection::Mismatch { detail };
+    let parsed: Value = serde_json::from_str(raw).map_err(|err| {
+        mismatch(format!(
+            "`golds.json` in gold ConfigMap is not valid JSON: {err}"
+        ))
+    })?;
+    let json_order = parsed
+        .get("order_id")
+        .or_else(|| parsed.get("orderId"))
+        .and_then(Value::as_str)
+        .ok_or_else(|| {
+            mismatch("`golds.json` must declare `order_id` and `model_sha256`".to_string())
+        })?
+        .trim();
+    if json_order != cm_order || json_order != backend.canary.order_id {
+        return Err(GoldRejection::Order {
+            observed: json_order.to_string(),
+            detail: format!(
+                "gold ConfigMap `{golds_name}` `golds.json` declares order_id `{json_order}`"
+            ),
+        });
+    }
+    let json_sha = parsed
+        .get("model_sha256")
+        .or_else(|| parsed.get("modelSha256"))
+        .and_then(Value::as_str)
+        .ok_or_else(|| {
+            mismatch("`golds.json` must declare `order_id` and `model_sha256`".to_string())
+        })?;
+    let json_sha_norm = normalize_sha256(json_sha.trim())
+        .map_err(|_| mismatch("invalid 64-hex `model_sha256` in `golds.json`".to_string()))?;
+    if json_sha_norm != cm_sha {
+        return Err(mismatch(format!(
+            "`golds.json` `model_sha256` `{json_sha_norm}` does not match the gold ConfigMap top-level `model_sha256` `{cm_sha}`"
+        )));
+    }
+    let prompts = parsed
+        .get("prompts")
+        .and_then(Value::as_array)
+        .ok_or_else(|| mismatch("`golds.json` must declare a `prompts` array".to_string()))?;
+    if prompts.is_empty() {
+        return Err(mismatch(
+            "`golds.json` `prompts` array must be non-empty".to_string(),
+        ));
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
 fn render_one_backend(
     namespace: &str,
@@ -1289,61 +1468,7 @@ fn render_one_backend(
 
     // Cross-validate against co-located gold `ConfigMap` (`canary.golds`) when present in `--from`.
     if let Some(gold_cm) = gold_config_map {
-        let golds_name = backend.canary.golds.as_str();
-        let data = gold_cm.data.as_ref();
-        let Some(cm_order_raw) = data.and_then(|d| d.get("order_id").or_else(|| d.get("orderId")))
-        else {
-            return Err(ServingRenderError::GoldConfigMapMismatch {
-                backend: b_name.to_string(),
-                golds: golds_name.to_string(),
-                detail: "gold ConfigMap must declare `order_id` and `model_sha256`".to_string(),
-            });
-        };
-        let Some(cm_sha_raw) =
-            data.and_then(|d| d.get("model_sha256").or_else(|| d.get("modelSha256")))
-        else {
-            return Err(ServingRenderError::GoldConfigMapMismatch {
-                backend: b_name.to_string(),
-                golds: golds_name.to_string(),
-                detail: "gold ConfigMap must declare `order_id` and `model_sha256`".to_string(),
-            });
-        };
-
-        let cm_order = cm_order_raw.trim();
-        if cm_order != backend.canary.order_id {
-            return Err(ServingRenderError::OrderMismatch {
-                backend: b_name.to_string(),
-                node: backend.node.clone(),
-                canary_order_id: backend.canary.order_id.clone(),
-                node_order_id: cm_order.to_string(),
-                detail: format!("gold ConfigMap `{golds_name}` declares order_id `{cm_order}`"),
-            });
-        }
-        let primary_sha = normalize_sha256(&model.spec.files[0].sha256).map_err(|err| {
-            ServingRenderError::InvalidModel {
-                model: model_name.clone(),
-                detail: err.to_string(),
-            }
-        })?;
-        let cm_sha = normalize_sha256(cm_sha_raw.trim()).map_err(|_| {
-            ServingRenderError::GoldConfigMapMismatch {
-                backend: b_name.to_string(),
-                golds: golds_name.to_string(),
-                detail: format!(
-                    "invalid 64-hex `model_sha256` `{}` in gold ConfigMap",
-                    cm_sha_raw.trim()
-                ),
-            }
-        })?;
-        if cm_sha != primary_sha {
-            return Err(ServingRenderError::GoldConfigMapMismatch {
-                backend: b_name.to_string(),
-                golds: golds_name.to_string(),
-                detail: format!(
-                    "gold ConfigMap `model_sha256` `{cm_sha}` does not match FweModel `{model_name}` primary shard sha256 `{primary_sha}`"
-                ),
-            });
-        }
+        validate_gold_config_map(backend, model, gold_cm)?;
     }
 
     // Cross-validate against optional `FweNode` capabilities (`vendor`, `deviceResource`, `device.orderId`, `memory`).
@@ -2820,17 +2945,2412 @@ pub fn render_serving_from_path(
     format_rendered_resources_yaml(&resources)
 }
 
+/// Container name inside operator-managed `FweServing` exactness-canary `Job` pods.
+pub const CANARY_CONTAINER_NAME: &str = "canary-serving";
+
+/// Default Kubernetes `JobSpec.activeDeadlineSeconds` for an exactness-canary `Job` (`30` minutes).
+pub const DEFAULT_CANARY_ACTIVE_DEADLINE_SECS: i64 = 1_800;
+
+/// Status condition type set to `True` when every backend of an `FweServing` reaches `Serving`.
+pub const CONDITION_READY: &str = "Ready";
+
+/// Status condition type set to `True` when any backend of an `FweServing` is `Failed`.
+pub const CONDITION_FAILED: &str = "Failed";
+
+/// Server-Side Apply field manager that owns `Deployment.spec.replicas` so manual
+/// `kubectl scale` during maintenance windows survives reconciles that only drift templates.
+const FIELD_MANAGER_SCALE: &str = "fwe-operator-scale";
+
+const COMPONENT_SERVING_CANARY: &str = "serving-canary";
+const MAX_CANARY_POD_LOG_BYTES: usize = 1_048_576;
+const FAILURE_ORDER_MISMATCH: &str = "OrderMismatch";
+const FAILURE_GOLD_CONFIG_MAP: &str = "GoldConfigMapMismatch";
+const FAILURE_NODE: &str = "NodeMismatch";
+const FAILURE_CANARY: &str = "CanaryFailed";
+const FAILURE_SOAK: &str = "SoakFailed";
+
+/// Annotation key recording the 16-hex FNV-1a digest of a canary `Job`'s exactness inputs.
+#[must_use]
+pub fn annotation_canary_spec_digest_key() -> String {
+    format!("{API_GROUP}/canary-spec-digest")
+}
+
+/// Computes the deterministic, collision-free `Job` name (`<= 63` DNS-1123 label chars)
+/// for the exactness canary of `(serving_name, backend_name)`.
+///
+/// Length-prefixed FNV-1a hashing guarantees pairs such as `("serving-a", "b-node")` and
+/// `("serving", "a-b-node")` never collide in the same namespace.
+#[must_use]
+pub fn serving_canary_job_name(serving_name: &str, backend_name: &str) -> String {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    fnv1a_feed_len_prefixed(&mut hash, serving_name);
+    fnv1a_feed_len_prefixed(&mut hash, backend_name);
+    let suffix = format!("{hash:016x}");
+
+    let s_frag = sanitize_dns_fragment(serving_name, 17);
+    let b_frag = sanitize_dns_fragment(backend_name, 15);
+    match (s_frag.is_empty(), b_frag.is_empty()) {
+        (false, false) => format!("fwe-canary-{s_frag}-{b_frag}-{suffix}"),
+        (false, true) => format!("fwe-canary-{s_frag}-{suffix}"),
+        (true, false) => format!("fwe-canary-{b_frag}-{suffix}"),
+        (true, true) => format!("fwe-canary-{suffix}"),
+    }
+}
+
+/// Computes a deterministic 16-hex FNV-1a digest of a gold `ConfigMap`'s full `.data` content
+/// so editing any gold entry re-canaries every backend that references the table.
+#[must_use]
+pub fn gold_config_map_digest(gold_cm: &ConfigMap) -> String {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    let entries = gold_cm.data.as_ref();
+    fnv1a_feed_len_prefixed(&mut hash, &entries.map_or(0, BTreeMap::len).to_string());
+    if let Some(data) = entries {
+        for (key, value) in data {
+            fnv1a_feed_len_prefixed(&mut hash, key);
+            fnv1a_feed_len_prefixed(&mut hash, value);
+        }
+    }
+    format!("{hash:016x}")
+}
+
+/// Computes a deterministic 16-hex FNV-1a digest of every canary-affecting input for one
+/// backend: its serving/identity, image, compute, threads, slots, bank, `mmproj`, alias,
+/// remote tier, `spec.clients` auth wiring, `canary.orderId`, `canary.golds` name, the
+/// `FweModel` primary shard and store digests, and the gold `ConfigMap` content digest.
+///
+/// A recorded canary verdict is only reused while this digest matches the current inputs.
+#[must_use]
+pub fn canary_backend_spec_digest(
+    serving: &FweServing,
+    backend: &ServingBackendSpec,
+    model_primary_sha256: Option<&str>,
+    model_store_sha256: Option<&str>,
+    golds_digest: Option<&str>,
+) -> String {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    fnv1a_feed_len_prefixed(&mut hash, serving.name_any().as_str());
+    fnv1a_feed_len_prefixed(&mut hash, serving.namespace().unwrap_or_default().as_str());
+    fnv1a_feed_len_prefixed(&mut hash, &backend.name);
+    fnv1a_feed_len_prefixed(&mut hash, &backend.node);
+    fnv1a_feed_len_prefixed(&mut hash, &backend.model);
+    fnv1a_feed_len_prefixed(&mut hash, &backend.image);
+    fnv1a_feed_len_prefixed(&mut hash, compute_kind_cli_flag(backend.compute.kind));
+    fnv1a_feed_len_prefixed(&mut hash, backend.compute.arch.as_deref().unwrap_or(""));
+    fnv1a_feed_len_prefixed(
+        &mut hash,
+        &backend.threads.map_or_else(String::new, |t| t.to_string()),
+    );
+    fnv1a_feed_len_prefixed(&mut hash, &backend.slots.count.to_string());
+    fnv1a_feed_len_prefixed(
+        &mut hash,
+        &backend
+            .slots
+            .ctx_per_slot
+            .map_or_else(String::new, |c| c.to_string()),
+    );
+    for ctx in &backend.slots.per_slot_ctx {
+        fnv1a_feed_len_prefixed(&mut hash, &ctx.to_string());
+    }
+    fnv1a_feed_len_prefixed(&mut hash, &backend.slots.reserve.to_string());
+    if let Some(bank) = backend.bank.as_ref() {
+        fnv1a_feed_len_prefixed(&mut hash, &bank.host_mib.to_string());
+        fnv1a_feed_len_prefixed(&mut hash, &bank.hbm_mib.to_string());
+        fnv1a_feed_len_prefixed(
+            &mut hash,
+            &bank.reserve_mib.map_or_else(String::new, |v| v.to_string()),
+        );
+        fnv1a_feed_len_prefixed(
+            &mut hash,
+            &bank
+                .lfu_half_life
+                .map_or_else(String::new, |v| v.to_string()),
+        );
+        fnv1a_feed_len_prefixed(
+            &mut hash,
+            &bank
+                .second_chance
+                .map_or_else(String::new, |v| v.to_string()),
+        );
+    } else {
+        fnv1a_feed_len_prefixed(&mut hash, "bank:none");
+    }
+    fnv1a_feed_len_prefixed(&mut hash, backend.mmproj.as_deref().unwrap_or(""));
+    fnv1a_feed_len_prefixed(&mut hash, backend.alias.as_deref().unwrap_or(""));
+    fnv1a_feed_len_prefixed(
+        &mut hash,
+        backend
+            .remote_tier
+            .as_ref()
+            .map_or_else(|| "remote:none".to_string(), render_remote_conf)
+            .as_str(),
+    );
+    if let Some(clients) = serving.spec.clients.as_ref() {
+        fnv1a_feed_len_prefixed(&mut hash, clients.classes_secret.as_deref().unwrap_or(""));
+        fnv1a_feed_len_prefixed(&mut hash, &clients.classes_secret_key);
+        fnv1a_feed_len_prefixed(&mut hash, clients.api_key_secret.as_deref().unwrap_or(""));
+        fnv1a_feed_len_prefixed(&mut hash, &clients.api_key_secret_key);
+    } else {
+        fnv1a_feed_len_prefixed(&mut hash, "clients:none");
+    }
+    fnv1a_feed_len_prefixed(&mut hash, &backend.canary.order_id);
+    fnv1a_feed_len_prefixed(&mut hash, &backend.canary.golds);
+    fnv1a_feed_len_prefixed(&mut hash, &backend.canary.soak_hours.to_string());
+    fnv1a_feed_len_prefixed(&mut hash, model_primary_sha256.unwrap_or(""));
+    fnv1a_feed_len_prefixed(&mut hash, model_store_sha256.unwrap_or(""));
+    fnv1a_feed_len_prefixed(&mut hash, golds_digest.unwrap_or(""));
+    format!("{hash:016x}")
+}
+
+/// How the canary `Job` obtains the client bearer key(s) for `canary-fwe.sh`.
+///
+/// Secret values never appear in `argv` or logs: keys reach the harness through container
+/// environment variables sourced from `Secret`s, and classes files are mounted read-only.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CanaryAuthPlan {
+    /// `--no-auth`: neither `apiKeySecret` nor `classesSecret` is configured.
+    None,
+    /// `FWE_API_KEY` from `apiKeySecret` via `secretKeyRef`.
+    ApiKeyEnv,
+    /// `FWE_API_KEY` from `apiKeySecret` plus a secondary key extracted from the mounted classes file.
+    ApiKeyEnvAndClasses,
+    /// Both key tokens extracted from the mounted classes file (`FWE_API_KEY` + optional secondary).
+    ClassesOnly,
+}
+
+fn canary_auth_plan(clients: Option<&fwe_operator_api::ServingClientsSpec>) -> CanaryAuthPlan {
+    match clients {
+        None => CanaryAuthPlan::None,
+        Some(c) => match (c.api_key_secret.as_ref(), c.classes_secret.as_ref()) {
+            (Some(_), Some(_)) => CanaryAuthPlan::ApiKeyEnvAndClasses,
+            (Some(_), None) => CanaryAuthPlan::ApiKeyEnv,
+            (None, Some(_)) => CanaryAuthPlan::ClassesOnly,
+            (None, None) => CanaryAuthPlan::None,
+        },
+    }
+}
+
+/// Extracts the first and second non-empty non-`#` key tokens of the mounted classes file
+/// without echoing any secret value.
+const CANARY_CLASSES_EXTRACT_SNIPPET: &str = r#"k1="$(awk 'NF && $1 !~ /^#/ { print $1; exit }' /client-classes/classes.txt)"
+k2="$(awk 'NF && $1 !~ /^#/ { n++; if (n == 2) { print $1; exit } }' /client-classes/classes.txt)"
+"#;
+
+fn build_canary_shell_script(service_url: &str, order_id: &str, auth: CanaryAuthPlan) -> String {
+    let mut script = String::new();
+    match auth {
+        CanaryAuthPlan::None => {
+            script.push_str("auth_args='--no-auth'\n");
+        }
+        CanaryAuthPlan::ApiKeyEnv => {
+            script.push_str("auth_args='--api-key-env FWE_API_KEY'\n");
+        }
+        CanaryAuthPlan::ApiKeyEnvAndClasses => {
+            script.push_str(CANARY_CLASSES_EXTRACT_SNIPPET);
+            script.push_str(
+                "if [ -n \"$k1\" ] && [ \"$k1\" != \"$FWE_API_KEY\" ]; then\n  FWE_SECONDARY_API_KEY=\"$k1\"\nelif [ -n \"$k2\" ] && [ \"$k2\" != \"$FWE_API_KEY\" ]; then\n  FWE_SECONDARY_API_KEY=\"$k2\"\nfi\nauth_args='--api-key-env FWE_API_KEY'\n",
+            );
+            script.push_str(CANARY_SECONDARY_EXPORT_SNIPPET);
+        }
+        CanaryAuthPlan::ClassesOnly => {
+            script.push_str(CANARY_CLASSES_EXTRACT_SNIPPET);
+            script.push_str(
+                "FWE_API_KEY=\"$k1\"\nexport FWE_API_KEY\nif [ -n \"$k2\" ] && [ \"$k2\" != \"$FWE_API_KEY\" ]; then\n  FWE_SECONDARY_API_KEY=\"$k2\"\nfi\nauth_args='--api-key-env FWE_API_KEY'\n",
+            );
+            script.push_str(CANARY_SECONDARY_EXPORT_SNIPPET);
+        }
+    }
+    let _ = write!(
+        script,
+        "rc=0\n/usr/local/bin/canary-fwe.sh --url {} --golds /golds --expect-order-id {} --out /tmp/canary-out $auth_args >&2 || rc=\"$?\"\n",
+        sh_single_quote(service_url),
+        sh_single_quote(order_id)
+    );
+    script.push_str(
+        "if [ -f /tmp/canary-out/result.json ]; then\n  python3 -c 'import json,sys; print(json.dumps(json.load(open(sys.argv[1])),separators=(\",\",\":\")))' /tmp/canary-out/result.json || true\nfi\nexit \"$rc\"\n",
+    );
+    script
+}
+
+const CANARY_SECONDARY_EXPORT_SNIPPET: &str = "if [ -n \"${FWE_SECONDARY_API_KEY:-}\" ]; then\n  export FWE_SECONDARY_API_KEY\n  auth_args=\"$auth_args --secondary-api-key-env FWE_SECONDARY_API_KEY\"\nfi\n";
+
+/// Builds the exactness-canary `Job` for one backend of `serving`.
+///
+/// The canary talks to the backend `Service` over HTTP (no GPU resource request), mounts
+/// `canary.golds` read-only at `/golds`, wires client auth exclusively through `Secret`
+/// references (never `argv` or logs), and guarantees a single-line JSON verdict on stdout
+/// even when `canary-fwe.sh` fails early.
+pub fn build_serving_canary_job(
+    serving: &FweServing,
+    backend: &ServingBackendSpec,
+    canary_image: Option<&str>,
+    active_deadline_secs: Option<i64>,
+    canary_spec_digest: &str,
+) -> Result<Job, ServingRenderError> {
+    let serving_name = serving.name_any();
+    let b_name = backend.name.as_str();
+    if serving_name.is_empty() {
+        return Err(ServingRenderError::InvalidSpec(
+            "`FweServing.metadata.name` must be non-empty".to_string(),
+        ));
+    }
+    if !is_dns1123_subdomain(&serving_name) {
+        return Err(ServingRenderError::InvalidSpec(format!(
+            "`metadata.name` `{serving_name}` on FweServing must be a valid DNS-1123 subdomain"
+        )));
+    }
+    let namespace = serving
+        .metadata
+        .namespace
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .unwrap_or("default");
+    if !is_dns1123_label(namespace) {
+        return Err(ServingRenderError::InvalidSpec(format!(
+            "`metadata.namespace` `{namespace}` on FweServing must be a valid DNS-1123 label"
+        )));
+    }
+    if backend.canary.order_id.is_empty() {
+        return Err(ServingRenderError::InvalidSpec(format!(
+            "backend `{b_name}` `canary.orderId` must be non-empty"
+        )));
+    }
+
+    let base_name = serving_backend_resource_name(&serving_name, b_name);
+    let service_url = format!("http://{base_name}.{namespace}.svc:{HTTP_PORT}");
+    let job_name = serving_canary_job_name(&serving_name, b_name);
+    let auth = canary_auth_plan(serving.spec.clients.as_ref());
+    let script = build_canary_shell_script(&service_url, &backend.canary.order_id, auth);
+
+    let labels = build_backend_labels(&serving_name, b_name, &base_name, COMPONENT_SERVING_CANARY);
+    let mut annotations = build_backend_annotations(&serving_name, b_name);
+    annotations.insert(
+        annotation_canary_spec_digest_key(),
+        canary_spec_digest.to_string(),
+    );
+
+    let owner_references = build_owner_references(serving);
+
+    let mut env = Vec::new();
+    if matches!(
+        auth,
+        CanaryAuthPlan::ApiKeyEnv | CanaryAuthPlan::ApiKeyEnvAndClasses
+    ) {
+        let clients = serving.spec.clients.as_ref().ok_or_else(|| {
+            ServingRenderError::InvalidSpec(
+                "`spec.clients` must be set when `apiKeySecret` auth is planned".to_string(),
+            )
+        })?;
+        let api_secret = clients.api_key_secret.as_ref().ok_or_else(|| {
+            ServingRenderError::InvalidSpec(
+                "`spec.clients.apiKeySecret` must be set for API-key canary auth".to_string(),
+            )
+        })?;
+        let key_name = if clients.api_key_secret_key.is_empty() {
+            DEFAULT_API_KEY_SECRET_KEY
+        } else {
+            clients.api_key_secret_key.as_str()
+        };
+        env.push(EnvVar {
+            name: "FWE_API_KEY".to_string(),
+            value: None,
+            value_from: Some(EnvVarSource {
+                secret_key_ref: Some(SecretKeySelector {
+                    name: api_secret.clone(),
+                    key: key_name.to_string(),
+                    optional: Some(false),
+                }),
+                ..Default::default()
+            }),
+        });
+    }
+
+    let mut volume_mounts = vec![VolumeMount {
+        name: "golds".to_string(),
+        mount_path: "/golds".to_string(),
+        read_only: Some(true),
+        ..Default::default()
+    }];
+    let mut volumes = vec![Volume {
+        name: "golds".to_string(),
+        config_map: Some(ConfigMapVolumeSource {
+            name: backend.canary.golds.clone(),
+            default_mode: Some(0o444),
+            optional: Some(false),
+            ..Default::default()
+        }),
+        ..Default::default()
+    }];
+    if matches!(
+        auth,
+        CanaryAuthPlan::ApiKeyEnvAndClasses | CanaryAuthPlan::ClassesOnly
+    ) {
+        let clients = serving.spec.clients.as_ref().ok_or_else(|| {
+            ServingRenderError::InvalidSpec(
+                "`spec.clients` must be set when classes-file canary auth is planned".to_string(),
+            )
+        })?;
+        let classes_sec = clients.classes_secret.as_ref().ok_or_else(|| {
+            ServingRenderError::InvalidSpec(
+                "`spec.clients.classesSecret` must be set for classes-file canary auth".to_string(),
+            )
+        })?;
+        let classes_key = if clients.classes_secret_key.is_empty() {
+            DEFAULT_CLASSES_SECRET_KEY
+        } else {
+            clients.classes_secret_key.as_str()
+        };
+        volume_mounts.push(VolumeMount {
+            name: "client-classes".to_string(),
+            mount_path: "/client-classes".to_string(),
+            read_only: Some(true),
+            ..Default::default()
+        });
+        volumes.push(Volume {
+            name: "client-classes".to_string(),
+            secret: Some(SecretVolumeSource {
+                secret_name: Some(classes_sec.clone()),
+                items: Some(vec![KeyToPath {
+                    key: classes_key.to_string(),
+                    path: "classes.txt".to_string(),
+                    mode: Some(0o400),
+                }]),
+                default_mode: Some(0o400),
+                optional: Some(false),
+            }),
+            ..Default::default()
+        });
+    }
+
+    let container = Container {
+        name: CANARY_CONTAINER_NAME.to_string(),
+        image: Some(canary_image.unwrap_or(&backend.image).to_string()),
+        command: Some(vec!["/bin/sh".to_string(), "-c".to_string(), script]),
+        env: if env.is_empty() { None } else { Some(env) },
+        volume_mounts: Some(volume_mounts),
+        ..Default::default()
+    };
+
+    Ok(Job {
+        metadata: ObjectMeta {
+            name: Some(job_name),
+            namespace: Some(namespace.to_string()),
+            labels: Some(labels.clone()),
+            annotations: Some(annotations.clone()),
+            owner_references,
+            ..Default::default()
+        },
+        spec: Some(JobSpec {
+            backoff_limit: Some(0),
+            active_deadline_seconds: active_deadline_secs.filter(|&s| s > 0),
+            template: PodTemplateSpec {
+                metadata: Some(ObjectMeta {
+                    labels: Some(labels),
+                    annotations: Some(annotations),
+                    ..Default::default()
+                }),
+                spec: Some(PodSpec {
+                    restart_policy: Some("Never".to_string()),
+                    automount_service_account_token: Some(false),
+                    containers: vec![container],
+                    volumes: Some(volumes),
+                    ..Default::default()
+                }),
+            },
+            ..Default::default()
+        }),
+        ..Default::default()
+    })
+}
+
+/// Structured single-line JSON verdict emitted by a canary `Job` pod (`gate.py` schema).
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CanaryJobReport {
+    /// Harness verdict string (`Pass`, `Fail`, or any early-failure token such as `Captured`).
+    pub result: String,
+    /// Optional machine-readable failure reason (for example `OrderMismatch`, `HealthTimeout`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// Arithmetic `orderId` observed from the live `/props` endpoint.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub order_id: Option<String>,
+    /// Arithmetic `orderId` the harness was told to expect.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_order_id: Option<String>,
+    /// Optional observed routing weights snapshot.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub weights: Option<String>,
+    /// Number of prompt digest chains verified against the gold table.
+    #[serde(default)]
+    pub digests_checked: u32,
+    /// Optional pod-side timestamp (ignored in favor of the controller's monotonic `now` clock).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at: Option<String>,
+    /// Optional human-readable summary or first mismatch report.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub report: Option<String>,
+    /// Optional list of harness error strings.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub errors: Vec<String>,
+}
+
+/// Parses a [`CanaryJobReport`] from canary pod logs, tolerating non-JSON diagnostic stderr
+/// lines while rejecting oversized logs and ambiguous multiple JSON report lines.
+pub fn parse_canary_job_report_from_logs(raw: &str) -> Result<CanaryJobReport, ServingRenderError> {
+    if raw.len() > MAX_CANARY_POD_LOG_BYTES {
+        return Err(ServingRenderError::InvalidCanaryReport(format!(
+            "canary pod log size {} exceeds {} byte limit",
+            raw.len(),
+            MAX_CANARY_POD_LOG_BYTES
+        )));
+    }
+
+    let mut matched: Option<CanaryJobReport> = None;
+    let mut last_json_err: Option<String> = None;
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if !trimmed.starts_with('{') {
+            continue;
+        }
+        match serde_json::from_str::<CanaryJobReport>(trimmed) {
+            Ok(report) => {
+                if matched.is_some() {
+                    return Err(ServingRenderError::InvalidCanaryReport(
+                        "multiple JSON canary report lines found in pod log".to_string(),
+                    ));
+                }
+                matched = Some(report);
+            }
+            Err(err) => {
+                last_json_err = Some(err.to_string());
+            }
+        }
+    }
+
+    match matched {
+        Some(report) => Ok(report),
+        None => Err(ServingRenderError::InvalidCanaryReport(
+            last_json_err
+                .unwrap_or_else(|| "no JSON canary report line found in pod log".to_string()),
+        )),
+    }
+}
+
+/// Terminal classification of a parsed canary report against the backend's expected `orderId`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CanaryEvaluation {
+    /// Every prompt digest matched and `/props` reported the expected arithmetic `orderId`.
+    Pass {
+        /// Observed `orderId` from the report.
+        order_id: Option<String>,
+        /// Number of prompt digest chains verified.
+        digests_checked: u32,
+        /// Optional human-readable harness summary.
+        report: Option<String>,
+    },
+    /// The canary failed; `order_mismatch` distinguishes arithmetic `orderId` mismatches,
+    /// which must never reach a digest comparison or the router.
+    Fail {
+        /// `true` when the failure was specifically an arithmetic `orderId` mismatch.
+        order_mismatch: bool,
+        /// Observed `orderId` from the report (when any was captured).
+        order_id: Option<String>,
+        /// Number of prompt digest chains verified before the failure.
+        digests_checked: u32,
+        /// Optional human-readable harness summary.
+        report: Option<String>,
+    },
+}
+
+/// Validates a parsed [`CanaryJobReport`] against `backend.canary.orderId`.
+///
+/// `"Captured"` is never accepted as `Pass`; a `Pass` requires `digests_checked > 0` and an
+/// exact `orderId` match. Any `reason == "OrderMismatch"` or differing observed `orderId`
+/// classifies as an order mismatch with `digests_checked` forced to `0`.
+#[must_use]
+pub fn evaluate_canary_job_report(
+    report: &CanaryJobReport,
+    backend: &ServingBackendSpec,
+) -> CanaryEvaluation {
+    let observed_order = report
+        .order_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    let order_matches = observed_order.as_deref() == Some(backend.canary.order_id.as_str());
+    let order_mismatch = report.reason.as_deref().map(str::trim) == Some("OrderMismatch")
+        || (observed_order.is_some() && !order_matches);
+    if order_mismatch {
+        return CanaryEvaluation::Fail {
+            order_mismatch: true,
+            order_id: observed_order,
+            digests_checked: 0,
+            report: report.report.clone(),
+        };
+    }
+    if report.result.trim() == "Pass" && order_matches && report.digests_checked > 0 {
+        return CanaryEvaluation::Pass {
+            order_id: observed_order,
+            digests_checked: report.digests_checked,
+            report: report.report.clone(),
+        };
+    }
+    CanaryEvaluation::Fail {
+        order_mismatch: false,
+        order_id: observed_order,
+        digests_checked: report.digests_checked,
+        report: report.report.clone(),
+    }
+}
+
+/// One `llm-router` backend entry rendered into the router `ConfigMap`'s `backends.yaml`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct RouterBackend {
+    name: String,
+    url: String,
+    #[serde(rename = "reserve_slots")]
+    reserve_slots: u32,
+    signals: String,
+    capacity: RouterBackendCapacity,
+}
+
+/// Router capacity fallback fields derived from the backend slot configuration.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct RouterBackendCapacity {
+    #[serde(rename = "fallback_slots")]
+    fallback_slots: u32,
+    #[serde(rename = "fallback_slot_ctx")]
+    fallback_slot_ctx: u32,
+}
+
+fn build_router_backend(
+    serving_name: &str,
+    namespace: &str,
+    backend: &ServingBackendSpec,
+) -> RouterBackend {
+    let base_name = serving_backend_resource_name(serving_name, &backend.name);
+    let fallback_slot_ctx = backend.slots.ctx_per_slot.unwrap_or_else(|| {
+        backend
+            .slots
+            .per_slot_ctx
+            .iter()
+            .copied()
+            .min()
+            .unwrap_or_default()
+    });
+    RouterBackend {
+        name: backend.name.clone(),
+        url: format!("http://{base_name}.{namespace}.svc:{HTTP_PORT}"),
+        reserve_slots: backend.slots.reserve,
+        signals: "fwe".to_string(),
+        capacity: RouterBackendCapacity {
+            fallback_slots: backend.slots.count,
+            fallback_slot_ctx,
+        },
+    }
+}
+
+fn parse_router_backends_yaml(raw: &str) -> Option<Vec<RouterBackend>> {
+    serde_saphyr::from_str(raw).ok()
+}
+
+/// Computes the desired `backends.yaml` entries for one `FweServing`.
+///
+/// `Serving` backends come first ordered by `router.backendOrder`, then pre-existing external
+/// entries (names not managed by `spec.backends`) in their current order, then `Soaking`
+/// backends ordered by `router.backendOrder`. `Parked`, `Loading`, `Canarying`, and `Failed`
+/// backends are excluded.
+#[must_use]
+fn compute_router_backends(
+    serving: &FweServing,
+    states: &BTreeMap<String, BackendRolloutState>,
+    existing: &[RouterBackend],
+) -> Vec<RouterBackend> {
+    let Some(router) = serving.spec.router.as_ref() else {
+        return Vec::new();
+    };
+    let serving_name = serving.name_any();
+    let namespace = serving
+        .metadata
+        .namespace
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .unwrap_or("default");
+    let managed: BTreeSet<&str> = serving
+        .spec
+        .backends
+        .iter()
+        .map(|b| b.name.as_str())
+        .collect();
+    let by_name: BTreeMap<&str, &ServingBackendSpec> = serving
+        .spec
+        .backends
+        .iter()
+        .map(|b| (b.name.as_str(), b))
+        .collect();
+
+    let mut out = Vec::new();
+    for name in &router.backend_order {
+        if let (Some(backend), Some(BackendRolloutState::Serving)) =
+            (by_name.get(name.as_str()), states.get(name.as_str()))
+        {
+            out.push(build_router_backend(&serving_name, namespace, backend));
+        }
+    }
+    for entry in existing {
+        if !managed.contains(entry.name.as_str()) {
+            out.push(entry.clone());
+        }
+    }
+    for name in &router.backend_order {
+        if let (Some(backend), Some(BackendRolloutState::Soaking)) =
+            (by_name.get(name.as_str()), states.get(name.as_str()))
+        {
+            out.push(build_router_backend(&serving_name, namespace, backend));
+        }
+    }
+    out
+}
+
+/// Controller configuration for [`reconcile_fweserving`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ServingReconcileConfig {
+    /// Optional dedicated canary container image; defaults to each backend's `image`.
+    pub canary_image: Option<String>,
+    /// Maximum runtime (`activeDeadlineSeconds`) for a canary `Job`; `<= 0` omits the deadline.
+    pub canary_active_deadline_secs: i64,
+    /// Observed router 5xx response counts per backend name used for soak health checks.
+    pub observed_router_5xx: BTreeMap<String, u64>,
+}
+
+/// Action summary returned by [`reconcile_fweserving`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ServingReconcileOutcome {
+    /// Backend `Deployment` names newly created during this reconcile call.
+    pub deployments_created: Vec<String>,
+    /// Backend `Deployment` names whose `spec.replicas` was re-driven during this reconcile call.
+    pub deployments_replica_patched: Vec<String>,
+    /// Canary `Job` names newly created during this reconcile call.
+    pub canary_jobs_scheduled: Vec<String>,
+    /// Canary `Job` names deleted during this reconcile call (stale, ingested, or parked).
+    pub canary_jobs_deleted: Vec<String>,
+    /// Backend names whose terminal canary verdict was ingested during this reconcile call.
+    pub canary_verdicts_ingested: Vec<String>,
+    /// Whether the router `ConfigMap` `backends.yaml` was written during this reconcile call.
+    pub router_updated: bool,
+    /// Backend names of this `FweServing` present in the desired router membership.
+    pub router_managed_backends: Vec<String>,
+}
+
+/// Fetched external resources and rendered manifests for one backend preflight.
+struct BackendPreflight {
+    model: FweModel,
+    rendered: RenderedBackendResources,
+    /// FNV-1a digest of every canary-affecting input evaluated by this preflight.
+    current_digest: String,
+}
+
+/// Why preflight validation rejected a backend before any digest comparison.
+enum PreflightRejection {
+    /// Arithmetic `orderId` mismatch in `FweNode`, `FweModel.status.goldOrderIds`, or the gold `ConfigMap`.
+    Order {
+        /// Observed arithmetic order identifier.
+        observed: String,
+        /// Human-readable mismatch explanation.
+        detail: String,
+    },
+    /// Gold `ConfigMap` missing keys, digest mismatch, or invalid `golds.json`.
+    Gold {
+        /// Human-readable explanation.
+        detail: String,
+    },
+    /// `FweNode` vendor, device resource, memory capacity, or device `orderId` mismatch.
+    Node {
+        /// Human-readable explanation.
+        detail: String,
+    },
+    /// The `canary.golds` `ConfigMap` does not exist in the namespace.
+    MissingGoldConfigMap,
+}
+
+/// Preflight result for one backend: validated inputs or a rejection with the digest evaluated.
+enum PreflightOutcome {
+    /// Preflight passed; digest comparison and rollout may proceed.
+    Ok(Box<BackendPreflight>),
+    /// Preflight rejected the backend; the backend must go to `Failed` without any digest
+    /// comparison and without touching the router.
+    Rejected {
+        /// Why preflight failed.
+        rejection: PreflightRejection,
+        /// Digest of the canary-affecting inputs evaluated (or partially evaluated) here.
+        current_digest: String,
+    },
+}
+
+/// Per-backend rollout decision computed before any cluster write is performed.
+struct BackendDecision {
+    backend_name: String,
+    status: ServingBackendStatus,
+    /// Rendered resources to apply; `None` skips resource applies (render failed while Parked).
+    rendered: Option<RenderedBackendResources>,
+    desired_replicas: i32,
+    drive_replicas: bool,
+    delete_canary_job: bool,
+    awaiting_model_verification: bool,
+}
+
+async fn fetch_cluster_facts(
+    client: &Client,
+    namespace: &str,
+    _serving: &FweServing,
+    backend: &ServingBackendSpec,
+) -> Result<
+    (
+        FweModel,
+        Option<FweExpertPlacement>,
+        Option<FweNode>,
+        Option<ConfigMap>,
+    ),
+    OperatorError,
+> {
+    let models_api: Api<FweModel> = Api::namespaced(client.clone(), namespace);
+    let model = models_api.get_opt(&backend.model).await?.ok_or_else(|| {
+        OperatorError::Reconcile(format!(
+            "backend `{}` references FweModel `{}` which was not found in namespace `{namespace}`",
+            backend.name, backend.model
+        ))
+    })?;
+    let placement = match backend.expert_placement.as_deref() {
+        Some(ep_name) => {
+            let eps_api: Api<FweExpertPlacement> = Api::namespaced(client.clone(), namespace);
+            let ep = eps_api.get_opt(ep_name).await?;
+            Some(ep.ok_or_else(|| {
+                OperatorError::Reconcile(format!(
+                    "backend `{}` references FweExpertPlacement `{ep_name}` which was not found in namespace `{namespace}`",
+                    backend.name
+                ))
+            })?)
+        }
+        None => None,
+    };
+    let nodes_api: Api<FweNode> = Api::all(client.clone());
+    let node = nodes_api.get_opt(&backend.node).await?;
+    let cms_api: Api<ConfigMap> = Api::namespaced(client.clone(), namespace);
+    let gold_cm = cms_api.get_opt(&backend.canary.golds).await?;
+    Ok((model, placement, node, gold_cm))
+}
+
+fn partial_canary_digest(
+    serving: &FweServing,
+    backend: &ServingBackendSpec,
+    model: &FweModel,
+    golds_digest: Option<&str>,
+) -> String {
+    let primary_sha = normalize_sha256(&model.spec.files[0].sha256).ok();
+    let store_sha = model
+        .spec
+        .store
+        .as_ref()
+        .and_then(|s| normalize_sha256(&s.sha256).ok());
+    canary_backend_spec_digest(
+        serving,
+        backend,
+        primary_sha.as_deref(),
+        store_sha.as_deref(),
+        golds_digest,
+    )
+}
+
+async fn preflight_backend(
+    client: &Client,
+    namespace: &str,
+    serving: &FweServing,
+    backend: &ServingBackendSpec,
+) -> Result<PreflightOutcome, OperatorError> {
+    let (model, placement, node, gold_cm) =
+        fetch_cluster_facts(client, namespace, serving, backend).await?;
+    let Some(gold_cm) = gold_cm else {
+        let digest = partial_canary_digest(serving, backend, &model, None);
+        return Ok(PreflightOutcome::Rejected {
+            rejection: PreflightRejection::MissingGoldConfigMap,
+            current_digest: digest,
+        });
+    };
+
+    let Some(root) = model.spec.roots.iter().find(|r| r.node == backend.node) else {
+        return Err(OperatorError::Reconcile(format!(
+            "backend `{}` targets node `{}`, which is not declared in FweModel `{}` `spec.roots`",
+            backend.name, backend.node, backend.model
+        )));
+    };
+    validate_fwemodel_spec(&model.spec).map_err(|err| {
+        OperatorError::Reconcile(format!("invalid FweModel `{}`: {err}", backend.model))
+    })?;
+
+    let rendered = match render_one_backend(
+        namespace,
+        serving,
+        backend,
+        &model,
+        root,
+        placement.as_ref(),
+        node.as_ref(),
+        Some(&gold_cm),
+    ) {
+        Ok(rendered) => rendered,
+        Err(ServingRenderError::OrderMismatch {
+            node_order_id,
+            detail,
+            ..
+        }) => {
+            let digest = partial_canary_digest(
+                serving,
+                backend,
+                &model,
+                Some(&gold_config_map_digest(&gold_cm)),
+            );
+            return Ok(PreflightOutcome::Rejected {
+                rejection: PreflightRejection::Order {
+                    observed: node_order_id,
+                    detail,
+                },
+                current_digest: digest,
+            });
+        }
+        Err(ServingRenderError::GoldConfigMapMismatch { detail, .. }) => {
+            let digest = partial_canary_digest(
+                serving,
+                backend,
+                &model,
+                Some(&gold_config_map_digest(&gold_cm)),
+            );
+            return Ok(PreflightOutcome::Rejected {
+                rejection: PreflightRejection::Gold { detail },
+                current_digest: digest,
+            });
+        }
+        Err(
+            err @ (ServingRenderError::NodeHardwareMismatch { .. }
+            | ServingRenderError::NodeMemoryExceeded { .. }),
+        ) => {
+            let digest = partial_canary_digest(
+                serving,
+                backend,
+                &model,
+                Some(&gold_config_map_digest(&gold_cm)),
+            );
+            return Ok(PreflightOutcome::Rejected {
+                rejection: PreflightRejection::Node {
+                    detail: err.to_string(),
+                },
+                current_digest: digest,
+            });
+        }
+        Err(err) => return Err(OperatorError::Reconcile(err.to_string())),
+    };
+
+    let current_digest = partial_canary_digest(
+        serving,
+        backend,
+        &model,
+        Some(&gold_config_map_digest(&gold_cm)),
+    );
+    Ok(PreflightOutcome::Ok(Box::new(BackendPreflight {
+        model,
+        rendered,
+        current_digest,
+    })))
+}
+
+fn rejection_failure(
+    serving: &FweServing,
+    backend: &ServingBackendSpec,
+    rejection: &PreflightRejection,
+) -> (&'static str, Option<String>, String) {
+    match rejection {
+        PreflightRejection::Order { observed, detail } => (
+            FAILURE_ORDER_MISMATCH,
+            Some(observed.clone()),
+            detail.clone(),
+        ),
+        PreflightRejection::Gold { detail } => (FAILURE_GOLD_CONFIG_MAP, None, detail.clone()),
+        PreflightRejection::Node { detail } => (FAILURE_NODE, None, detail.clone()),
+        PreflightRejection::MissingGoldConfigMap => (
+            FAILURE_GOLD_CONFIG_MAP,
+            None,
+            format!(
+                "gold ConfigMap `{}` was not found in namespace `{}`",
+                backend.canary.golds,
+                serving.namespace().unwrap_or_else(|| "default".to_string())
+            ),
+        ),
+    }
+}
+
+fn failed_backend_status(
+    serving: &FweServing,
+    backend: &ServingBackendSpec,
+    prev: Option<&ServingBackendStatus>,
+    phase: ServingPhase,
+    failure_reason: &str,
+    canary: ServingCanaryStatus,
+    canary_spec_digest: String,
+) -> ServingBackendStatus {
+    ServingBackendStatus {
+        name: backend.name.clone(),
+        deployment: serving_backend_resource_name(&serving.name_any(), &backend.name),
+        state: BackendRolloutState::Failed,
+        ready: false,
+        canary: Some(canary),
+        soak_started_at: None,
+        in_router: false,
+        last_applied_phase: Some(phase),
+        canary_spec_digest: Some(canary_spec_digest),
+        last_canary_job_uid: prev.and_then(|p| p.last_canary_job_uid.clone()),
+        soak_baseline_restarts: None,
+        failure_reason: Some(failure_reason.to_string()),
+    }
+}
+
+fn sticky_canary_fields(
+    prev: Option<&ServingBackendStatus>,
+) -> (Option<ServingCanaryStatus>, Option<String>, Option<String>) {
+    (
+        prev.and_then(|p| p.canary.clone()),
+        prev.and_then(|p| p.canary_spec_digest.clone()),
+        prev.and_then(|p| p.last_canary_job_uid.clone()),
+    )
+}
+
+/// Kubernetes `Deployment` readiness contract for a serving backend: desired replicas above
+/// zero, observed generation current, and at least one updated ready replica.
+fn deployment_is_ready(dep: &Deployment) -> bool {
+    let Some(spec) = dep.spec.as_ref() else {
+        return false;
+    };
+    if spec.replicas.unwrap_or(1) <= 0 {
+        return false;
+    }
+    let Some(status) = dep.status.as_ref() else {
+        return false;
+    };
+    if status.observed_generation.unwrap_or(0) < dep.metadata.generation.unwrap_or(0) {
+        return false;
+    }
+    status.ready_replicas.unwrap_or(0) >= 1 && status.updated_replicas.unwrap_or(0) >= 1
+}
+
+/// Sums container restart counts across the non-terminating pods selected by `selector_labels`.
+async fn sum_backend_pod_restarts(
+    client: &Client,
+    namespace: &str,
+    selector_labels: &BTreeMap<String, String>,
+) -> Result<i32, OperatorError> {
+    let selector = selector_labels
+        .iter()
+        .map(|(k, v)| format!("{k}={v}"))
+        .collect::<Vec<_>>()
+        .join(",");
+    let pods_api: Api<Pod> = Api::namespaced(client.clone(), namespace);
+    let pods = pods_api
+        .list(&ListParams::default().labels(&selector))
+        .await?
+        .items;
+    let mut total = 0_i32;
+    for pod in &pods {
+        if pod.metadata.deletion_timestamp.is_some() {
+            continue;
+        }
+        if let Some(statuses) = pod
+            .status
+            .as_ref()
+            .and_then(|s| s.container_statuses.as_ref())
+        {
+            for cs in statuses {
+                total += cs.restart_count;
+            }
+        }
+    }
+    Ok(total)
+}
+
+async fn decide_parked_backend(
+    client: &Client,
+    namespace: &str,
+    serving: &FweServing,
+    backend: &ServingBackendSpec,
+    prev: Option<&ServingBackendStatus>,
+) -> Result<BackendDecision, OperatorError> {
+    let base_name = serving_backend_resource_name(&serving.name_any(), &backend.name);
+    let deployments_api: Api<Deployment> = Api::namespaced(client.clone(), namespace);
+    let existing = deployments_api.get_opt(&base_name).await?;
+    let existing_replicas = existing
+        .as_ref()
+        .and_then(|d| d.spec.as_ref())
+        .and_then(|s| s.replicas);
+
+    // Rendering while Parked must never block scaling to zero: on any render failure the
+    // router removal has already happened, so skip resource applies for this tick.
+    let rendered = match fetch_cluster_facts(client, namespace, serving, backend).await {
+        Ok((model, placement, node, _gold_cm)) => {
+            match model.spec.roots.iter().find(|r| r.node == backend.node) {
+                Some(root) => render_one_backend(
+                    namespace,
+                    serving,
+                    backend,
+                    &model,
+                    root,
+                    placement.as_ref(),
+                    node.as_ref(),
+                    None,
+                )
+                .ok(),
+                None => None,
+            }
+        }
+        Err(_) => None,
+    };
+
+    let (canary, canary_spec_digest, last_canary_job_uid) = sticky_canary_fields(prev);
+    Ok(BackendDecision {
+        backend_name: backend.name.clone(),
+        status: ServingBackendStatus {
+            name: backend.name.clone(),
+            deployment: base_name,
+            state: BackendRolloutState::Parked,
+            ready: false,
+            canary,
+            soak_started_at: None,
+            in_router: false,
+            last_applied_phase: Some(ServingPhase::Parked),
+            canary_spec_digest,
+            last_canary_job_uid,
+            soak_baseline_restarts: None,
+            failure_reason: None,
+        },
+        rendered,
+        desired_replicas: 0,
+        drive_replicas: existing_replicas != Some(0),
+        delete_canary_job: true,
+        awaiting_model_verification: false,
+    })
+}
+
+/// Per-backend reconcile context threaded through the rollout state-machine helpers.
+struct BackendCtx<'a> {
+    client: &'a Client,
+    namespace: &'a str,
+    serving: &'a FweServing,
+    backend: &'a ServingBackendSpec,
+    config: &'a ServingReconcileConfig,
+    now: Timestamp,
+}
+
+fn steady_canaried_decision(
+    ctx: &BackendCtx<'_>,
+    prev: &ServingBackendStatus,
+    preflight: &BackendPreflight,
+    dep_ready: bool,
+    current_restarts: i32,
+) -> BackendDecision {
+    let serving = ctx.serving;
+    let backend = ctx.backend;
+    let config = ctx.config;
+    let now = ctx.now;
+    let phase = serving.spec.phase;
+    let in_router = serving.spec.router.is_some();
+    let phase_transition = prev.last_applied_phase != Some(phase);
+    let deployment_name = serving_backend_resource_name(&serving.name_any(), &backend.name);
+
+    if prev.state == BackendRolloutState::Serving {
+        let status = ServingBackendStatus {
+            name: backend.name.clone(),
+            deployment: deployment_name,
+            state: BackendRolloutState::Serving,
+            ready: dep_ready,
+            canary: prev.canary.clone(),
+            soak_started_at: prev.soak_started_at.clone(),
+            in_router,
+            last_applied_phase: Some(phase),
+            canary_spec_digest: Some(preflight.current_digest.clone()),
+            last_canary_job_uid: prev.last_canary_job_uid.clone(),
+            soak_baseline_restarts: prev.soak_baseline_restarts,
+            failure_reason: None,
+        };
+        return BackendDecision {
+            backend_name: backend.name.clone(),
+            status,
+            rendered: Some(preflight.rendered.clone()),
+            desired_replicas: 1,
+            drive_replicas: phase_transition,
+            delete_canary_job: false,
+            awaiting_model_verification: false,
+        };
+    }
+
+    // Soaking: enforce zero-restart, zero-5xx, always-ready spill health.
+    let baseline = prev.soak_baseline_restarts.unwrap_or(0);
+    let router_5xx = config
+        .observed_router_5xx
+        .get(&backend.name)
+        .copied()
+        .unwrap_or(0);
+    let soak_failure = if !dep_ready {
+        Some("soak failed: backend Deployment has no ready replica".to_string())
+    } else if current_restarts > baseline {
+        Some(format!(
+            "soak failed: pod container restart count {current_restarts} exceeds soak baseline {baseline}"
+        ))
+    } else if router_5xx > 0 {
+        Some(format!(
+            "soak failed: router observed {router_5xx} 5xx response(s) for this backend"
+        ))
+    } else {
+        None
+    };
+    if let Some(report) = soak_failure {
+        let canary = ServingCanaryStatus {
+            result: CanaryResult::Fail,
+            order_id: Some(backend.canary.order_id.clone()),
+            digests_checked: prev.canary.as_ref().map_or(0, |c| c.digests_checked),
+            at: Some(now.to_string()),
+            report: Some(report),
+        };
+        return BackendDecision {
+            backend_name: backend.name.clone(),
+            status: failed_backend_status(
+                ctx.serving,
+                ctx.backend,
+                Some(prev),
+                ctx.serving.spec.phase,
+                FAILURE_SOAK,
+                canary,
+                preflight.current_digest.clone(),
+            ),
+            rendered: Some(preflight.rendered.clone()),
+            desired_replicas: 1,
+            drive_replicas: false,
+            delete_canary_job: false,
+            awaiting_model_verification: false,
+        };
+    }
+
+    let started = prev
+        .soak_started_at
+        .as_deref()
+        .and_then(|s| s.parse::<Timestamp>().ok())
+        .unwrap_or(now);
+    let elapsed = now.duration_since(started).as_secs_f64();
+    let soak_secs = f64::from(backend.canary.soak_hours) * 3600.0;
+    let promote =
+        elapsed >= soak_secs && (serving.spec.auto_promote || phase == ServingPhase::Serving);
+    let status = if promote {
+        ServingBackendStatus {
+            name: backend.name.clone(),
+            deployment: deployment_name,
+            state: BackendRolloutState::Serving,
+            ready: dep_ready,
+            canary: prev.canary.clone(),
+            soak_started_at: None,
+            in_router,
+            last_applied_phase: Some(phase),
+            canary_spec_digest: Some(preflight.current_digest.clone()),
+            last_canary_job_uid: prev.last_canary_job_uid.clone(),
+            soak_baseline_restarts: prev.soak_baseline_restarts,
+            failure_reason: None,
+        }
+    } else {
+        ServingBackendStatus {
+            name: backend.name.clone(),
+            deployment: deployment_name,
+            state: BackendRolloutState::Soaking,
+            ready: dep_ready,
+            canary: prev.canary.clone(),
+            soak_started_at: prev.soak_started_at.clone(),
+            in_router,
+            last_applied_phase: Some(phase),
+            canary_spec_digest: Some(preflight.current_digest.clone()),
+            last_canary_job_uid: prev.last_canary_job_uid.clone(),
+            soak_baseline_restarts: prev.soak_baseline_restarts,
+            failure_reason: None,
+        }
+    };
+    BackendDecision {
+        backend_name: backend.name.clone(),
+        status,
+        rendered: Some(preflight.rendered.clone()),
+        desired_replicas: 1,
+        drive_replicas: phase_transition,
+        delete_canary_job: false,
+        awaiting_model_verification: false,
+    }
+}
+
+async fn bringup_decision(
+    ctx: &BackendCtx<'_>,
+    prev: Option<&ServingBackendStatus>,
+    preflight: &BackendPreflight,
+    dep_ready: bool,
+    current_restarts: i32,
+) -> Result<BackendDecision, OperatorError> {
+    let serving = ctx.serving;
+    let backend = ctx.backend;
+    let serving_name = serving.name_any();
+    let phase = serving.spec.phase;
+    let deployment_name = serving_backend_resource_name(&serving_name, &backend.name);
+
+    if !dep_ready {
+        let (canary, canary_spec_digest, last_canary_job_uid) = sticky_canary_fields(prev);
+        return Ok(BackendDecision {
+            backend_name: backend.name.clone(),
+            status: ServingBackendStatus {
+                name: backend.name.clone(),
+                deployment: deployment_name,
+                state: BackendRolloutState::Loading,
+                ready: false,
+                canary,
+                soak_started_at: None,
+                in_router: false,
+                last_applied_phase: Some(phase),
+                canary_spec_digest,
+                last_canary_job_uid,
+                soak_baseline_restarts: None,
+                failure_reason: None,
+            },
+            rendered: Some(preflight.rendered.clone()),
+            desired_replicas: 1,
+            drive_replicas: true,
+            delete_canary_job: true,
+            awaiting_model_verification: false,
+        });
+    }
+
+    sync_canary_job(ctx, prev, preflight, current_restarts).await
+}
+
+async fn sync_canary_job(
+    ctx: &BackendCtx<'_>,
+    prev: Option<&ServingBackendStatus>,
+    preflight: &BackendPreflight,
+    current_restarts: i32,
+) -> Result<BackendDecision, OperatorError> {
+    let serving = ctx.serving;
+    let backend = ctx.backend;
+    let namespace = ctx.namespace;
+    let client = ctx.client;
+    let serving_name = serving.name_any();
+    let phase = serving.spec.phase;
+    let deployment_name = serving_backend_resource_name(&serving_name, &backend.name);
+    let canarying_status = |last_canary_job_uid: Option<String>| ServingBackendStatus {
+        name: backend.name.clone(),
+        deployment: deployment_name.clone(),
+        state: BackendRolloutState::Canarying,
+        ready: true,
+        canary: None,
+        soak_started_at: None,
+        in_router: false,
+        last_applied_phase: Some(phase),
+        canary_spec_digest: None,
+        last_canary_job_uid,
+        soak_baseline_restarts: None,
+        failure_reason: None,
+    };
+
+    let jobs_api: Api<Job> = Api::namespaced(client.clone(), namespace);
+    let job_name = serving_canary_job_name(&serving_name, &backend.name);
+    let existing_job = jobs_api.get_opt(&job_name).await?;
+    let digest_key = annotation_canary_spec_digest_key();
+    let job_digest_matches = existing_job
+        .as_ref()
+        .and_then(|j| j.metadata.annotations.as_ref())
+        .and_then(|a| a.get(&digest_key))
+        .is_some_and(|v| v == &preflight.current_digest);
+    let already_ingested = existing_job
+        .as_ref()
+        .and_then(|j| j.metadata.uid.as_deref())
+        .is_some_and(|uid| prev.and_then(|p| p.last_canary_job_uid.as_deref()) == Some(uid));
+
+    if existing_job.is_none() || !job_digest_matches || already_ingested {
+        if existing_job.is_some() {
+            delete_job_if_exists(&jobs_api, &job_name).await?;
+        }
+        let job = build_serving_canary_job(
+            serving,
+            backend,
+            ctx.config.canary_image.as_deref(),
+            Some(ctx.config.canary_active_deadline_secs),
+            &preflight.current_digest,
+        )?;
+        jobs_api.create(&PostParams::default(), &job).await?;
+        return Ok(BackendDecision {
+            backend_name: backend.name.clone(),
+            status: canarying_status(None),
+            rendered: Some(preflight.rendered.clone()),
+            desired_replicas: 1,
+            drive_replicas: true,
+            delete_canary_job: false,
+            awaiting_model_verification: false,
+        });
+    }
+
+    let job = existing_job.unwrap_or_default();
+    match classify_job(&job) {
+        JobPhase::Running => Ok(BackendDecision {
+            backend_name: backend.name.clone(),
+            status: canarying_status(None),
+            rendered: Some(preflight.rendered.clone()),
+            desired_replicas: 1,
+            drive_replicas: true,
+            delete_canary_job: false,
+            awaiting_model_verification: false,
+        }),
+        JobPhase::Succeeded | JobPhase::Failed(_) => {
+            ingest_canary_verdict(ctx, &job, preflight, current_restarts).await
+        }
+    }
+}
+
+/// Classified terminal canary failure details recorded on the backend status.
+struct CanaryFailure {
+    order_mismatch: bool,
+    order_id: Option<String>,
+    digests_checked: u32,
+    report: String,
+    job_uid: Option<String>,
+}
+
+fn canary_fail_status(
+    ctx: &BackendCtx<'_>,
+    prev: Option<&ServingBackendStatus>,
+    phase: ServingPhase,
+    failure: CanaryFailure,
+    current_digest: String,
+) -> ServingBackendStatus {
+    let mut status = failed_backend_status(
+        ctx.serving,
+        ctx.backend,
+        prev,
+        phase,
+        if failure.order_mismatch {
+            FAILURE_ORDER_MISMATCH
+        } else {
+            FAILURE_CANARY
+        },
+        ServingCanaryStatus {
+            result: CanaryResult::Fail,
+            order_id: failure.order_id,
+            digests_checked: failure.digests_checked,
+            at: Some(ctx.now.to_string()),
+            report: Some(failure.report),
+        },
+        current_digest,
+    );
+    status.last_canary_job_uid = failure
+        .job_uid
+        .filter(|u| !u.is_empty())
+        .or_else(|| prev.and_then(|p| p.last_canary_job_uid.clone()));
+    status
+}
+
+async fn ingest_canary_verdict(
+    ctx: &BackendCtx<'_>,
+    job: &Job,
+    preflight: &BackendPreflight,
+    current_restarts: i32,
+) -> Result<BackendDecision, OperatorError> {
+    let serving = ctx.serving;
+    let backend = ctx.backend;
+    let now = ctx.now;
+    let namespace = ctx.namespace;
+    let client = ctx.client;
+    let serving_name = serving.name_any();
+    let phase = serving.spec.phase;
+    let deployment_name = serving_backend_resource_name(&serving_name, &backend.name);
+    let job_name = job.name_any();
+    let job_uid = job.metadata.uid.as_deref().filter(|u| !u.is_empty());
+    let job_succeeded = classify_job(job) == JobPhase::Succeeded;
+
+    let log = fetch_job_pod_log(
+        client,
+        namespace,
+        &job_name,
+        job_uid,
+        CANARY_CONTAINER_NAME,
+        MAX_CANARY_POD_LOG_BYTES,
+    )
+    .await?;
+    let evaluation = match log.as_deref() {
+        None => {
+            if job_succeeded {
+                CanaryEvaluation::Fail {
+                    order_mismatch: false,
+                    order_id: None,
+                    digests_checked: 0,
+                    report: Some(format!(
+                        "completed canary Job `{job_name}` produced no pod logs"
+                    )),
+                }
+            } else {
+                CanaryEvaluation::Fail {
+                    order_mismatch: false,
+                    order_id: None,
+                    digests_checked: 0,
+                    report: Some(format!("canary Job `{job_name}` failed without a report")),
+                }
+            }
+        }
+        Some(text) => match parse_canary_job_report_from_logs(text) {
+            Err(err) => CanaryEvaluation::Fail {
+                order_mismatch: false,
+                order_id: None,
+                digests_checked: 0,
+                report: Some(err.to_string()),
+            },
+            Ok(report) => evaluate_canary_job_report(&report, backend),
+        },
+    };
+
+    match (job_succeeded, evaluation) {
+        (
+            true,
+            CanaryEvaluation::Pass {
+                order_id,
+                digests_checked,
+                report,
+            },
+        ) => {
+            let promote_now = backend.canary.soak_hours == 0
+                && (serving.spec.auto_promote || phase == ServingPhase::Serving);
+            let status = ServingBackendStatus {
+                name: backend.name.clone(),
+                deployment: deployment_name,
+                state: if promote_now {
+                    BackendRolloutState::Serving
+                } else {
+                    BackendRolloutState::Soaking
+                },
+                ready: true,
+                canary: Some(ServingCanaryStatus {
+                    result: CanaryResult::Pass,
+                    order_id,
+                    digests_checked,
+                    at: Some(now.to_string()),
+                    report,
+                }),
+                soak_started_at: if promote_now {
+                    None
+                } else {
+                    Some(now.to_string())
+                },
+                in_router: serving.spec.router.is_some(),
+                last_applied_phase: Some(phase),
+                canary_spec_digest: Some(preflight.current_digest.clone()),
+                last_canary_job_uid: job_uid.map(ToString::to_string),
+                soak_baseline_restarts: Some(current_restarts),
+                failure_reason: None,
+            };
+            Ok(BackendDecision {
+                backend_name: backend.name.clone(),
+                status,
+                rendered: Some(preflight.rendered.clone()),
+                desired_replicas: 1,
+                drive_replicas: true,
+                delete_canary_job: false,
+                awaiting_model_verification: false,
+            })
+        }
+        (_, evaluation) => {
+            let (order_mismatch, order_id, digests_checked, report) = match evaluation {
+                CanaryEvaluation::Pass {
+                    order_id,
+                    digests_checked,
+                    report,
+                } => (false, order_id, digests_checked, report),
+                CanaryEvaluation::Fail {
+                    order_mismatch,
+                    order_id,
+                    digests_checked,
+                    report,
+                } => (order_mismatch, order_id, digests_checked, report),
+            };
+            let report = report.unwrap_or_else(|| {
+                if job_succeeded {
+                    "canary Job succeeded without a parseable report".to_string()
+                } else {
+                    "canary Job failed before producing a verdict".to_string()
+                }
+            });
+            let status = canary_fail_status(
+                ctx,
+                None,
+                phase,
+                CanaryFailure {
+                    order_mismatch,
+                    order_id,
+                    digests_checked,
+                    report,
+                    job_uid: job_uid.map(ToString::to_string),
+                },
+                preflight.current_digest.clone(),
+            );
+            Ok(BackendDecision {
+                backend_name: backend.name.clone(),
+                status,
+                rendered: Some(preflight.rendered.clone()),
+                desired_replicas: 1,
+                drive_replicas: true,
+                delete_canary_job: false,
+                awaiting_model_verification: false,
+            })
+        }
+    }
+}
+
+async fn decide_active_backend(
+    client: &Client,
+    namespace: &str,
+    serving: &FweServing,
+    backend: &ServingBackendSpec,
+    prev: Option<&ServingBackendStatus>,
+    config: &ServingReconcileConfig,
+    now: Timestamp,
+) -> Result<BackendDecision, OperatorError> {
+    let phase = serving.spec.phase;
+    let ctx = BackendCtx {
+        client,
+        namespace,
+        serving,
+        backend,
+        config,
+        now,
+    };
+    let preflight = match preflight_backend(client, namespace, serving, backend).await? {
+        PreflightOutcome::Ok(preflight) => preflight,
+        PreflightOutcome::Rejected {
+            rejection,
+            current_digest,
+        } => {
+            let (failure_reason, order_id, report) =
+                rejection_failure(serving, backend, &rejection);
+            let canary = ServingCanaryStatus {
+                result: CanaryResult::Fail,
+                order_id,
+                digests_checked: 0,
+                at: Some(now.to_string()),
+                report: Some(report),
+            };
+            let status = failed_backend_status(
+                serving,
+                backend,
+                prev,
+                phase,
+                failure_reason,
+                canary,
+                current_digest,
+            );
+            return Ok(BackendDecision {
+                backend_name: backend.name.clone(),
+                status,
+                rendered: None,
+                desired_replicas: 1,
+                drive_replicas: false,
+                delete_canary_job: true,
+                awaiting_model_verification: false,
+            });
+        }
+    };
+
+    // Model verification gate: keep the serving Deployment at zero replicas while the
+    // FweModel verification Job may still run on the same node, so store loading never
+    // competes with shard hashing for RAM.
+    let model_verified = preflight.model.status.as_ref().is_some_and(|st| {
+        st.nodes
+            .iter()
+            .any(|n| n.node == backend.node && n.verified)
+    });
+    if !model_verified {
+        let (canary, canary_spec_digest, last_canary_job_uid) = sticky_canary_fields(prev);
+        return Ok(BackendDecision {
+            backend_name: backend.name.clone(),
+            status: ServingBackendStatus {
+                name: backend.name.clone(),
+                deployment: serving_backend_resource_name(&serving.name_any(), &backend.name),
+                state: BackendRolloutState::Loading,
+                ready: false,
+                canary,
+                soak_started_at: None,
+                in_router: false,
+                last_applied_phase: Some(phase),
+                canary_spec_digest,
+                last_canary_job_uid,
+                soak_baseline_restarts: None,
+                failure_reason: None,
+            },
+            rendered: Some(preflight.rendered.clone()),
+            desired_replicas: 0,
+            drive_replicas: true,
+            delete_canary_job: true,
+            awaiting_model_verification: true,
+        });
+    }
+
+    let base_name = serving_backend_resource_name(&serving.name_any(), &backend.name);
+    let deployments_api: Api<Deployment> = Api::namespaced(client.clone(), namespace);
+    let existing_dep = deployments_api.get_opt(&base_name).await?;
+    let dep_ready = existing_dep.as_ref().is_some_and(deployment_is_ready);
+    let selector_labels = build_selector_labels(&serving.name_any(), &backend.name, &base_name);
+    let current_restarts = sum_backend_pod_restarts(client, namespace, &selector_labels).await?;
+
+    let prev_state = prev.map_or(BackendRolloutState::Parked, |p| p.state);
+    let digest_matches = prev.and_then(|p| p.canary_spec_digest.as_deref())
+        == Some(preflight.current_digest.as_str());
+    let canary_passed =
+        prev.and_then(|p| p.canary.as_ref()).map(|c| c.result) == Some(CanaryResult::Pass);
+
+    if matches!(
+        prev_state,
+        BackendRolloutState::Soaking | BackendRolloutState::Serving
+    ) && digest_matches
+        && canary_passed
+        && let Some(prev_st) = prev
+    {
+        return Ok(steady_canaried_decision(
+            &ctx,
+            prev_st,
+            &preflight,
+            dep_ready,
+            current_restarts,
+        ));
+    }
+
+    if prev_state == BackendRolloutState::Failed
+        && digest_matches
+        && prev.is_some_and(|p| p.last_applied_phase == Some(phase))
+        && let Some(prev_st) = prev
+    {
+        let base = serving_backend_resource_name(&serving.name_any(), &backend.name);
+        let existing_replicas = existing_dep
+            .as_ref()
+            .and_then(|d| d.spec.as_ref())
+            .and_then(|s| s.replicas)
+            .unwrap_or(1);
+        return Ok(BackendDecision {
+            backend_name: backend.name.clone(),
+            status: ServingBackendStatus {
+                name: backend.name.clone(),
+                deployment: base,
+                state: BackendRolloutState::Failed,
+                ready: dep_ready,
+                canary: prev_st.canary.clone(),
+                soak_started_at: prev_st.soak_started_at.clone(),
+                in_router: false,
+                last_applied_phase: Some(phase),
+                canary_spec_digest: Some(preflight.current_digest.clone()),
+                last_canary_job_uid: prev_st.last_canary_job_uid.clone(),
+                soak_baseline_restarts: prev_st.soak_baseline_restarts,
+                failure_reason: prev_st.failure_reason.clone(),
+            },
+            rendered: Some(preflight.rendered.clone()),
+            desired_replicas: existing_replicas,
+            drive_replicas: false,
+            delete_canary_job: false,
+            awaiting_model_verification: false,
+        });
+    }
+
+    bringup_decision(&ctx, prev, &preflight, dep_ready, current_restarts).await
+}
+
+async fn apply_config_map_object(
+    client: &Client,
+    namespace: &str,
+    cm: &ConfigMap,
+) -> Result<(), OperatorError> {
+    let api: Api<ConfigMap> = Api::namespaced(client.clone(), namespace);
+    let name = cm.name_any();
+    api.patch(
+        &name,
+        &PatchParams::apply(FIELD_MANAGER).force(),
+        &Patch::Apply(cm),
+    )
+    .await?;
+    Ok(())
+}
+
+async fn delete_config_map_if_exists(
+    api: &Api<ConfigMap>,
+    name: &str,
+) -> Result<(), OperatorError> {
+    match api.delete(name, &DeleteParams::default()).await {
+        Ok(_) => Ok(()),
+        Err(kube::Error::Api(resp)) if resp.code == 404 => Ok(()),
+        Err(err) => Err(err.into()),
+    }
+}
+
+async fn patch_deployment_replicas(
+    api: &Api<Deployment>,
+    name: &str,
+    replicas: i32,
+) -> Result<(), OperatorError> {
+    let body = serde_json::json!({
+        "apiVersion": "apps/v1",
+        "kind": "Deployment",
+        "metadata": { "name": name },
+        "spec": { "replicas": replicas },
+    });
+    api.patch(
+        name,
+        &PatchParams::apply(FIELD_MANAGER_SCALE).force(),
+        &Patch::Apply(&body),
+    )
+    .await?;
+    Ok(())
+}
+
+async fn upsert_backend_deployment(
+    client: &Client,
+    namespace: &str,
+    deployment: &Deployment,
+    desired_replicas: i32,
+    drive_replicas: bool,
+    outcome: &mut ServingReconcileOutcome,
+) -> Result<(), OperatorError> {
+    let api: Api<Deployment> = Api::namespaced(client.clone(), namespace);
+    let name = deployment.name_any();
+    match api.get_opt(&name).await? {
+        None => {
+            let mut fresh = deployment.clone();
+            if let Some(spec) = fresh.spec.as_mut() {
+                spec.replicas = Some(desired_replicas);
+            }
+            api.create(
+                &PostParams {
+                    field_manager: Some(FIELD_MANAGER_SCALE.to_string()),
+                    ..PostParams::default()
+                },
+                &fresh,
+            )
+            .await?;
+            outcome.deployments_created.push(name);
+        }
+        Some(current) => {
+            let mut desired = deployment.clone();
+            if let Some(spec) = desired.spec.as_mut() {
+                spec.replicas = None;
+            }
+            api.patch(
+                &name,
+                &PatchParams::apply(FIELD_MANAGER).force(),
+                &Patch::Apply(&desired),
+            )
+            .await?;
+            let current_replicas = current.spec.as_ref().and_then(|s| s.replicas);
+            if drive_replicas && current_replicas != Some(desired_replicas) {
+                patch_deployment_replicas(&api, &name, desired_replicas).await?;
+                outcome.deployments_replica_patched.push(name);
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn apply_rendered_resources(
+    client: &Client,
+    namespace: &str,
+    rendered: &RenderedBackendResources,
+    desired_replicas: i32,
+    drive_replicas: bool,
+    outcome: &mut ServingReconcileOutcome,
+) -> Result<(), OperatorError> {
+    if let Some(cm) = rendered.remote_config_map.as_ref() {
+        apply_config_map_object(client, namespace, cm).await?;
+    } else {
+        let backend_name = rendered
+            .service
+            .metadata
+            .annotations
+            .as_ref()
+            .and_then(|a| a.get(&annotation_backend_name_key()))
+            .map_or_else(|| rendered.service.name_any(), ToString::to_string);
+        let stale_remote = format!(
+            "{}-remote",
+            serving_backend_resource_name(rendered.service.name_any().as_str(), &backend_name)
+        );
+        let cms_api: Api<ConfigMap> = Api::namespaced(client.clone(), namespace);
+        delete_config_map_if_exists(&cms_api, &stale_remote).await?;
+    }
+    apply_config_map_object_service(client, namespace, &rendered.service).await?;
+    upsert_backend_deployment(
+        client,
+        namespace,
+        &rendered.deployment,
+        desired_replicas,
+        drive_replicas,
+        outcome,
+    )
+    .await
+}
+
+async fn apply_config_map_object_service(
+    client: &Client,
+    namespace: &str,
+    service: &Service,
+) -> Result<(), OperatorError> {
+    let api: Api<Service> = Api::namespaced(client.clone(), namespace);
+    let name = service.name_any();
+    api.patch(
+        &name,
+        &PatchParams::apply(FIELD_MANAGER).force(),
+        &Patch::Apply(service),
+    )
+    .await?;
+    Ok(())
+}
+
+async fn cleanup_orphaned_resources(
+    client: &Client,
+    namespace: &str,
+    serving: &FweServing,
+    parked: bool,
+    outcome: &mut ServingReconcileOutcome,
+) -> Result<(), OperatorError> {
+    let selector = format!(
+        "{}={}",
+        label_serving_key(),
+        sanitize_label_value(serving.name_any().as_str(), "serving")
+    );
+    let declared: BTreeSet<String> = serving
+        .spec
+        .backends
+        .iter()
+        .map(|b| b.name.clone())
+        .collect();
+    let backend_annotation = annotation_backend_name_key();
+    let orphaned = |annotations: Option<&BTreeMap<String, String>>| {
+        annotations
+            .and_then(|a| a.get(&backend_annotation))
+            .is_none_or(|b| !declared.contains(b))
+    };
+
+    let params = ListParams::default().labels(&selector);
+    let dep_api: Api<Deployment> = Api::namespaced(client.clone(), namespace);
+    for dep in dep_api.list(&params).await?.items {
+        if orphaned(dep.metadata.annotations.as_ref())
+            && let Some(name) = dep.metadata.name.as_deref()
+        {
+            dep_api.delete(name, &DeleteParams::default()).await?;
+        }
+    }
+
+    let params = ListParams::default().labels(&selector);
+    let svc_api: Api<Service> = Api::namespaced(client.clone(), namespace);
+    for svc in svc_api.list(&params).await?.items {
+        if orphaned(svc.metadata.annotations.as_ref())
+            && let Some(name) = svc.metadata.name.as_deref()
+        {
+            svc_api.delete(name, &DeleteParams::default()).await?;
+        }
+    }
+
+    let params = ListParams::default().labels(&selector);
+    let cms_api: Api<ConfigMap> = Api::namespaced(client.clone(), namespace);
+    for cm in cms_api.list(&params).await?.items {
+        let is_remote = cm
+            .metadata
+            .labels
+            .as_ref()
+            .and_then(|l| l.get("app.kubernetes.io/component"))
+            .map(String::as_str)
+            == Some(COMPONENT_SERVING_REMOTE_CONFIG);
+        if is_remote
+            && orphaned(cm.metadata.annotations.as_ref())
+            && let Some(name) = cm.metadata.name.as_deref()
+        {
+            cms_api.delete(name, &DeleteParams::default()).await?;
+        }
+    }
+
+    let canary_selector =
+        format!("{selector},app.kubernetes.io/component={COMPONENT_SERVING_CANARY}");
+    let jobs_api: Api<Job> = Api::namespaced(client.clone(), namespace);
+    for job in jobs_api
+        .list(&ListParams::default().labels(&canary_selector))
+        .await?
+        .items
+    {
+        let delete = parked || orphaned(job.metadata.annotations.as_ref());
+        if delete && let Some(name) = job.metadata.name.as_deref() {
+            delete_job_if_exists(&jobs_api, name).await?;
+            outcome.canary_jobs_deleted.push(name.to_string());
+        }
+    }
+    Ok(())
+}
+
+/// Desired `backends.yaml` payload for the router `ConfigMap`, or `None` when the
+/// zero-write invariant or byte-identical skip applies.
+struct RouterPlan {
+    desired_yaml: Option<String>,
+    managed_names: Vec<String>,
+}
+
+fn compute_router_plan(
+    serving: &FweServing,
+    decisions: &[BackendDecision],
+    prev_status: &FweServingStatus,
+    router_cm: Option<&ConfigMap>,
+) -> RouterPlan {
+    if serving.spec.router.is_none() {
+        return RouterPlan {
+            desired_yaml: None,
+            managed_names: Vec::new(),
+        };
+    }
+    let states: BTreeMap<String, BackendRolloutState> = decisions
+        .iter()
+        .map(|d| (d.backend_name.clone(), d.status.state))
+        .collect();
+    let managed_names: Vec<String> = decisions
+        .iter()
+        .filter(|d| {
+            matches!(
+                d.status.state,
+                BackendRolloutState::Serving | BackendRolloutState::Soaking
+            )
+        })
+        .map(|d| d.backend_name.clone())
+        .collect();
+
+    let active_nonempty = states.values().any(|s| {
+        matches!(
+            s,
+            BackendRolloutState::Serving | BackendRolloutState::Soaking
+        )
+    });
+    let any_prev_in_router = prev_status.backends.iter().any(|b| b.in_router);
+    let existing_raw = router_cm
+        .and_then(|cm| cm.data.as_ref())
+        .and_then(|d| d.get("backends.yaml"));
+    let existing_entries = existing_raw
+        .and_then(|raw| parse_router_backends_yaml(raw))
+        .unwrap_or_default();
+    let managed_set: BTreeSet<&str> = serving
+        .spec
+        .backends
+        .iter()
+        .map(|b| b.name.as_str())
+        .collect();
+    let cm_has_our_backends = existing_entries
+        .iter()
+        .any(|e| managed_set.contains(e.name.as_str()));
+
+    if !active_nonempty && !any_prev_in_router && !cm_has_our_backends {
+        return RouterPlan {
+            desired_yaml: None,
+            managed_names,
+        };
+    }
+
+    let desired = compute_router_backends(serving, &states, &existing_entries);
+    if desired.is_empty() && router_cm.is_none() {
+        return RouterPlan {
+            desired_yaml: None,
+            managed_names,
+        };
+    }
+    let mut desired_yaml = serde_saphyr::to_string(&desired).unwrap_or_else(|_| "[]\n".to_string());
+    if !desired_yaml.ends_with('\n') {
+        desired_yaml.push('\n');
+    }
+    if existing_raw.is_some_and(|raw| raw == desired_yaml.as_str()) {
+        return RouterPlan {
+            desired_yaml: None,
+            managed_names,
+        };
+    }
+    RouterPlan {
+        desired_yaml: Some(desired_yaml),
+        managed_names,
+    }
+}
+
+async fn apply_router_config_map(
+    client: &Client,
+    namespace: &str,
+    router_cm_name: &str,
+    desired_yaml: &str,
+) -> Result<(), OperatorError> {
+    let cm = ConfigMap {
+        metadata: ObjectMeta {
+            name: Some(router_cm_name.to_string()),
+            namespace: Some(namespace.to_string()),
+            ..Default::default()
+        },
+        data: Some(BTreeMap::from([(
+            "backends.yaml".to_string(),
+            desired_yaml.to_string(),
+        )])),
+        ..Default::default()
+    };
+    apply_config_map_object(client, namespace, &cm).await
+}
+
+fn preserve_condition_time(
+    prev_conditions: &[Condition],
+    mut next: Condition,
+    now: Timestamp,
+) -> Condition {
+    next.last_transition_time = match prev_conditions.iter().find(|c| c.type_ == next.type_) {
+        Some(old) if old.status == next.status && old.last_transition_time.is_some() => {
+            old.last_transition_time.clone()
+        }
+        _ => Some(now.to_string()),
+    };
+    next
+}
+
+fn not_ready_reason(serving: &FweServing, decisions: &[BackendDecision]) -> (String, String) {
+    if serving.spec.phase == ServingPhase::Parked {
+        return (
+            "Parked".to_string(),
+            "FweServing is Parked; backends are scaled to zero and removed from the router"
+                .to_string(),
+        );
+    }
+    if let Some(d) = decisions
+        .iter()
+        .find(|d| d.status.state == BackendRolloutState::Failed)
+    {
+        return (
+            "BackendFailed".to_string(),
+            format!(
+                "Backend `{}` is Failed; inspect status.backends[].canary and resolve the cause before re-canarying",
+                d.backend_name
+            ),
+        );
+    }
+    if let Some(d) = decisions
+        .iter()
+        .find(|d| d.status.state == BackendRolloutState::Canarying)
+    {
+        return (
+            "Canarying".to_string(),
+            format!(
+                "Backend `{}` exactness canary Job is running",
+                d.backend_name
+            ),
+        );
+    }
+    if let Some(d) = decisions
+        .iter()
+        .find(|d| d.status.state == BackendRolloutState::Soaking)
+    {
+        return (
+            "Soaking".to_string(),
+            format!(
+                "Backend `{}` is soaking behind the router until canary.soakHours elapse",
+                d.backend_name
+            ),
+        );
+    }
+    if let Some(d) = decisions.iter().find(|d| d.awaiting_model_verification) {
+        return (
+            "AwaitingModelVerification".to_string(),
+            format!(
+                "Backend `{}` waits for its FweModel verification on node `{}` before its Deployment may start",
+                d.backend_name, ""
+            ),
+        );
+    }
+    if let Some(d) = decisions
+        .iter()
+        .find(|d| d.status.state == BackendRolloutState::Loading)
+    {
+        return (
+            "Loading".to_string(),
+            format!(
+                "Backend `{}` Deployment is starting or has no ready replica yet",
+                d.backend_name
+            ),
+        );
+    }
+    (
+        "Parked".to_string(),
+        "No backend is currently active".to_string(),
+    )
+}
+
+fn failed_condition_details(decisions: &[BackendDecision]) -> Option<(String, Vec<String>)> {
+    let failed: Vec<&BackendDecision> = decisions
+        .iter()
+        .filter(|d| d.status.state == BackendRolloutState::Failed)
+        .collect();
+    let first = failed.first()?;
+    let reason = first
+        .status
+        .failure_reason
+        .clone()
+        .unwrap_or_else(|| FAILURE_CANARY.to_string());
+    let names = failed
+        .iter()
+        .map(|d| d.backend_name.clone())
+        .collect::<Vec<_>>()
+        .join(", ");
+    Some((reason, vec![names]))
+}
+
+fn build_serving_conditions(
+    serving: &FweServing,
+    decisions: &[BackendDecision],
+    prev_conditions: &[Condition],
+    now: Timestamp,
+) -> Vec<Condition> {
+    let any_failed = decisions
+        .iter()
+        .any(|d| d.status.state == BackendRolloutState::Failed);
+    let all_serving = !decisions.is_empty()
+        && decisions
+            .iter()
+            .all(|d| d.status.state == BackendRolloutState::Serving);
+    let ready = serving.spec.phase != ServingPhase::Parked && all_serving && !any_failed;
+
+    let (ready_status, ready_reason, ready_message) = if ready {
+        (
+            ConditionStatus::True,
+            "Serving".to_string(),
+            format!("All {} backend(s) are Serving", decisions.len()),
+        )
+    } else {
+        let (reason, message) = not_ready_reason(serving, decisions);
+        (ConditionStatus::False, reason, message)
+    };
+    let ready_condition = preserve_condition_time(
+        prev_conditions,
+        Condition {
+            type_: CONDITION_READY.to_string(),
+            status: ready_status,
+            reason: ready_reason,
+            message: ready_message,
+            observed_generation: serving.metadata.generation,
+            last_transition_time: None,
+        },
+        now,
+    );
+
+    let failed_condition = match failed_condition_details(decisions) {
+        Some((reason, names)) => {
+            let message = if reason == FAILURE_ORDER_MISMATCH {
+                format!(
+                    "Backend(s) {} reported an arithmetic orderId mismatch; keep them out of the router and align canary.orderId with the gold table",
+                    names[0]
+                )
+            } else {
+                format!(
+                    "Backend(s) {} failed rollout; keep them out of the router and inspect status.backends[].canary",
+                    names[0]
+                )
+            };
+            preserve_condition_time(
+                prev_conditions,
+                Condition {
+                    type_: CONDITION_FAILED.to_string(),
+                    status: ConditionStatus::True,
+                    reason,
+                    message,
+                    observed_generation: serving.metadata.generation,
+                    last_transition_time: None,
+                },
+                now,
+            )
+        }
+        None => preserve_condition_time(
+            prev_conditions,
+            Condition {
+                type_: CONDITION_FAILED.to_string(),
+                status: ConditionStatus::False,
+                reason: "NoFailures".to_string(),
+                message: "No backend is in the Failed state".to_string(),
+                observed_generation: serving.metadata.generation,
+                last_transition_time: None,
+            },
+            now,
+        ),
+    };
+
+    vec![ready_condition, failed_condition]
+}
+
+async fn patch_fweserving_status_if_changed(
+    api: &Api<FweServing>,
+    namespace: &str,
+    serving_name: &str,
+    current: Option<&FweServingStatus>,
+    desired: &FweServingStatus,
+) -> Result<(), OperatorError> {
+    if current == Some(desired) {
+        return Ok(());
+    }
+    let mut meta = serde_json::Map::new();
+    meta.insert(
+        "name".to_string(),
+        serde_json::Value::String(serving_name.to_string()),
+    );
+    meta.insert(
+        "namespace".to_string(),
+        serde_json::Value::String(namespace.to_string()),
+    );
+    let body = serde_json::json!({
+        "apiVersion": FweServing::api_version(&()),
+        "kind": FweServing::kind(&()),
+        "metadata": meta,
+        "status": desired,
+    });
+    api.patch_status(
+        serving_name,
+        &PatchParams::apply(FIELD_MANAGER).force(),
+        &Patch::Apply(&body),
+    )
+    .await?;
+    Ok(())
+}
+
+/// Reconciles one [`FweServing`] through the per-backend rollout state machine:
+/// preflight order-id gates (never comparing digests across orders), model verification
+/// gating, exactness-canary `Job` lifecycle with soak promotion, `Deployment` replica
+/// ownership that preserves manual `kubectl scale`, orphan cleanup, and router
+/// `backends.yaml` membership with a zero-write invariant for fully inactive servings.
+pub async fn reconcile_fweserving(
+    client: &Client,
+    serving: &FweServing,
+    config: &ServingReconcileConfig,
+    now: Timestamp,
+) -> Result<ServingReconcileOutcome, OperatorError> {
+    validate_fweserving_spec(&serving.spec)?;
+    if serving.metadata.deletion_timestamp.is_some() {
+        return Ok(ServingReconcileOutcome::default());
+    }
+    let serving_name = serving.name_any();
+    let namespace = serving
+        .namespace()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "default".to_string());
+    let prev_status = serving.status.clone().unwrap_or_default();
+    let prev_by_name: BTreeMap<&str, &ServingBackendStatus> = prev_status
+        .backends
+        .iter()
+        .map(|b| (b.name.as_str(), b))
+        .collect();
+    let parked = serving.spec.phase == ServingPhase::Parked;
+
+    let mut decisions = Vec::with_capacity(serving.spec.backends.len());
+    for backend in &serving.spec.backends {
+        let prev = prev_by_name.get(backend.name.as_str()).copied();
+        let decision = if parked {
+            decide_parked_backend(client, &namespace, serving, backend, prev).await?
+        } else {
+            decide_active_backend(client, &namespace, serving, backend, prev, config, now).await?
+        };
+        decisions.push(decision);
+    }
+
+    let mut outcome = ServingReconcileOutcome::default();
+    cleanup_orphaned_resources(client, &namespace, serving, parked, &mut outcome).await?;
+
+    let router_cm = match serving.spec.router.as_ref() {
+        Some(router) => {
+            let cms_api: Api<ConfigMap> = Api::namespaced(client.clone(), &namespace);
+            cms_api.get_opt(&router.config_map).await?
+        }
+        None => None,
+    };
+    let router_plan = compute_router_plan(serving, &decisions, &prev_status, router_cm.as_ref());
+    let router_write = router_plan.desired_yaml.clone();
+    outcome.router_managed_backends = router_plan.managed_names;
+
+    // Parked removes backends from the router BEFORE scaling Deployments to zero so no
+    // request is ever routed to a pod that is about to terminate.
+    if parked
+        && let Some(yaml) = &router_write
+        && let Some(router) = serving.spec.router.as_ref()
+    {
+        apply_router_config_map(client, &namespace, &router.config_map, yaml).await?;
+        outcome.router_updated = true;
+    }
+
+    for decision in &decisions {
+        if let Some(rendered) = &decision.rendered {
+            apply_rendered_resources(
+                client,
+                &namespace,
+                rendered,
+                decision.desired_replicas,
+                decision.drive_replicas,
+                &mut outcome,
+            )
+            .await?;
+        }
+        if decision.delete_canary_job {
+            let jobs_api: Api<Job> = Api::namespaced(client.clone(), &namespace);
+            let job_name = serving_canary_job_name(&serving_name, &decision.backend_name);
+            delete_job_if_exists(&jobs_api, &job_name).await?;
+            outcome.canary_jobs_deleted.push(job_name);
+        }
+    }
+
+    if !parked
+        && let Some(yaml) = &router_write
+        && let Some(router) = serving.spec.router.as_ref()
+    {
+        apply_router_config_map(client, &namespace, &router.config_map, yaml).await?;
+        outcome.router_updated = true;
+    }
+
+    let serving_api: Api<FweServing> = Api::namespaced(client.clone(), &namespace);
+    let conditions = build_serving_conditions(serving, &decisions, &prev_status.conditions, now);
+    let desired_status = FweServingStatus {
+        observed_generation: serving.metadata.generation,
+        backends: decisions.iter().map(|d| d.status.clone()).collect(),
+        conditions,
+    };
+    patch_fweserving_status_if_changed(
+        &serving_api,
+        &namespace,
+        &serving_name,
+        serving.status.as_ref(),
+        &desired_status,
+    )
+    .await?;
+    Ok(outcome)
+}
+
 #[cfg(test)]
 mod tests {
     use std::fs;
     use std::path::Path;
 
-    use fwe_operator_api::{API_GROUP, API_VERSION, ServingPhase};
+    use std::collections::BTreeMap;
+
+    use fwe_operator_api::{
+        API_GROUP, API_VERSION, BackendRolloutState, CanaryResult, ConditionStatus, FweModel,
+        FweModelSpec, FweModelStatus, FweServing, ModelFamily, ModelFileSpec,
+        ModelNodeRootSpec, ModelNodeVerificationStatus, ServingCanarySpec,
+        ServingClientsSpec, ServingPhase, ServingRouterSpec, ServingSlotsSpec,
+    };
+    use jiff::SignedDuration;
+    use k8s_openapi::api::apps::v1::DeploymentStatus;
+    use k8s_openapi::api::core::v1::{ContainerStatus, PodStatus};
+
+    use crate::mock_k8s::MockApiserver;
 
     use super::{
-        ServingRenderError, is_dns1123_label, load_render_bundle, render_remote_conf,
-        render_serving, render_serving_from_path, serving_backend_resource_name,
-        serving_remote_config_map_name,
+        CONDITION_FAILED, CONDITION_READY, CanaryEvaluation, ServingReconcileConfig,
+        ServingReconcileOutcome, ServingRenderError, build_serving_canary_job,
+        canary_backend_spec_digest, evaluate_canary_job_report, is_dns1123_label,
+        load_render_bundle, parse_canary_job_report_from_logs, reconcile_fweserving,
+        render_remote_conf, render_serving, render_serving_from_path,
+        serving_backend_resource_name, serving_canary_job_name, serving_remote_config_map_name,
     };
 
     fn testdata_dir() -> &'static Path {
@@ -3757,6 +6277,1310 @@ dta:
             );
         }
 
+        Ok(())
+    }
+
+    // ---- FweServing rollout state machine tests ----
+
+    const SERVING_NS: &str = "inference";
+    const SERVING_NAME: &str = "glm-flash";
+    const BACKEND_NAME: &str = "backend-a";
+    const MODEL_NAME: &str = "model-q4";
+    const GOLD_ORDER: &str = "cuda-mmvq-fourwarp-fastmath@028082ef8";
+    const MODEL_SHA: &str = "1111111111111111111111111111111111111111111111111111111111111111";
+    const BACKEND_IMAGE: &str = "ghcr.io/xerootg/fwe-engine@sha256:1111111111111111111111111111111111111111111111111111111111111111";
+
+    fn fweservings_col() -> String {
+        format!("/apis/{API_GROUP}/{API_VERSION}/namespaces/{SERVING_NS}/fweservings")
+    }
+    fn fwemodels_col() -> String {
+        format!("/apis/{API_GROUP}/{API_VERSION}/namespaces/{SERVING_NS}/fwemodels")
+    }
+    fn jobs_col() -> String {
+        format!("/apis/batch/v1/namespaces/{SERVING_NS}/jobs")
+    }
+    fn cms_col() -> String {
+        format!("/api/v1/namespaces/{SERVING_NS}/configmaps")
+    }
+    fn deployments_col() -> String {
+        format!("/apis/apps/v1/namespaces/{SERVING_NS}/deployments")
+    }
+    fn pods_col() -> String {
+        format!("/api/v1/namespaces/{SERVING_NS}/pods")
+    }
+
+    fn sample_clients() -> ServingClientsSpec {
+        ServingClientsSpec {
+            classes_secret: None,
+            classes_secret_key: String::new(),
+            api_key_secret: Some("serving-api-key".to_string()),
+            api_key_secret_key: String::new(),
+        }
+    }
+
+    fn sample_backend(soak_hours: u32) -> fwe_operator_api::ServingBackendSpec {
+        fwe_operator_api::ServingBackendSpec {
+            name: BACKEND_NAME.to_string(),
+            node: "node-a".to_string(),
+            model: MODEL_NAME.to_string(),
+            mmproj: None,
+            alias: None,
+            image: BACKEND_IMAGE.to_string(),
+            compute: fwe_operator_api::ComputeSpec {
+                kind: fwe_operator_api::ComputeKind::Cuda,
+                arch: Some("sm_121".to_string()),
+            },
+            threads: Some(8),
+            slots: ServingSlotsSpec {
+                count: 4,
+                ctx_per_slot: Some(32_768),
+                per_slot_ctx: Vec::new(),
+                reserve: 1,
+            },
+            bank: None,
+            prompt_cache_ram_mib: None,
+            prompt_cache_disk: None,
+            expert_placement: None,
+            remote_tier: None,
+            resources: fwe_operator_api::ServingResourcesSpec {
+                cpu: "8".to_string(),
+                memory: "32Gi".to_string(),
+                gpu: None,
+            },
+            runtime_class_name: None,
+            tolerations: None,
+            pod_labels: BTreeMap::new(),
+            termination_grace_period_seconds: 300,
+            canary: ServingCanarySpec {
+                order_id: GOLD_ORDER.to_string(),
+                golds: "golds-a".to_string(),
+                soak_hours,
+            },
+        }
+    }
+
+    fn sample_serving(
+        phase: ServingPhase,
+        auto_promote: bool,
+        soak_hours: u32,
+        clients: Option<ServingClientsSpec>,
+    ) -> FweServing {
+        let mut serving = FweServing::new(
+            SERVING_NAME,
+            fwe_operator_api::FweServingSpec {
+                phase,
+                auto_promote,
+                router: Some(ServingRouterSpec {
+                    config_map: "router-cm".to_string(),
+                    backend_order: vec![BACKEND_NAME.to_string()],
+                }),
+                clients,
+                backends: vec![sample_backend(soak_hours)],
+            },
+        );
+        serving.metadata.namespace = Some(SERVING_NS.to_string());
+        serving.metadata.uid = Some("00000000-0000-0000-0000-00000000c0de".to_string());
+        serving
+    }
+
+    fn sample_model(gold_order_ids: Vec<String>) -> FweModel {
+        let mut model = FweModel::new(
+            MODEL_NAME,
+            FweModelSpec {
+                family: ModelFamily::Glm5,
+                quant: "UD-Q4_K_XL".to_string(),
+                files: vec![ModelFileSpec {
+                    path: "model.gguf".to_string(),
+                    sha256: MODEL_SHA.to_string(),
+                }],
+                store: None,
+                snapshot: None,
+                roots: vec![ModelNodeRootSpec {
+                    node: "node-a".to_string(),
+                    host_path: "/var/lib/fwe/models/q4".to_string(),
+                    store_host_path: None,
+                    snapshot_host_path: None,
+                }],
+            },
+        );
+        model.metadata.namespace = Some(SERVING_NS.to_string());
+        model.status = Some(FweModelStatus {
+            nodes: vec![ModelNodeVerificationStatus {
+                node: "node-a".to_string(),
+                verified: true,
+                ..ModelNodeVerificationStatus::default()
+            }],
+            gold_order_ids,
+            ..FweModelStatus::default()
+        });
+        model
+    }
+
+    fn sample_gold_cm(order_id: &str, model_sha: &str) -> k8s_openapi::api::core::v1::ConfigMap {
+        k8s_openapi::api::core::v1::ConfigMap {
+            metadata: k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta {
+                name: Some("golds-a".to_string()),
+                namespace: Some(SERVING_NS.to_string()),
+                ..Default::default()
+            },
+            data: Some(BTreeMap::from([
+                ("order_id".to_string(), order_id.to_string()),
+                ("model_sha256".to_string(), model_sha.to_string()),
+            ])),
+            ..Default::default()
+        }
+    }
+
+    fn seed_common(server: &MockApiserver, serving: &FweServing, model: &FweModel) {
+        server.seed(&fweservings_col(), serving).ok();
+        server.seed(&fwemodels_col(), model).ok();
+        server
+            .seed(&cms_col(), &sample_gold_cm(GOLD_ORDER, MODEL_SHA))
+            .ok();
+    }
+
+    fn stored_serving(server: &MockApiserver) -> Result<FweServing, Box<dyn std::error::Error>> {
+        server
+            .get_stored::<FweServing>(&fweservings_col(), SERVING_NAME)
+            .ok_or_else(|| "stored FweServing missing".into())
+    }
+
+    fn backend_status(
+        serving: &FweServing,
+    ) -> Result<&fwe_operator_api::ServingBackendStatus, Box<dyn std::error::Error>> {
+        serving
+            .status
+            .as_ref()
+            .and_then(|st| st.backends.iter().find(|b| b.name == BACKEND_NAME))
+            .ok_or_else(|| "backend status missing".into())
+    }
+
+    fn condition<'a>(
+        serving: &'a FweServing,
+        type_: &str,
+    ) -> Result<&'a fwe_operator_api::Condition, Box<dyn std::error::Error>> {
+        serving
+            .status
+            .as_ref()
+            .and_then(|st| st.conditions.iter().find(|c| c.type_ == type_))
+            .ok_or_else(|| format!("condition `{type_}` missing").into())
+    }
+
+    fn mark_deployment_ready(server: &MockApiserver) -> Result<(), Box<dyn std::error::Error>> {
+        let dep_name = serving_backend_resource_name(SERVING_NAME, BACKEND_NAME);
+        let mut dep: k8s_openapi::api::apps::v1::Deployment = server
+            .get_stored(&deployments_col(), &dep_name)
+            .ok_or_else(|| "deployment missing".to_string())?;
+        let generation = dep.metadata.generation.unwrap_or(1);
+        dep.status = Some(DeploymentStatus {
+            observed_generation: Some(generation),
+            ready_replicas: Some(1),
+            updated_replicas: Some(1),
+            replicas: Some(1),
+            ..Default::default()
+        });
+        server.seed(&deployments_col(), &dep)?;
+        // Seed one running pod with zero restarts so soak restart accounting starts at 0.
+        let base = serving_backend_resource_name(SERVING_NAME, BACKEND_NAME);
+        let mut labels = BTreeMap::new();
+        labels.insert("app.kubernetes.io/name".to_string(), base.clone());
+        labels.insert(format!("{API_GROUP}/backend"), BACKEND_NAME.to_string());
+        labels.insert(format!("{API_GROUP}/serving"), SERVING_NAME.to_string());
+        let pod = k8s_openapi::api::core::v1::Pod {
+            metadata: k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta {
+                name: Some(format!("{base}-pod-a")),
+                namespace: Some(SERVING_NS.to_string()),
+                labels: Some(labels),
+                ..Default::default()
+            },
+            status: Some(PodStatus {
+                phase: Some("Running".to_string()),
+                container_statuses: Some(vec![ContainerStatus {
+                    name: "fwe-engine".to_string(),
+                    restart_count: 0,
+                    ..Default::default()
+                }]),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        server.seed(&pods_col(), &pod)?;
+        Ok(())
+    }
+
+    fn canary_report_json(fields: &[(&str, String)]) -> String {
+        let mut map = serde_json::Map::new();
+        for (k, v) in fields {
+            let val = match v.parse::<u32>() {
+                Ok(n) if v.bytes().all(|b| b.is_ascii_digit()) => {
+                    serde_json::Value::Number(n.into())
+                }
+                _ => serde_json::Value::String(v.clone()),
+            };
+            map.insert((*k).to_string(), val);
+        }
+        serde_json::Value::Object(map).to_string()
+    }
+
+    fn pass_report() -> String {
+        canary_report_json(&[
+            ("result", "Pass".to_string()),
+            ("orderId", GOLD_ORDER.to_string()),
+            ("digestsChecked", "12".to_string()),
+            ("report", "12/12 prompt digests matched".to_string()),
+        ])
+    }
+
+    async fn reconcile_at(
+        server: &MockApiserver,
+        serving: &FweServing,
+        t0: jiff::Timestamp,
+        offset_secs: i64,
+    ) -> Result<ServingReconcileOutcome, Box<dyn std::error::Error>> {
+        let cfg = ServingReconcileConfig {
+            canary_image: None,
+            canary_active_deadline_secs: super::DEFAULT_CANARY_ACTIVE_DEADLINE_SECS,
+            observed_router_5xx: BTreeMap::new(),
+        };
+        let client = server.client();
+        Ok(reconcile_fweserving(
+            &client,
+            serving,
+            &cfg,
+            t0 + SignedDuration::from_secs(offset_secs),
+        )
+        .await?)
+    }
+
+    #[test]
+    fn golden_serving_canary_job_matches_committed_yaml() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let serving = sample_serving(ServingPhase::Canary, true, 24, Some(sample_clients()));
+        let backend = &serving.spec.backends[0];
+        let digest = canary_backend_spec_digest(
+            &serving,
+            backend,
+            Some(MODEL_SHA),
+            None,
+            Some("0123456789abcdef"),
+        );
+        let job = build_serving_canary_job(&serving, backend, None, Some(1_800), &digest)?;
+        let mut rendered = serde_saphyr::to_string(&job)?;
+        if !rendered.ends_with('\n') {
+            rendered.push('\n');
+        }
+        let expected = fs::read_to_string(testdata_dir().join("golden/serving-canary-job.yaml"))?;
+        assert_eq!(
+            rendered, expected,
+            "generated canary Job YAML drifted from testdata/golden/serving-canary-job.yaml"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn serving_canary_job_covers_all_clients_auth_combinations()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let script_of = |job: &k8s_openapi::api::batch::v1::Job| -> String {
+            job.spec
+                .as_ref()
+                .and_then(|s| s.template.spec.as_ref())
+                .and_then(|ps| ps.containers.first())
+                .and_then(|c| c.command.as_ref())
+                .and_then(|cmd| cmd.get(2))
+                .cloned()
+                .unwrap_or_default()
+        };
+        let env_names = |job: &k8s_openapi::api::batch::v1::Job| -> Vec<String> {
+            job.spec
+                .as_ref()
+                .and_then(|s| s.template.spec.as_ref())
+                .and_then(|ps| ps.containers.first())
+                .and_then(|c| c.env.as_ref())
+                .map(|envs| envs.iter().map(|e| e.name.clone()).collect())
+                .unwrap_or_default()
+        };
+        let has_classes_volume = |job: &k8s_openapi::api::batch::v1::Job| -> bool {
+            job.spec
+                .as_ref()
+                .and_then(|s| s.template.spec.as_ref())
+                .and_then(|ps| ps.volumes.as_ref())
+                .is_some_and(|vs| vs.iter().any(|v| v.name == "client-classes"))
+        };
+
+        let none_serving = sample_serving(ServingPhase::Canary, true, 24, None);
+        let job = build_serving_canary_job(
+            &none_serving,
+            &none_serving.spec.backends[0],
+            None,
+            None,
+            "0123456789abcdef",
+        )?;
+        assert!(script_of(&job).contains("--no-auth"));
+        assert!(env_names(&job).is_empty());
+        assert!(!has_classes_volume(&job));
+        assert!(
+            job.spec
+                .as_ref()
+                .and_then(|s| s.active_deadline_seconds)
+                .is_none()
+        );
+
+        let api_serving = sample_serving(ServingPhase::Canary, true, 24, Some(sample_clients()));
+        let job = build_serving_canary_job(
+            &api_serving,
+            &api_serving.spec.backends[0],
+            None,
+            None,
+            "0123456789abcdef",
+        )?;
+        assert!(script_of(&job).contains("--api-key-env FWE_API_KEY"));
+        assert!(!script_of(&job).contains("secondary-api-key-env"));
+        assert_eq!(env_names(&job), vec!["FWE_API_KEY".to_string()]);
+        assert!(!has_classes_volume(&job));
+        let env = job
+            .spec
+            .as_ref()
+            .and_then(|s| s.template.spec.as_ref())
+            .and_then(|ps| ps.containers.first())
+            .and_then(|c| c.env.as_ref())
+            .ok_or("env missing")?;
+        let secret_ref = env[0]
+            .value_from
+            .as_ref()
+            .and_then(|src| src.secret_key_ref.as_ref());
+        assert_eq!(secret_ref.map(|s| s.name.as_str()), Some("serving-api-key"));
+        assert_eq!(secret_ref.map(|s| s.key.as_str()), Some("api-key"));
+
+        let mut both = sample_clients();
+        both.classes_secret = Some("client-classes".to_string());
+        both.classes_secret_key = String::new();
+        let both_serving = sample_serving(ServingPhase::Canary, true, 24, Some(both));
+        let job = build_serving_canary_job(
+            &both_serving,
+            &both_serving.spec.backends[0],
+            None,
+            None,
+            "0123456789abcdef",
+        )?;
+        let script = script_of(&job);
+        assert!(script.contains("--api-key-env FWE_API_KEY"));
+        assert!(script.contains("--secondary-api-key-env FWE_SECONDARY_API_KEY"));
+        assert!(script.contains("/client-classes/classes.txt"));
+        assert!(!script.contains("echo"));
+        assert_eq!(env_names(&job), vec!["FWE_API_KEY".to_string()]);
+        assert!(has_classes_volume(&job));
+
+        let classes_only = sample_clients();
+        let mut classes_only = ServingClientsSpec {
+            api_key_secret: None,
+            ..classes_only
+        };
+        classes_only.classes_secret = Some("client-classes".to_string());
+        let classes_serving = sample_serving(ServingPhase::Canary, true, 24, Some(classes_only));
+        let job = build_serving_canary_job(
+            &classes_serving,
+            &classes_serving.spec.backends[0],
+            None,
+            None,
+            "0123456789abcdef",
+        )?;
+        let script = script_of(&job);
+        assert!(script.contains("FWE_API_KEY=\"$k1\""));
+        assert!(script.contains("--api-key-env FWE_API_KEY"));
+        assert!(env_names(&job).is_empty());
+        assert!(has_classes_volume(&job));
+
+        Ok(())
+    }
+
+    #[test]
+    fn canary_job_names_and_digests_are_deterministic_and_collision_free() {
+        let a = serving_canary_job_name("serving-a", "b-node");
+        let b = serving_canary_job_name("serving", "a-b-node");
+        assert_ne!(a, b);
+        assert!(a.len() <= 63);
+        assert!(b.len() <= 63);
+        assert!(a.starts_with("fwe-canary-"));
+
+        let long_s = "s".repeat(120);
+        let long_b = "b".repeat(120);
+        assert!(serving_canary_job_name(&long_s, &long_b).len() <= 63);
+
+        let mut serving = sample_serving(ServingPhase::Canary, true, 24, Some(sample_clients()));
+        let base = canary_backend_spec_digest(
+            &serving,
+            &serving.spec.backends[0],
+            Some(MODEL_SHA),
+            None,
+            Some("abcd"),
+        );
+        assert_eq!(base.len(), 16);
+        // Identical inputs produce identical digests.
+        assert_eq!(
+            canary_backend_spec_digest(
+                &serving,
+                &serving.spec.backends[0],
+                Some(MODEL_SHA),
+                None,
+                Some("abcd")
+            ),
+            base
+        );
+        // Any canary-affecting input change produces a different digest.
+        serving.spec.backends[0].image = "ghcr.io/xerootg/fwe-engine:other".to_string();
+        assert_ne!(
+            canary_backend_digest_for(&serving, Some("abcd"), None),
+            base
+        );
+        serving = sample_serving(ServingPhase::Canary, true, 24, Some(sample_clients()));
+        if let Some(c) = serving.spec.clients.as_mut() {
+            c.api_key_secret = Some("other-key".to_string());
+        }
+        assert_ne!(
+            canary_backend_digest_for(&serving, Some("abcd"), None),
+            base
+        );
+        serving = sample_serving(ServingPhase::Canary, true, 24, Some(sample_clients()));
+        assert_ne!(
+            canary_backend_digest_for(&serving, Some("ffff"), None),
+            base
+        );
+    }
+
+    fn canary_backend_digest_for(
+        serving: &FweServing,
+        golds_digest: Option<&str>,
+        store_sha: Option<&str>,
+    ) -> String {
+        canary_backend_spec_digest(
+            serving,
+            &serving.spec.backends[0],
+            Some(MODEL_SHA),
+            store_sha,
+            golds_digest,
+        )
+    }
+
+    #[test]
+    fn canary_report_parser_and_evaluator_cover_pass_fail_and_order_mismatch()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use super::CanaryJobReport;
+
+        let backend = sample_serving(ServingPhase::Canary, true, 24, None)
+            .spec
+            .backends
+            .remove(0);
+
+        // Tolerates diagnostic noise and parses the single JSON verdict.
+        let noisy = format!(
+            "health check ok\ncanary-fwe.sh: starting\n{}\ntrailing diagnostics\n",
+            pass_report()
+        );
+        let report = parse_canary_job_report_from_logs(&noisy)?;
+        assert_eq!(report.result, "Pass");
+        assert_eq!(report.order_id.as_deref(), Some(GOLD_ORDER));
+        assert_eq!(report.digests_checked, 12);
+        assert!(
+            matches!(
+                evaluate_canary_job_report(&report, &backend),
+                CanaryEvaluation::Pass {
+                    digests_checked: 12,
+                    ..
+                }
+            ),
+            "clean Pass with matching orderId and positive digests must evaluate to Pass"
+        );
+
+        // DigestMismatch is a plain Fail (not an order mismatch) and keeps digests.
+        let digest_mismatch = CanaryJobReport {
+            result: "Fail".to_string(),
+            reason: Some("DigestMismatch".to_string()),
+            order_id: Some(GOLD_ORDER.to_string()),
+            expected_order_id: Some(GOLD_ORDER.to_string()),
+            weights: None,
+            digests_checked: 3,
+            at: None,
+            report: Some("prompt 4 of 12 mismatched".to_string()),
+            errors: Vec::new(),
+        };
+        assert!(
+            matches!(
+                evaluate_canary_job_report(&digest_mismatch, &backend),
+                CanaryEvaluation::Fail {
+                    order_mismatch: false,
+                    digests_checked: 3,
+                    ..
+                }
+            ),
+            "digest mismatch must not classify as OrderMismatch"
+        );
+
+        // `reason == "OrderMismatch"` classifies as OrderMismatch with digests forced to 0.
+        let order_reason = CanaryJobReport {
+            reason: Some("OrderMismatch".to_string()),
+            ..digest_mismatch.clone()
+        };
+        assert!(matches!(
+            evaluate_canary_job_report(&order_reason, &backend),
+            CanaryEvaluation::Fail {
+                order_mismatch: true,
+                digests_checked: 0,
+                ..
+            }
+        ));
+
+        // A differing observed orderId classifies as OrderMismatch with digests forced to 0.
+        let wrong_order = CanaryJobReport {
+            result: "Pass".to_string(),
+            order_id: Some("other-order@v2".to_string()),
+            digests_checked: 12,
+            ..digest_mismatch.clone()
+        };
+        assert!(
+            matches!(
+                evaluate_canary_job_report(&wrong_order, &backend),
+                CanaryEvaluation::Fail { order_mismatch: true, order_id: Some(obs), digests_checked: 0, .. } if obs == "other-order@v2"
+            ),
+            "a Pass with a wrong orderId must classify as OrderMismatch, never Pass"
+        );
+
+        // `Captured` is never accepted as Pass.
+        let captured = CanaryJobReport {
+            result: "Captured".to_string(),
+            order_id: Some(GOLD_ORDER.to_string()),
+            digests_checked: 12,
+            ..digest_mismatch
+        };
+        assert!(matches!(
+            evaluate_canary_job_report(&captured, &backend),
+            CanaryEvaluation::Fail {
+                order_mismatch: false,
+                ..
+            }
+        ));
+
+        // A Pass with zero digests is rejected.
+        let zero_digests = CanaryJobReport {
+            result: "Pass".to_string(),
+            order_id: Some(GOLD_ORDER.to_string()),
+            digests_checked: 0,
+            ..captured
+        };
+        assert!(matches!(
+            evaluate_canary_job_report(&zero_digests, &backend),
+            CanaryEvaluation::Fail {
+                order_mismatch: false,
+                digests_checked: 0,
+                ..
+            }
+        ));
+
+        // HealthTimeout early failure is a plain Fail.
+        let health_timeout = parse_canary_job_report_from_logs(&canary_report_json(&[
+            ("result", "Captured".to_string()),
+            ("reason", "HealthTimeout".to_string()),
+            ("expectedOrderId", GOLD_ORDER.to_string()),
+        ]))?;
+        assert!(matches!(
+            evaluate_canary_job_report(&health_timeout, &backend),
+            CanaryEvaluation::Fail {
+                order_mismatch: false,
+                ..
+            }
+        ));
+
+        // Multiple JSON report lines are rejected.
+        let multi = format!("{}\n{}\n", pass_report(), pass_report());
+        assert!(matches!(
+            parse_canary_job_report_from_logs(&multi),
+            Err(ServingRenderError::InvalidCanaryReport(_))
+        ));
+
+        // Logs over the 1 MiB limit are rejected.
+        let oversized = "x".repeat(1_048_579);
+        assert!(matches!(
+            parse_canary_job_report_from_logs(&oversized),
+            Err(ServingRenderError::InvalidCanaryReport(_))
+        ));
+
+        // A log with no JSON at all is rejected.
+        assert!(parse_canary_job_report_from_logs("no json here\n").is_err());
+        Ok(())
+    }
+
+    fn canary_job_name() -> String {
+        serving_canary_job_name(SERVING_NAME, BACKEND_NAME)
+    }
+
+    fn router_write_indexes(server: &MockApiserver) -> (Vec<usize>, Vec<usize>) {
+        let writes = server.writes();
+        let router_idx: Vec<usize> = writes
+            .iter()
+            .enumerate()
+            .filter(|(_, w)| w.path.contains("/configmaps/router-cm"))
+            .map(|(i, _)| i)
+            .collect();
+        let scale_idx: Vec<usize> = writes
+            .iter()
+            .enumerate()
+            .filter(|(_, w)| w.path.contains("/deployments/") && !w.is_status)
+            .map(|(i, _)| i)
+            .collect();
+        (router_idx, scale_idx)
+    }
+
+    #[tokio::test]
+    async fn passing_canary_walk_parks_canaries_soaks_promotes_and_parks_cleanly()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let server = MockApiserver::new();
+        let t0: jiff::Timestamp = "2026-12-19T12:00:00Z".parse()?;
+        let serving = sample_serving(ServingPhase::Parked, true, 24, Some(sample_clients()));
+        let model = sample_model(Vec::new());
+        seed_common(&server, &serving, &model);
+
+        // 1. Parked: Parked status, zero replicas, zero router writes (nothing was ever in it).
+        reconcile_at(&server, &serving, t0, 0).await?;
+        let srv = stored_serving(&server)?;
+        let b = backend_status(&srv)?;
+        assert_eq!(b.state, BackendRolloutState::Parked);
+        assert!(!b.in_router);
+        assert!(b.canary.is_none());
+        let dep_name = serving_backend_resource_name(SERVING_NAME, BACKEND_NAME);
+        let dep: k8s_openapi::api::apps::v1::Deployment = server
+            .get_stored(&deployments_col(), &dep_name)
+            .ok_or("parked deployment missing")?;
+        assert_eq!(dep.spec.as_ref().and_then(|s| s.replicas), Some(0));
+        let (router_idx, _) = router_write_indexes(&server);
+        assert!(
+            router_idx.is_empty(),
+            "parked with empty history must not write the router ConfigMap"
+        );
+
+        // 2. Canary phase, model verified, Deployment not yet ready: Loading at 1 replica.
+        let mut canary_srv = srv.clone();
+        canary_srv.spec.phase = ServingPhase::Canary;
+        server.seed(&fweservings_col(), &canary_srv)?;
+        reconcile_at(&server, &canary_srv, t0, 0).await?;
+        let srv = stored_serving(&server)?;
+        let b = backend_status(&srv)?;
+        assert_eq!(b.state, BackendRolloutState::Loading);
+        assert_eq!(b.last_applied_phase, Some(ServingPhase::Canary));
+        let dep: k8s_openapi::api::apps::v1::Deployment = server
+            .get_stored(&deployments_col(), &dep_name)
+            .ok_or("deployment missing")?;
+        assert_eq!(dep.spec.as_ref().and_then(|s| s.replicas), Some(1));
+        assert!(
+            server
+                .get_stored::<k8s_openapi::api::batch::v1::Job>(&jobs_col(), &canary_job_name())
+                .is_none()
+        );
+
+        // 3. Deployment ready: canary Job is scheduled and status enters Canarying with canary cleared.
+        mark_deployment_ready(&server)?;
+        let mut ready_srv = srv.clone();
+        ready_srv.status = srv.status.clone();
+        server.seed(&fweservings_col(), &ready_srv)?;
+        reconcile_at(&server, &ready_srv, t0, 60).await?;
+        let srv = stored_serving(&server)?;
+        let b = backend_status(&srv)?;
+        assert_eq!(b.state, BackendRolloutState::Canarying);
+        assert!(
+            b.canary.is_none(),
+            "entering Canarying must clear a sticky canary verdict"
+        );
+        let created_job: k8s_openapi::api::batch::v1::Job = server
+            .get_stored(&jobs_col(), &canary_job_name())
+            .ok_or("canary Job missing")?;
+        assert_eq!(
+            created_job
+                .metadata
+                .annotations
+                .as_ref()
+                .and_then(|a| a.get(&super::annotation_canary_spec_digest_key()))
+                .map(String::len),
+            Some(16)
+        );
+
+        // 4. Passing canary report ingested: Soaking, appended to the router, baseline restarts recorded.
+        server.complete_job_with_log(SERVING_NS, &canary_job_name(), &pass_report())?;
+        server.clear_writes();
+        reconcile_at(&server, &srv, t0, 120).await?;
+        let srv = stored_serving(&server)?;
+        let b = backend_status(&srv)?;
+        assert_eq!(b.state, BackendRolloutState::Soaking);
+        assert!(b.in_router);
+        assert_eq!(
+            b.canary.as_ref().map(|c| c.result),
+            Some(CanaryResult::Pass)
+        );
+        assert_eq!(b.canary.as_ref().map(|c| c.digests_checked), Some(12));
+        assert_eq!(b.soak_baseline_restarts, Some(0));
+        assert!(b.soak_started_at.is_some());
+        let router_cm: k8s_openapi::api::core::v1::ConfigMap = server
+            .get_stored(&cms_col(), "router-cm")
+            .ok_or("router ConfigMap missing")?;
+        let backends_yaml = router_cm
+            .data
+            .as_ref()
+            .and_then(|d| d.get("backends.yaml"))
+            .ok_or("backends.yaml missing")?;
+        assert!(
+            backends_yaml.contains("name: backend-a"),
+            "router entry missing: {backends_yaml}"
+        );
+        assert!(
+            backends_yaml.contains("reserve_slots: 1"),
+            "reserve_slots missing: {backends_yaml}"
+        );
+        assert!(backends_yaml.contains("http://fwe-glm-flash-backend-a.inference.svc:8080"));
+        assert!(backends_yaml.contains("signals: fwe"));
+
+        // 5. Mid-soak reconcile stays Soaking (auto-promote waits for soakHours).
+        server.clear_writes();
+        reconcile_at(&server, &srv, t0, 60 * 60 * 12).await?;
+        let srv = stored_serving(&server)?;
+        assert_eq!(backend_status(&srv)?.state, BackendRolloutState::Soaking);
+
+        // 6. Clock advances past soakHours with autoPromote: promoted to Serving, Ready condition True.
+        reconcile_at(&server, &srv, t0, 60 * 60 * 25).await?;
+        let srv = stored_serving(&server)?;
+        let b = backend_status(&srv)?;
+        assert_eq!(b.state, BackendRolloutState::Serving);
+        assert!(b.in_router);
+        assert!(b.soak_started_at.is_none());
+        assert_eq!(
+            condition(&srv, CONDITION_READY)?.status,
+            ConditionStatus::True
+        );
+        assert_eq!(condition(&srv, CONDITION_READY)?.reason, "Serving");
+        assert_eq!(
+            condition(&srv, CONDITION_FAILED)?.status,
+            ConditionStatus::False
+        );
+        assert_eq!(condition(&srv, CONDITION_FAILED)?.reason, "NoFailures");
+
+        // 7. Parked again: router ConfigMap is written BEFORE the Deployment is scaled to 0,
+        //    and the sticky Pass canary verdict is preserved.
+        let mut parked_srv = srv.clone();
+        parked_srv.spec.phase = ServingPhase::Parked;
+        server.seed(&fweservings_col(), &parked_srv)?;
+        server.clear_writes();
+        reconcile_at(&server, &parked_srv, t0, 60 * 60 * 25).await?;
+        let srv = stored_serving(&server)?;
+        let b = backend_status(&srv)?;
+        assert_eq!(b.state, BackendRolloutState::Parked);
+        assert!(!b.in_router);
+        assert_eq!(
+            b.canary.as_ref().map(|c| c.result),
+            Some(CanaryResult::Pass),
+            "sticky Pass must survive Parking"
+        );
+        assert!(
+            b.canary_spec_digest.is_some(),
+            "sticky canary digest must survive Parking"
+        );
+        let dep: k8s_openapi::api::apps::v1::Deployment = server
+            .get_stored(&deployments_col(), &dep_name)
+            .ok_or("deployment missing")?;
+        assert_eq!(dep.spec.as_ref().and_then(|s| s.replicas), Some(0));
+        let (router_idx, dep_idx) = router_write_indexes(&server);
+        assert!(
+            !router_idx.is_empty(),
+            "parked must write the router ConfigMap to remove the backend"
+        );
+        assert!(
+            router_idx.iter().all(|r| dep_idx.iter().any(|d| d > r)),
+            "router ConfigMap write must precede the Deployment scale-down writes (router={router_idx:?}, dep={dep_idx:?})"
+        );
+        let router_cm: k8s_openapi::api::core::v1::ConfigMap = server
+            .get_stored(&cms_col(), "router-cm")
+            .ok_or("router ConfigMap missing")?;
+        let backends_yaml = router_cm
+            .data
+            .as_ref()
+            .and_then(|d| d.get("backends.yaml"))
+            .ok_or("backends.yaml")?;
+        assert!(
+            !backends_yaml.contains("backend-a"),
+            "parked backend must leave the router: {backends_yaml}"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn failing_canary_walk_fails_without_router_writes_and_recanary_clears_sticky_fail()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let server = MockApiserver::new();
+        let t0: jiff::Timestamp = "2026-12-19T12:00:00Z".parse()?;
+        let serving = sample_serving(ServingPhase::Parked, true, 24, Some(sample_clients()));
+        let model = sample_model(Vec::new());
+        seed_common(&server, &serving, &model);
+
+        // Bring the backend up to Canarying via the same walk as the passing test.
+        reconcile_at(&server, &serving, t0, 0).await?;
+        let srv = stored_serving(&server)?;
+        let mut canary_srv = srv.clone();
+        canary_srv.spec.phase = ServingPhase::Canary;
+        server.seed(&fweservings_col(), &canary_srv)?;
+        reconcile_at(&server, &canary_srv, t0, 0).await?;
+        mark_deployment_ready(&server)?;
+        let srv = stored_serving(&server)?;
+        reconcile_at(&server, &srv, t0, 60).await?;
+        let srv = stored_serving(&server)?;
+        assert_eq!(backend_status(&srv)?.state, BackendRolloutState::Canarying);
+
+        // Digest-mismatch report from a completed Job: Failed, ZERO router writes, replica count kept.
+        let digest_mismatch_report = canary_report_json(&[
+            ("result", "Fail".to_string()),
+            ("reason", "DigestMismatch".to_string()),
+            ("orderId", GOLD_ORDER.to_string()),
+            ("digestsChecked", "5".to_string()),
+            ("report", "prompt 6 of 12 mismatched".to_string()),
+        ]);
+        server.complete_job_with_log(SERVING_NS, &canary_job_name(), &digest_mismatch_report)?;
+        server.clear_writes();
+        reconcile_at(&server, &srv, t0, 120).await?;
+        let srv = stored_serving(&server)?;
+        let b = backend_status(&srv)?;
+        assert_eq!(b.state, BackendRolloutState::Failed);
+        assert!(!b.in_router);
+        assert_eq!(
+            b.canary.as_ref().map(|c| c.result),
+            Some(CanaryResult::Fail)
+        );
+        assert_eq!(b.canary.as_ref().map(|c| c.digests_checked), Some(5));
+        assert_eq!(b.failure_reason.as_deref(), Some("CanaryFailed"));
+        assert_eq!(
+            condition(&srv, CONDITION_FAILED)?.status,
+            ConditionStatus::True
+        );
+        assert_eq!(condition(&srv, CONDITION_FAILED)?.reason, "CanaryFailed");
+        let (router_idx, _) = router_write_indexes(&server);
+        assert!(
+            router_idx.is_empty(),
+            "a failing canary must never write the router ConfigMap"
+        );
+        let dep_name = serving_backend_resource_name(SERVING_NAME, BACKEND_NAME);
+        let dep: k8s_openapi::api::apps::v1::Deployment = server
+            .get_stored(&deployments_col(), &dep_name)
+            .ok_or("deployment missing")?;
+        assert_eq!(
+            dep.spec.as_ref().and_then(|s| s.replicas),
+            Some(1),
+            "Failed backend keeps its Deployment up for inspection"
+        );
+
+        // Re-reconciling a steady Failed backend spawns no second canary Job.
+        server.clear_writes();
+        reconcile_at(&server, &srv, t0, 180).await?;
+        let srv2 = stored_serving(&server)?;
+        assert_eq!(backend_status(&srv2)?.state, BackendRolloutState::Failed);
+        let jobs_after: usize = server
+            .writes()
+            .iter()
+            .filter(|w| w.method == "POST" && w.path.contains("/jobs"))
+            .count();
+        assert_eq!(
+            jobs_after, 0,
+            "steady Failed must not re-create the canary Job"
+        );
+
+        // Parking preserves the sticky Fail verdict.
+        let mut parked_srv = srv2.clone();
+        parked_srv.spec.phase = ServingPhase::Parked;
+        server.seed(&fweservings_col(), &parked_srv)?;
+        reconcile_at(&server, &parked_srv, t0, 240).await?;
+        let srv = stored_serving(&server)?;
+        assert_eq!(
+            backend_status(&srv)?.canary.as_ref().map(|c| c.result),
+            Some(CanaryResult::Fail)
+        );
+
+        // Re-canarying: Loading keeps the sticky Fail; entering Canarying clears it to None.
+        let mut recanary_srv = srv.clone();
+        recanary_srv.spec.phase = ServingPhase::Canary;
+        server.seed(&fweservings_col(), &recanary_srv)?;
+        reconcile_at(&server, &recanary_srv, t0, 300).await?;
+        let srv = stored_serving(&server)?;
+        assert_eq!(backend_status(&srv)?.state, BackendRolloutState::Loading);
+        assert_eq!(
+            backend_status(&srv)?.canary.as_ref().map(|c| c.result),
+            Some(CanaryResult::Fail),
+            "sticky Fail survives Loading"
+        );
+        mark_deployment_ready(&server)?;
+        let srv = stored_serving(&server)?;
+        reconcile_at(&server, &srv, t0, 360).await?;
+        let srv = stored_serving(&server)?;
+        let b = backend_status(&srv)?;
+        assert_eq!(b.state, BackendRolloutState::Canarying);
+        assert!(
+            b.canary.is_none(),
+            "entering Canarying must clear the sticky Fail to not-run"
+        );
+        Ok(())
+    }
+
+    async fn bring_to_canarying(
+        server: &MockApiserver,
+        t0: jiff::Timestamp,
+        model: &FweModel,
+    ) -> Result<FweServing, Box<dyn std::error::Error>> {
+        let serving = sample_serving(ServingPhase::Parked, true, 24, Some(sample_clients()));
+        seed_common(server, &serving, model);
+        reconcile_at(server, &serving, t0, 0).await?;
+        let srv = stored_serving(server)?;
+        let mut canary_srv = srv.clone();
+        canary_srv.spec.phase = ServingPhase::Canary;
+        server.seed(&fweservings_col(), &canary_srv)?;
+        reconcile_at(server, &canary_srv, t0, 0).await?;
+        mark_deployment_ready(server)?;
+        let srv = stored_serving(server)?;
+        reconcile_at(server, &srv, t0, 60).await?;
+        stored_serving(server)
+    }
+
+    fn assert_order_mismatch_failure(
+        srv: &FweServing,
+        observed: &str,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let b = backend_status(srv)?;
+        assert_eq!(b.state, BackendRolloutState::Failed);
+        assert!(!b.in_router);
+        assert_eq!(b.failure_reason, Some("OrderMismatch".to_string()));
+        let canary = b.canary.as_ref().ok_or("canary status missing")?;
+        assert_eq!(canary.result, CanaryResult::Fail);
+        assert_eq!(canary.order_id.as_deref(), Some(observed));
+        assert_eq!(
+            canary.digests_checked, 0,
+            "order mismatch must never run a digest comparison"
+        );
+        assert_eq!(
+            condition(srv, CONDITION_FAILED)?.status,
+            ConditionStatus::True
+        );
+        assert_eq!(condition(srv, CONDITION_FAILED)?.reason, "OrderMismatch");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn order_id_mismatches_fail_fast_without_digest_comparison_or_router_writes()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let t0: jiff::Timestamp = "2026-12-19T12:00:00Z".parse()?;
+
+        // 1. Gold ConfigMap `order_id` differs from `canary.orderId`.
+        let server = MockApiserver::new();
+        let serving = sample_serving(ServingPhase::Parked, true, 24, Some(sample_clients()));
+        let model = sample_model(Vec::new());
+        seed_common(&server, &serving, &model);
+        server.seed(&cms_col(), &sample_gold_cm("other-order@v9", MODEL_SHA))?;
+        let mut canary_srv = serving.clone();
+        canary_srv.spec.phase = ServingPhase::Canary;
+        server.seed(&fweservings_col(), &canary_srv)?;
+        reconcile_at(&server, &canary_srv, t0, 0).await?;
+        let srv = stored_serving(&server)?;
+        assert_order_mismatch_failure(&srv, "other-order@v9")?;
+        let (router_idx, _) = router_write_indexes(&server);
+        assert!(
+            router_idx.is_empty(),
+            "order mismatch must never write the router ConfigMap"
+        );
+        assert!(
+            server
+                .get_stored::<k8s_openapi::api::batch::v1::Job>(&jobs_col(), &canary_job_name())
+                .is_none(),
+            "order-mismatched backends must not run a canary Job"
+        );
+
+        // 2. `golds.json` `order_id` differs from the top-level key and `canary.orderId`.
+        let server = MockApiserver::new();
+        seed_common(&server, &serving, &model);
+        let mut gold = sample_gold_cm(GOLD_ORDER, MODEL_SHA);
+        let golds_json = format!(
+            r#"{{"order_id":"wrong-order@v1","model_sha256":"{MODEL_SHA}","prompts":["p1"]}}"#
+        );
+        gold.data
+            .as_mut()
+            .ok_or("gold data")?
+            .insert("golds.json".to_string(), golds_json);
+        server.seed(&cms_col(), &gold)?;
+        let mut canary_srv = serving.clone();
+        canary_srv.spec.phase = ServingPhase::Canary;
+        server.seed(&fweservings_col(), &canary_srv)?;
+        reconcile_at(&server, &canary_srv, t0, 0).await?;
+        let srv = stored_serving(&server)?;
+        assert_order_mismatch_failure(&srv, "wrong-order@v1")?;
+
+        // 3. `FweNode.status.device.orderId` differs from `canary.orderId`.
+        let server = MockApiserver::new();
+        seed_common(&server, &serving, &model);
+        let mut fwe_node =
+            fwe_operator_api::FweNode::new("node-a", fwe_operator_api::FweNodeSpec::default());
+        fwe_node.status = Some(fwe_operator_api::FweNodeStatus {
+            device: Some(fwe_operator_api::NodeDeviceInfo {
+                pci_id: None,
+                name: None,
+                order_id: Some("gpu-order@v3".to_string()),
+            }),
+            ..fwe_operator_api::FweNodeStatus::default()
+        });
+        server.seed("/apis/fwe.xerootg.github.io/v1alpha1/fwenodes", &fwe_node)?;
+        let mut canary_srv = serving.clone();
+        canary_srv.spec.phase = ServingPhase::Canary;
+        server.seed(&fweservings_col(), &canary_srv)?;
+        reconcile_at(&server, &canary_srv, t0, 0).await?;
+        let srv = stored_serving(&server)?;
+        assert_order_mismatch_failure(&srv, "gpu-order@v3")?;
+
+        // 4. `FweModel.status.goldOrderIds` excludes `canary.orderId`.
+        let server = MockApiserver::new();
+        let excluding_model = sample_model(vec!["ieee-lane32@v1".to_string()]);
+        seed_common(&server, &serving, &excluding_model);
+        let mut canary_srv = serving.clone();
+        canary_srv.spec.phase = ServingPhase::Canary;
+        server.seed(&fweservings_col(), &canary_srv)?;
+        reconcile_at(&server, &canary_srv, t0, 0).await?;
+        let srv = stored_serving(&server)?;
+        assert_order_mismatch_failure(&srv, "ieee-lane32@v1")?;
+
+        // 5. Runtime `/props` OrderMismatch report from the canary Job.
+        let server = MockApiserver::new();
+        let model = sample_model(Vec::new());
+        let srv = bring_to_canarying(&server, t0, &model).await?;
+        let runtime_mismatch = canary_report_json(&[
+            ("result", "Fail".to_string()),
+            ("reason", "OrderMismatch".to_string()),
+            ("orderId", "drifted-order@v2".to_string()),
+            ("expectedOrderId", GOLD_ORDER.to_string()),
+            ("digestsChecked", "9".to_string()),
+        ]);
+        server.complete_job_with_log(SERVING_NS, &canary_job_name(), &runtime_mismatch)?;
+        server.clear_writes();
+        reconcile_at(&server, &srv, t0, 120).await?;
+        let srv = stored_serving(&server)?;
+        assert_order_mismatch_failure(&srv, "drifted-order@v2")?;
+        let (router_idx, _) = router_write_indexes(&server);
+        assert!(router_idx.is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn soak_health_and_auto_promote_gates_are_enforced()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let t0: jiff::Timestamp = "2026-12-19T12:00:00Z".parse()?;
+        let model = sample_model(Vec::new());
+
+        // autoPromote: false holds at Soaking past soakHours until spec.phase becomes Serving.
+        let server = MockApiserver::new();
+        let serving = sample_serving(ServingPhase::Parked, false, 2, Some(sample_clients()));
+        seed_common(&server, &serving, &model);
+        reconcile_at(&server, &serving, t0, 0).await?;
+        let srv = stored_serving(&server)?;
+        let mut canary_srv = srv.clone();
+        canary_srv.spec.phase = ServingPhase::Canary;
+        server.seed(&fweservings_col(), &canary_srv)?;
+        reconcile_at(&server, &canary_srv, t0, 0).await?;
+        mark_deployment_ready(&server)?;
+        let srv = stored_serving(&server)?;
+        reconcile_at(&server, &srv, t0, 60).await?;
+        let srv = stored_serving(&server)?;
+        server.complete_job_with_log(SERVING_NS, &canary_job_name(), &pass_report())?;
+        reconcile_at(&server, &srv, t0, 120).await?;
+        let srv = stored_serving(&server)?;
+        assert_eq!(backend_status(&srv)?.state, BackendRolloutState::Soaking);
+        reconcile_at(&server, &srv, t0, 60 * 60 * 3).await?;
+        let srv = stored_serving(&server)?;
+        assert_eq!(
+            backend_status(&srv)?.state,
+            BackendRolloutState::Soaking,
+            "autoPromote false must hold at Soaking even past soakHours"
+        );
+        let mut serving_phase_srv = srv.clone();
+        serving_phase_srv.spec.phase = ServingPhase::Serving;
+        server.seed(&fweservings_col(), &serving_phase_srv)?;
+        reconcile_at(&server, &serving_phase_srv, t0, 60 * 60 * 3).await?;
+        let srv = stored_serving(&server)?;
+        assert_eq!(backend_status(&srv)?.state, BackendRolloutState::Serving);
+
+        // A pod container restart during Soaking transitions Soaking to Failed and removes the backend.
+        let server = MockApiserver::new();
+        let serving = sample_serving(ServingPhase::Parked, true, 24, Some(sample_clients()));
+        seed_common(&server, &serving, &model);
+        reconcile_at(&server, &serving, t0, 0).await?;
+        let srv = stored_serving(&server)?;
+        let mut canary_srv = srv.clone();
+        canary_srv.spec.phase = ServingPhase::Canary;
+        server.seed(&fweservings_col(), &canary_srv)?;
+        reconcile_at(&server, &canary_srv, t0, 0).await?;
+        mark_deployment_ready(&server)?;
+        let srv = stored_serving(&server)?;
+        reconcile_at(&server, &srv, t0, 60).await?;
+        let srv = stored_serving(&server)?;
+        server.complete_job_with_log(SERVING_NS, &canary_job_name(), &pass_report())?;
+        reconcile_at(&server, &srv, t0, 120).await?;
+        let srv = stored_serving(&server)?;
+        assert_eq!(backend_status(&srv)?.state, BackendRolloutState::Soaking);
+
+        let base = serving_backend_resource_name(SERVING_NAME, BACKEND_NAME);
+        let mut pod: k8s_openapi::api::core::v1::Pod = server
+            .get_stored(&pods_col(), &format!("{base}-pod-a"))
+            .ok_or("pod missing")?;
+        if let Some(st) = pod.status.as_mut()
+            && let Some(css) = st.container_statuses.as_mut()
+        {
+            css[0].restart_count = 2;
+        }
+        server.seed(&pods_col(), &pod)?;
+        server.clear_writes();
+        reconcile_at(&server, &srv, t0, 180).await?;
+        let srv = stored_serving(&server)?;
+        let b = backend_status(&srv)?;
+        assert_eq!(b.state, BackendRolloutState::Failed);
+        assert!(!b.in_router);
+        assert_eq!(b.failure_reason.as_deref(), Some("SoakFailed"));
+        let (router_idx, _) = router_write_indexes(&server);
+        assert!(
+            !router_idx.is_empty(),
+            "soak failure must remove the backend from the router ConfigMap"
+        );
+        let router_cm: k8s_openapi::api::core::v1::ConfigMap = server
+            .get_stored(&cms_col(), "router-cm")
+            .ok_or("router cm")?;
+        let yaml = router_cm
+            .data
+            .as_ref()
+            .and_then(|d| d.get("backends.yaml"))
+            .ok_or("backends.yaml")?;
+        assert!(
+            !yaml.contains("backend-a"),
+            "failed soak backend must leave the router: {yaml}"
+        );
+
+        // Router 5xx observations during Soaking also fail the soak.
+        let server = MockApiserver::new();
+        let serving = sample_serving(ServingPhase::Parked, true, 24, Some(sample_clients()));
+        seed_common(&server, &serving, &model);
+        reconcile_at(&server, &serving, t0, 0).await?;
+        let srv = stored_serving(&server)?;
+        let mut canary_srv = srv.clone();
+        canary_srv.spec.phase = ServingPhase::Canary;
+        server.seed(&fweservings_col(), &canary_srv)?;
+        reconcile_at(&server, &canary_srv, t0, 0).await?;
+        mark_deployment_ready(&server)?;
+        let srv = stored_serving(&server)?;
+        reconcile_at(&server, &srv, t0, 60).await?;
+        let srv = stored_serving(&server)?;
+        server.complete_job_with_log(SERVING_NS, &canary_job_name(), &pass_report())?;
+        reconcile_at(&server, &srv, t0, 120).await?;
+        let srv = stored_serving(&server)?;
+        let cfg = ServingReconcileConfig {
+            canary_image: None,
+            canary_active_deadline_secs: super::DEFAULT_CANARY_ACTIVE_DEADLINE_SECS,
+            observed_router_5xx: BTreeMap::from([(BACKEND_NAME.to_string(), 4_u64)]),
+        };
+        let client = server.client();
+        let _ =
+            reconcile_fweserving(&client, &srv, &cfg, t0 + SignedDuration::from_secs(180)).await?;
+        let srv = stored_serving(&server)?;
+        let b = backend_status(&srv)?;
+        assert_eq!(b.state, BackendRolloutState::Failed);
+        assert_eq!(b.failure_reason.as_deref(), Some("SoakFailed"));
+        assert!(
+            b.canary
+                .as_ref()
+                .is_some_and(|c| c.report.as_deref().is_some_and(|r| r.contains("5xx")))
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn manual_scale_zero_holds_during_unchanged_phase_and_phase_change_re_drives()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let t0: jiff::Timestamp = "2026-12-19T12:00:00Z".parse()?;
+        let server = MockApiserver::new();
+        let serving = sample_serving(ServingPhase::Parked, true, 0, Some(sample_clients()));
+        let model = sample_model(Vec::new());
+        seed_common(&server, &serving, &model);
+        reconcile_at(&server, &serving, t0, 0).await?;
+        let srv = stored_serving(&server)?;
+        let mut canary_srv = srv.clone();
+        canary_srv.spec.phase = ServingPhase::Canary;
+        server.seed(&fweservings_col(), &canary_srv)?;
+        reconcile_at(&server, &canary_srv, t0, 0).await?;
+        mark_deployment_ready(&server)?;
+        let srv = stored_serving(&server)?;
+        reconcile_at(&server, &srv, t0, 60).await?;
+        let srv = stored_serving(&server)?;
+        server.complete_job_with_log(SERVING_NS, &canary_job_name(), &pass_report())?;
+        reconcile_at(&server, &srv, t0, 120).await?;
+        let srv = stored_serving(&server)?;
+        assert_eq!(
+            backend_status(&srv)?.state,
+            BackendRolloutState::Serving,
+            "soakHours 0 with autoPromote promotes immediately"
+        );
+
+        let dep_name = serving_backend_resource_name(SERVING_NAME, BACKEND_NAME);
+        // Operator scales the Deployment to zero during a maintenance window.
+        let mut dep: k8s_openapi::api::apps::v1::Deployment = server
+            .get_stored(&deployments_col(), &dep_name)
+            .ok_or("deployment missing")?;
+        if let Some(spec) = dep.spec.as_mut() {
+            spec.replicas = Some(0);
+        }
+        dep.status = Some(DeploymentStatus::default());
+        server.seed(&deployments_col(), &dep)?;
+
+        server.clear_writes();
+        reconcile_at(&server, &srv, t0, 180).await?;
+        let srv = stored_serving(&server)?;
+        assert_eq!(
+            backend_status(&srv)?.state,
+            BackendRolloutState::Serving,
+            "steady Serving holds across reconciles"
+        );
+        assert!(
+            !backend_status(&srv)?.ready,
+            "scaled-to-zero backend reports ready = false"
+        );
+        let scale_writes = server
+            .writes()
+            .iter()
+            .filter(|w| w.path.contains("/deployments/") && !w.is_status)
+            .count();
+        assert!(
+            scale_writes >= 1,
+            "template drift must still be overwritten"
+        );
+        let dep_patch_count = server
+            .writes()
+            .iter()
+            .filter(|w| w.method == "PATCH" && w.path.contains("/deployments/"))
+            .count();
+        assert_eq!(
+            dep_patch_count, 1,
+            "unchanged phase must only apply the template, never re-drive spec.replicas"
+        );
+
+        // Changing spec.phase re-drives the replicas.
+        let mut phase_changed = srv.clone();
+        phase_changed.spec.phase = ServingPhase::Serving;
+        server.seed(&fweservings_col(), &phase_changed)?;
+        server.clear_writes();
+        reconcile_at(&server, &phase_changed, t0, 240).await?;
+        let dep_patch_count = server
+            .writes()
+            .iter()
+            .filter(|w| w.method == "PATCH" && w.path.contains("/deployments/"))
+            .count();
+        assert_eq!(
+            dep_patch_count, 2,
+            "a spec.phase transition must apply the template AND re-drive spec.replicas"
+        );
+        let dep: k8s_openapi::api::apps::v1::Deployment = server
+            .get_stored(&deployments_col(), &dep_name)
+            .ok_or("deployment missing")?;
+        assert_eq!(dep.spec.as_ref().and_then(|s| s.replicas), Some(1));
         Ok(())
     }
 }

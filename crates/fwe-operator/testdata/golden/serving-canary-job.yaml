@@ -1,0 +1,72 @@
+apiVersion: batch/v1
+kind: Job
+metadata:
+  annotations:
+    fwe.xerootg.github.io/backend-name: backend-a
+    fwe.xerootg.github.io/canary-spec-digest: bbdd43260ee6a0bf
+    fwe.xerootg.github.io/serving-name: glm-flash
+  labels:
+    app.kubernetes.io/component: serving-canary
+    app.kubernetes.io/managed-by: fwe-operator
+    app.kubernetes.io/name: fwe-glm-flash-backend-a
+    fwe.xerootg.github.io/backend: backend-a
+    fwe.xerootg.github.io/serving: glm-flash
+  name: fwe-canary-glm-flash-backend-a-1130ba879673588e
+  namespace: inference
+  ownerReferences:
+  - apiVersion: fwe.xerootg.github.io/v1alpha1
+    blockOwnerDeletion: true
+    controller: true
+    kind: FweServing
+    name: glm-flash
+    uid: 00000000-0000-0000-0000-00000000c0de
+spec:
+  activeDeadlineSeconds: 1800
+  backoffLimit: 0
+  template:
+    metadata:
+      annotations:
+        fwe.xerootg.github.io/backend-name: backend-a
+        fwe.xerootg.github.io/canary-spec-digest: bbdd43260ee6a0bf
+        fwe.xerootg.github.io/serving-name: glm-flash
+      labels:
+        app.kubernetes.io/component: serving-canary
+        app.kubernetes.io/managed-by: fwe-operator
+        app.kubernetes.io/name: fwe-glm-flash-backend-a
+        fwe.xerootg.github.io/backend: backend-a
+        fwe.xerootg.github.io/serving: glm-flash
+    spec:
+      automountServiceAccountToken: false
+      containers:
+      - command:
+        - /bin/sh
+        - -c
+        - |
+          auth_args='--api-key-env FWE_API_KEY'
+          rc=0
+          /usr/local/bin/canary-fwe.sh --url 'http://fwe-glm-flash-backend-a.inference.svc:8080' --golds /golds --expect-order-id 'cuda-mmvq-fourwarp-fastmath@028082ef8' --out /tmp/canary-out $auth_args >&2 || rc="$?"
+          if [ -f /tmp/canary-out/result.json ]; then
+            python3 -c 'import json,sys; print(json.dumps(json.load(open(sys.argv[1])),separators=(",",":")))' /tmp/canary-out/result.json || true
+          fi
+          exit "$rc"
+        env:
+        - name: FWE_API_KEY
+          valueFrom:
+            secretKeyRef:
+              key: api-key
+              name: serving-api-key
+              optional: false
+        image: >-
+          ghcr.io/xerootg/fwe-engine@sha256:1111111111111111111111111111111111111111111111111111111111111111
+        name: canary-serving
+        volumeMounts:
+        - mountPath: /golds
+          name: golds
+          readOnly: true
+      restartPolicy: Never
+      volumes:
+      - configMap:
+          defaultMode: 292
+          name: golds-a
+          optional: false
+        name: golds
