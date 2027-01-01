@@ -3504,6 +3504,13 @@ pub fn evaluate_canary_job_report(
     }
 }
 
+/// Top-level `backends.yaml` document structure consumed by `llm-router`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct RouterBackendsDoc {
+    #[serde(default)]
+    backends: Vec<RouterBackend>,
+}
+
 /// One `llm-router` backend entry rendered into the router `ConfigMap`'s `backends.yaml`.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 struct RouterBackend {
@@ -3551,8 +3558,13 @@ fn build_router_backend(
     }
 }
 
-fn parse_router_backends_yaml(raw: &str) -> Option<Vec<RouterBackend>> {
-    serde_saphyr::from_str(raw).ok()
+fn parse_router_backends_yaml(raw: &str) -> Result<Vec<RouterBackend>, String> {
+    if raw.trim().is_empty() {
+        return Ok(Vec::new());
+    }
+    serde_saphyr::from_str::<RouterBackendsDoc>(raw)
+        .map(|doc| doc.backends)
+        .map_err(|err| err.to_string())
 }
 
 /// Computes the desired `backends.yaml` entries for one `FweServing`.
@@ -3688,16 +3700,20 @@ enum PreflightOutcome {
     },
 }
 
-/// Per-backend rollout decision computed before any cluster write is performed.
+/// Per-backend rollout decision computed before cluster resource and router updates.
 struct BackendDecision {
     backend_name: String,
+    node_name: String,
     status: ServingBackendStatus,
-    /// Rendered resources to apply; `None` skips resource applies (render failed while Parked).
+    /// Rendered resources to apply; `None` skips full manifest applies (render failed while Parked).
     rendered: Option<RenderedBackendResources>,
     desired_replicas: i32,
     drive_replicas: bool,
     delete_canary_job: bool,
     awaiting_model_verification: bool,
+    scheduled_canary_job: Option<String>,
+    deleted_stale_canary_job: Option<String>,
+    ingested_canary_verdict: bool,
 }
 
 async fn fetch_cluster_facts(
@@ -4015,6 +4031,7 @@ async fn decide_parked_backend(
     let (canary, canary_spec_digest, last_canary_job_uid) = sticky_canary_fields(prev);
     Ok(BackendDecision {
         backend_name: backend.name.clone(),
+        node_name: backend.node.clone(),
         status: ServingBackendStatus {
             name: backend.name.clone(),
             deployment: base_name,
@@ -4034,6 +4051,9 @@ async fn decide_parked_backend(
         drive_replicas: existing_replicas != Some(0),
         delete_canary_job: true,
         awaiting_model_verification: false,
+        scheduled_canary_job: None,
+        deleted_stale_canary_job: None,
+        ingested_canary_verdict: false,
     })
 }
 
@@ -4080,12 +4100,16 @@ fn steady_canaried_decision(
         };
         return BackendDecision {
             backend_name: backend.name.clone(),
+            node_name: backend.node.clone(),
             status,
             rendered: Some(preflight.rendered.clone()),
             desired_replicas: 1,
             drive_replicas: phase_transition,
             delete_canary_job: false,
             awaiting_model_verification: false,
+            scheduled_canary_job: None,
+            deleted_stale_canary_job: None,
+            ingested_canary_verdict: false,
         };
     }
 
@@ -4119,6 +4143,7 @@ fn steady_canaried_decision(
         };
         return BackendDecision {
             backend_name: backend.name.clone(),
+            node_name: backend.node.clone(),
             status: failed_backend_status(
                 ctx.serving,
                 ctx.backend,
@@ -4133,6 +4158,9 @@ fn steady_canaried_decision(
             drive_replicas: false,
             delete_canary_job: false,
             awaiting_model_verification: false,
+            scheduled_canary_job: None,
+            deleted_stale_canary_job: None,
+            ingested_canary_verdict: false,
         };
     }
 
@@ -4178,12 +4206,16 @@ fn steady_canaried_decision(
     };
     BackendDecision {
         backend_name: backend.name.clone(),
+        node_name: backend.node.clone(),
         status,
         rendered: Some(preflight.rendered.clone()),
         desired_replicas: 1,
         drive_replicas: phase_transition,
         delete_canary_job: false,
         awaiting_model_verification: false,
+        scheduled_canary_job: None,
+        deleted_stale_canary_job: None,
+        ingested_canary_verdict: false,
     }
 }
 
@@ -4193,6 +4225,7 @@ async fn bringup_decision(
     preflight: &BackendPreflight,
     dep_ready: bool,
     current_restarts: i32,
+    phase_transition: bool,
 ) -> Result<BackendDecision, OperatorError> {
     let serving = ctx.serving;
     let backend = ctx.backend;
@@ -4204,6 +4237,7 @@ async fn bringup_decision(
         let (canary, canary_spec_digest, last_canary_job_uid) = sticky_canary_fields(prev);
         return Ok(BackendDecision {
             backend_name: backend.name.clone(),
+            node_name: backend.node.clone(),
             status: ServingBackendStatus {
                 name: backend.name.clone(),
                 deployment: deployment_name,
@@ -4220,13 +4254,16 @@ async fn bringup_decision(
             },
             rendered: Some(preflight.rendered.clone()),
             desired_replicas: 1,
-            drive_replicas: true,
+            drive_replicas: phase_transition,
             delete_canary_job: true,
             awaiting_model_verification: false,
+            scheduled_canary_job: None,
+            deleted_stale_canary_job: None,
+            ingested_canary_verdict: false,
         });
     }
 
-    sync_canary_job(ctx, prev, preflight, current_restarts).await
+    sync_canary_job(ctx, prev, preflight, current_restarts, phase_transition).await
 }
 
 async fn sync_canary_job(
@@ -4234,6 +4271,7 @@ async fn sync_canary_job(
     prev: Option<&ServingBackendStatus>,
     preflight: &BackendPreflight,
     current_restarts: i32,
+    phase_transition: bool,
 ) -> Result<BackendDecision, OperatorError> {
     let serving = ctx.serving;
     let backend = ctx.backend;
@@ -4260,6 +4298,19 @@ async fn sync_canary_job(
     let jobs_api: Api<Job> = Api::namespaced(client.clone(), namespace);
     let job_name = serving_canary_job_name(&serving_name, &backend.name);
     let existing_job = jobs_api.get_opt(&job_name).await?;
+    if let Some(ref existing) = existing_job
+        && !resource_is_owned_by_serving(
+            &existing.metadata,
+            serving,
+            COMPONENT_SERVING_CANARY,
+            Some(&backend.name),
+        )
+    {
+        return Err(OperatorError::Reconcile(format!(
+            "canary Job `{job_name}` in namespace `{namespace}` exists without FweServing `{serving_name}` ownership"
+        )));
+    }
+
     let digest_key = annotation_canary_spec_digest_key();
     let job_digest_matches = existing_job
         .as_ref()
@@ -4272,8 +4323,10 @@ async fn sync_canary_job(
         .is_some_and(|uid| prev.and_then(|p| p.last_canary_job_uid.as_deref()) == Some(uid));
 
     if existing_job.is_none() || !job_digest_matches || already_ingested {
+        let mut deleted_stale = None;
         if existing_job.is_some() {
             delete_job_if_exists(&jobs_api, &job_name).await?;
+            deleted_stale = Some(job_name.clone());
         }
         let job = build_serving_canary_job(
             serving,
@@ -4285,12 +4338,16 @@ async fn sync_canary_job(
         jobs_api.create(&PostParams::default(), &job).await?;
         return Ok(BackendDecision {
             backend_name: backend.name.clone(),
+            node_name: backend.node.clone(),
             status: canarying_status(None),
             rendered: Some(preflight.rendered.clone()),
             desired_replicas: 1,
-            drive_replicas: true,
+            drive_replicas: phase_transition,
             delete_canary_job: false,
             awaiting_model_verification: false,
+            scheduled_canary_job: Some(job_name),
+            deleted_stale_canary_job: deleted_stale,
+            ingested_canary_verdict: false,
         });
     }
 
@@ -4298,15 +4355,19 @@ async fn sync_canary_job(
     match classify_job(&job) {
         JobPhase::Running => Ok(BackendDecision {
             backend_name: backend.name.clone(),
+            node_name: backend.node.clone(),
             status: canarying_status(None),
             rendered: Some(preflight.rendered.clone()),
             desired_replicas: 1,
-            drive_replicas: true,
+            drive_replicas: phase_transition,
             delete_canary_job: false,
             awaiting_model_verification: false,
+            scheduled_canary_job: None,
+            deleted_stale_canary_job: None,
+            ingested_canary_verdict: false,
         }),
         JobPhase::Succeeded | JobPhase::Failed(_) => {
-            ingest_canary_verdict(ctx, &job, preflight, current_restarts).await
+            ingest_canary_verdict(ctx, &job, preflight, current_restarts, phase_transition).await
         }
     }
 }
@@ -4358,6 +4419,7 @@ async fn ingest_canary_verdict(
     job: &Job,
     preflight: &BackendPreflight,
     current_restarts: i32,
+    phase_transition: bool,
 ) -> Result<BackendDecision, OperatorError> {
     let serving = ctx.serving;
     let backend = ctx.backend;
@@ -4452,12 +4514,16 @@ async fn ingest_canary_verdict(
             };
             Ok(BackendDecision {
                 backend_name: backend.name.clone(),
+                node_name: backend.node.clone(),
                 status,
                 rendered: Some(preflight.rendered.clone()),
                 desired_replicas: 1,
-                drive_replicas: true,
+                drive_replicas: phase_transition,
                 delete_canary_job: false,
                 awaiting_model_verification: false,
+                scheduled_canary_job: None,
+                deleted_stale_canary_job: None,
+                ingested_canary_verdict: true,
             })
         }
         (_, evaluation) => {
@@ -4496,12 +4562,16 @@ async fn ingest_canary_verdict(
             );
             Ok(BackendDecision {
                 backend_name: backend.name.clone(),
+                node_name: backend.node.clone(),
                 status,
                 rendered: Some(preflight.rendered.clone()),
                 desired_replicas: 1,
-                drive_replicas: true,
+                drive_replicas: phase_transition,
                 delete_canary_job: false,
                 awaiting_model_verification: false,
+                scheduled_canary_job: None,
+                deleted_stale_canary_job: None,
+                ingested_canary_verdict: true,
             })
         }
     }
@@ -4551,19 +4621,25 @@ async fn decide_active_backend(
             );
             return Ok(BackendDecision {
                 backend_name: backend.name.clone(),
+                node_name: backend.node.clone(),
                 status,
                 rendered: None,
                 desired_replicas: 1,
                 drive_replicas: false,
                 delete_canary_job: true,
                 awaiting_model_verification: false,
+                scheduled_canary_job: None,
+                deleted_stale_canary_job: None,
+                ingested_canary_verdict: false,
             });
         }
     };
 
     // Model verification gate: keep the serving Deployment at zero replicas while the
     // FweModel verification Job may still run on the same node, so store loading never
-    // competes with shard hashing for RAM.
+    // competes with shard hashing for RAM. Leave `last_applied_phase` as `None` until
+    // model verification passes so the `0 -> 1` bring-up scale fires on the first
+    // verified tick without re-driving replicas on subsequent ticks of the same phase.
     let model_verified = preflight.model.status.as_ref().is_some_and(|st| {
         st.nodes
             .iter()
@@ -4573,6 +4649,7 @@ async fn decide_active_backend(
         let (canary, canary_spec_digest, last_canary_job_uid) = sticky_canary_fields(prev);
         return Ok(BackendDecision {
             backend_name: backend.name.clone(),
+            node_name: backend.node.clone(),
             status: ServingBackendStatus {
                 name: backend.name.clone(),
                 deployment: serving_backend_resource_name(&serving.name_any(), &backend.name),
@@ -4581,7 +4658,7 @@ async fn decide_active_backend(
                 canary,
                 soak_started_at: None,
                 in_router: false,
-                last_applied_phase: Some(phase),
+                last_applied_phase: None,
                 canary_spec_digest,
                 last_canary_job_uid,
                 soak_baseline_restarts: None,
@@ -4592,6 +4669,9 @@ async fn decide_active_backend(
             drive_replicas: true,
             delete_canary_job: true,
             awaiting_model_verification: true,
+            scheduled_canary_job: None,
+            deleted_stale_canary_job: None,
+            ingested_canary_verdict: false,
         });
     }
 
@@ -4603,6 +4683,7 @@ async fn decide_active_backend(
     let current_restarts = sum_backend_pod_restarts(client, namespace, &selector_labels).await?;
 
     let prev_state = prev.map_or(BackendRolloutState::Parked, |p| p.state);
+    let phase_transition = prev.and_then(|p| p.last_applied_phase) != Some(phase);
     let digest_matches = prev.and_then(|p| p.canary_spec_digest.as_deref())
         == Some(preflight.current_digest.as_str());
     let canary_passed =
@@ -4626,7 +4707,7 @@ async fn decide_active_backend(
 
     if prev_state == BackendRolloutState::Failed
         && digest_matches
-        && prev.is_some_and(|p| p.last_applied_phase == Some(phase))
+        && !phase_transition
         && let Some(prev_st) = prev
     {
         let base = serving_backend_resource_name(&serving.name_any(), &backend.name);
@@ -4637,6 +4718,7 @@ async fn decide_active_backend(
             .unwrap_or(1);
         return Ok(BackendDecision {
             backend_name: backend.name.clone(),
+            node_name: backend.node.clone(),
             status: ServingBackendStatus {
                 name: backend.name.clone(),
                 deployment: base,
@@ -4656,10 +4738,21 @@ async fn decide_active_backend(
             drive_replicas: false,
             delete_canary_job: false,
             awaiting_model_verification: false,
+            scheduled_canary_job: None,
+            deleted_stale_canary_job: None,
+            ingested_canary_verdict: false,
         });
     }
 
-    bringup_decision(&ctx, prev, &preflight, dep_ready, current_restarts).await
+    bringup_decision(
+        &ctx,
+        prev,
+        &preflight,
+        dep_ready,
+        current_restarts,
+        phase_transition,
+    )
+    .await
 }
 
 async fn apply_config_map_object(
@@ -4756,9 +4849,96 @@ async fn upsert_backend_deployment(
     Ok(())
 }
 
+fn resource_backend_name(meta: &ObjectMeta) -> Option<&str> {
+    let ann_key = annotation_backend_name_key();
+    if let Some(v) = meta
+        .annotations
+        .as_ref()
+        .and_then(|a| a.get(&ann_key))
+        .filter(|s| !s.is_empty())
+    {
+        return Some(v.as_str());
+    }
+    let lbl_key = label_backend_key();
+    meta.labels
+        .as_ref()
+        .and_then(|l| l.get(&lbl_key))
+        .filter(|s| !s.is_empty())
+        .map(String::as_str)
+}
+
+fn resource_is_owned_by_serving(
+    meta: &ObjectMeta,
+    serving: &FweServing,
+    expected_component: &str,
+    expected_backend: Option<&str>,
+) -> bool {
+    let serving_name = serving.name_any();
+    let serving_uid = serving.metadata.uid.as_deref().unwrap_or("");
+    let kind = FweServing::kind(&());
+    let api_version = FweServing::api_version(&());
+
+    let component_ok = meta
+        .labels
+        .as_ref()
+        .and_then(|l| l.get("app.kubernetes.io/component"))
+        .map(String::as_str)
+        == Some(expected_component);
+    if !component_ok {
+        return false;
+    }
+
+    if let Some(owners) = meta.owner_references.as_ref() {
+        let matching: Vec<&OwnerReference> = owners
+            .iter()
+            .filter(|o| o.kind == kind.as_ref() && o.api_version == api_version.as_ref())
+            .collect();
+        if !matching.is_empty() {
+            let owner_ok = matching.iter().any(|o| {
+                o.name == serving_name && (serving_uid.is_empty() || o.uid == serving_uid)
+            });
+            if !owner_ok {
+                return false;
+            }
+            return match expected_backend {
+                Some(b) => resource_backend_name(meta) == Some(b),
+                None => true,
+            };
+        }
+    }
+
+    if !serving_uid.is_empty() {
+        return false;
+    }
+
+    let managed_ok = meta
+        .labels
+        .as_ref()
+        .and_then(|l| l.get("app.kubernetes.io/managed-by"))
+        .map(String::as_str)
+        == Some(FIELD_MANAGER);
+    if !managed_ok {
+        return false;
+    }
+    let ann_serving_key = annotation_serving_name_key();
+    let serving_matches = meta
+        .annotations
+        .as_ref()
+        .and_then(|a| a.get(&ann_serving_key))
+        .is_some_and(|v| v == &serving_name);
+    if !serving_matches {
+        return false;
+    }
+    match expected_backend {
+        Some(b) => resource_backend_name(meta) == Some(b),
+        None => true,
+    }
+}
+
 async fn apply_rendered_resources(
     client: &Client,
     namespace: &str,
+    serving_name: &str,
     rendered: &RenderedBackendResources,
     desired_replicas: i32,
     drive_replicas: bool,
@@ -4767,17 +4947,7 @@ async fn apply_rendered_resources(
     if let Some(cm) = rendered.remote_config_map.as_ref() {
         apply_config_map_object(client, namespace, cm).await?;
     } else {
-        let backend_name = rendered
-            .service
-            .metadata
-            .annotations
-            .as_ref()
-            .and_then(|a| a.get(&annotation_backend_name_key()))
-            .map_or_else(|| rendered.service.name_any(), ToString::to_string);
-        let stale_remote = format!(
-            "{}-remote",
-            serving_backend_resource_name(rendered.service.name_any().as_str(), &backend_name)
-        );
+        let stale_remote = serving_remote_config_map_name(serving_name, &rendered.backend_name);
         let cms_api: Api<ConfigMap> = Api::namespaced(client.clone(), namespace);
         delete_config_map_if_exists(&cms_api, &stale_remote).await?;
     }
@@ -4827,17 +4997,14 @@ async fn cleanup_orphaned_resources(
         .iter()
         .map(|b| b.name.clone())
         .collect();
-    let backend_annotation = annotation_backend_name_key();
-    let orphaned = |annotations: Option<&BTreeMap<String, String>>| {
-        annotations
-            .and_then(|a| a.get(&backend_annotation))
-            .is_none_or(|b| !declared.contains(b))
-    };
+    let is_orphaned =
+        |meta: &ObjectMeta| resource_backend_name(meta).is_none_or(|b| !declared.contains(b));
 
     let params = ListParams::default().labels(&selector);
     let dep_api: Api<Deployment> = Api::namespaced(client.clone(), namespace);
     for dep in dep_api.list(&params).await?.items {
-        if orphaned(dep.metadata.annotations.as_ref())
+        if resource_is_owned_by_serving(&dep.metadata, serving, COMPONENT_SERVING_BACKEND, None)
+            && is_orphaned(&dep.metadata)
             && let Some(name) = dep.metadata.name.as_deref()
         {
             dep_api.delete(name, &DeleteParams::default()).await?;
@@ -4847,7 +5014,8 @@ async fn cleanup_orphaned_resources(
     let params = ListParams::default().labels(&selector);
     let svc_api: Api<Service> = Api::namespaced(client.clone(), namespace);
     for svc in svc_api.list(&params).await?.items {
-        if orphaned(svc.metadata.annotations.as_ref())
+        if resource_is_owned_by_serving(&svc.metadata, serving, COMPONENT_SERVING_BACKEND, None)
+            && is_orphaned(&svc.metadata)
             && let Some(name) = svc.metadata.name.as_deref()
         {
             svc_api.delete(name, &DeleteParams::default()).await?;
@@ -4857,15 +5025,12 @@ async fn cleanup_orphaned_resources(
     let params = ListParams::default().labels(&selector);
     let cms_api: Api<ConfigMap> = Api::namespaced(client.clone(), namespace);
     for cm in cms_api.list(&params).await?.items {
-        let is_remote = cm
-            .metadata
-            .labels
-            .as_ref()
-            .and_then(|l| l.get("app.kubernetes.io/component"))
-            .map(String::as_str)
-            == Some(COMPONENT_SERVING_REMOTE_CONFIG);
-        if is_remote
-            && orphaned(cm.metadata.annotations.as_ref())
+        if resource_is_owned_by_serving(
+            &cm.metadata,
+            serving,
+            COMPONENT_SERVING_REMOTE_CONFIG,
+            None,
+        ) && is_orphaned(&cm.metadata)
             && let Some(name) = cm.metadata.name.as_deref()
         {
             cms_api.delete(name, &DeleteParams::default()).await?;
@@ -4880,10 +5045,15 @@ async fn cleanup_orphaned_resources(
         .await?
         .items
     {
-        let delete = parked || orphaned(job.metadata.annotations.as_ref());
+        if !resource_is_owned_by_serving(&job.metadata, serving, COMPONENT_SERVING_CANARY, None) {
+            continue;
+        }
+        let delete = parked || is_orphaned(&job.metadata);
         if delete && let Some(name) = job.metadata.name.as_deref() {
             delete_job_if_exists(&jobs_api, name).await?;
-            outcome.canary_jobs_deleted.push(name.to_string());
+            if !outcome.canary_jobs_deleted.iter().any(|n| n == name) {
+                outcome.canary_jobs_deleted.push(name.to_string());
+            }
         }
     }
     Ok(())
@@ -4901,13 +5071,13 @@ fn compute_router_plan(
     decisions: &[BackendDecision],
     prev_status: &FweServingStatus,
     router_cm: Option<&ConfigMap>,
-) -> RouterPlan {
-    if serving.spec.router.is_none() {
-        return RouterPlan {
+) -> Result<RouterPlan, OperatorError> {
+    let Some(router_spec) = serving.spec.router.as_ref() else {
+        return Ok(RouterPlan {
             desired_yaml: None,
             managed_names: Vec::new(),
-        };
-    }
+        });
+    };
     let states: BTreeMap<String, BackendRolloutState> = decisions
         .iter()
         .map(|d| (d.backend_name.clone(), d.status.state))
@@ -4933,9 +5103,15 @@ fn compute_router_plan(
     let existing_raw = router_cm
         .and_then(|cm| cm.data.as_ref())
         .and_then(|d| d.get("backends.yaml"));
-    let existing_entries = existing_raw
-        .and_then(|raw| parse_router_backends_yaml(raw))
-        .unwrap_or_default();
+    let existing_entries = match existing_raw {
+        None => Vec::new(),
+        Some(raw) => parse_router_backends_yaml(raw).map_err(|err| {
+            OperatorError::Reconcile(format!(
+                "router ConfigMap `{}` has invalid `backends.yaml`: {err}",
+                router_spec.config_map
+            ))
+        })?,
+    };
     let managed_set: BTreeSet<&str> = serving
         .spec
         .backends
@@ -4947,33 +5123,35 @@ fn compute_router_plan(
         .any(|e| managed_set.contains(e.name.as_str()));
 
     if !active_nonempty && !any_prev_in_router && !cm_has_our_backends {
-        return RouterPlan {
+        return Ok(RouterPlan {
             desired_yaml: None,
             managed_names,
-        };
+        });
     }
 
     let desired = compute_router_backends(serving, &states, &existing_entries);
     if desired.is_empty() && router_cm.is_none() {
-        return RouterPlan {
+        return Ok(RouterPlan {
             desired_yaml: None,
             managed_names,
-        };
+        });
     }
-    let mut desired_yaml = serde_saphyr::to_string(&desired).unwrap_or_else(|_| "[]\n".to_string());
+    let doc = RouterBackendsDoc { backends: desired };
+    let mut desired_yaml = serde_saphyr::to_string(&doc)
+        .map_err(|err| OperatorError::Reconcile(format!("serialize `backends.yaml`: {err}")))?;
     if !desired_yaml.ends_with('\n') {
         desired_yaml.push('\n');
     }
     if existing_raw.is_some_and(|raw| raw == desired_yaml.as_str()) {
-        return RouterPlan {
+        return Ok(RouterPlan {
             desired_yaml: None,
             managed_names,
-        };
+        });
     }
-    RouterPlan {
+    Ok(RouterPlan {
         desired_yaml: Some(desired_yaml),
         managed_names,
-    }
+    })
 }
 
 async fn apply_router_config_map(
@@ -5060,7 +5238,7 @@ fn not_ready_reason(serving: &FweServing, decisions: &[BackendDecision]) -> (Str
             "AwaitingModelVerification".to_string(),
             format!(
                 "Backend `{}` waits for its FweModel verification on node `{}` before its Deployment may start",
-                d.backend_name, ""
+                d.backend_name, d.node_name
             ),
         );
     }
@@ -5256,6 +5434,21 @@ pub async fn reconcile_fweserving(
     }
 
     let mut outcome = ServingReconcileOutcome::default();
+    for decision in &decisions {
+        if let Some(ref deleted_job) = decision.deleted_stale_canary_job
+            && !outcome.canary_jobs_deleted.contains(deleted_job)
+        {
+            outcome.canary_jobs_deleted.push(deleted_job.clone());
+        }
+        if let Some(ref scheduled_job) = decision.scheduled_canary_job {
+            outcome.canary_jobs_scheduled.push(scheduled_job.clone());
+        }
+        if decision.ingested_canary_verdict {
+            outcome
+                .canary_verdicts_ingested
+                .push(decision.backend_name.clone());
+        }
+    }
     cleanup_orphaned_resources(client, &namespace, serving, parked, &mut outcome).await?;
 
     let router_cm = match serving.spec.router.as_ref() {
@@ -5265,7 +5458,7 @@ pub async fn reconcile_fweserving(
         }
         None => None,
     };
-    let router_plan = compute_router_plan(serving, &decisions, &prev_status, router_cm.as_ref());
+    let router_plan = compute_router_plan(serving, &decisions, &prev_status, router_cm.as_ref())?;
     let router_write = router_plan.desired_yaml.clone();
     outcome.router_managed_backends = router_plan.managed_names;
 
@@ -5284,18 +5477,50 @@ pub async fn reconcile_fweserving(
             apply_rendered_resources(
                 client,
                 &namespace,
+                &serving_name,
                 rendered,
                 decision.desired_replicas,
                 decision.drive_replicas,
                 &mut outcome,
             )
             .await?;
+        } else if decision.drive_replicas {
+            let dep_api: Api<Deployment> = Api::namespaced(client.clone(), &namespace);
+            if let Some(current) = dep_api.get_opt(&decision.status.deployment).await?
+                && resource_is_owned_by_serving(
+                    &current.metadata,
+                    serving,
+                    COMPONENT_SERVING_BACKEND,
+                    Some(&decision.backend_name),
+                )
+                && current.spec.as_ref().and_then(|s| s.replicas) != Some(decision.desired_replicas)
+            {
+                patch_deployment_replicas(
+                    &dep_api,
+                    &decision.status.deployment,
+                    decision.desired_replicas,
+                )
+                .await?;
+                outcome
+                    .deployments_replica_patched
+                    .push(decision.status.deployment.clone());
+            }
         }
         if decision.delete_canary_job {
             let jobs_api: Api<Job> = Api::namespaced(client.clone(), &namespace);
             let job_name = serving_canary_job_name(&serving_name, &decision.backend_name);
-            delete_job_if_exists(&jobs_api, &job_name).await?;
-            outcome.canary_jobs_deleted.push(job_name);
+            if !outcome.canary_jobs_deleted.contains(&job_name)
+                && let Some(existing_job) = jobs_api.get_opt(&job_name).await?
+                && resource_is_owned_by_serving(
+                    &existing_job.metadata,
+                    serving,
+                    COMPONENT_SERVING_CANARY,
+                    Some(&decision.backend_name),
+                )
+            {
+                delete_job_if_exists(&jobs_api, &job_name).await?;
+                outcome.canary_jobs_deleted.push(job_name);
+            }
         }
     }
 
@@ -5334,9 +5559,9 @@ mod tests {
 
     use fwe_operator_api::{
         API_GROUP, API_VERSION, BackendRolloutState, CanaryResult, ConditionStatus, FweModel,
-        FweModelSpec, FweModelStatus, FweServing, ModelFamily, ModelFileSpec,
-        ModelNodeRootSpec, ModelNodeVerificationStatus, ServingCanarySpec,
-        ServingClientsSpec, ServingPhase, ServingRouterSpec, ServingSlotsSpec,
+        FweModelSpec, FweModelStatus, FweServing, ModelFamily, ModelFileSpec, ModelNodeRootSpec,
+        ModelNodeVerificationStatus, ServingCanarySpec, ServingClientsSpec, ServingPhase,
+        ServingRouterSpec, ServingSlotsSpec,
     };
     use jiff::SignedDuration;
     use k8s_openapi::api::apps::v1::DeploymentStatus;
@@ -7581,6 +7806,225 @@ dta:
             .get_stored(&deployments_col(), &dep_name)
             .ok_or("deployment missing")?;
         assert_eq!(dep.spec.as_ref().and_then(|s| s.replicas), Some(1));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn multi_backend_router_ordering_model_verify_gate_orphan_cleanup_and_breakglass_park()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let t0: jiff::Timestamp = "2026-12-19T12:00:00Z".parse()?;
+        let server = MockApiserver::new();
+
+        // 1. Awaiting FweModel verification holds Deployment at 0 replicas and names the target node.
+        let mut unverified_model = sample_model(Vec::new());
+        unverified_model.status = Some(FweModelStatus {
+            nodes: vec![ModelNodeVerificationStatus {
+                node: "node-a".to_string(),
+                verified: false,
+                ..ModelNodeVerificationStatus::default()
+            }],
+            ..FweModelStatus::default()
+        });
+        let serving = sample_serving(ServingPhase::Canary, true, 1, Some(sample_clients()));
+        seed_common(&server, &serving, &unverified_model);
+        let out_wait = reconcile_at(&server, &serving, t0, 0).await?;
+        let dep_a = serving_backend_resource_name(SERVING_NAME, BACKEND_NAME);
+        assert_eq!(out_wait.deployments_created, vec![dep_a.clone()]);
+        let srv = stored_serving(&server)?;
+        let b = backend_status(&srv)?;
+        assert_eq!(b.state, BackendRolloutState::Loading);
+        assert_eq!(b.last_applied_phase, None);
+        let ready_cond = condition(&srv, CONDITION_READY)?;
+        assert_eq!(ready_cond.reason, "AwaitingModelVerification");
+        assert!(
+            ready_cond.message.contains("on node `node-a`"),
+            "condition message must name node-a: {}",
+            ready_cond.message
+        );
+        let dep: k8s_openapi::api::apps::v1::Deployment = server
+            .get_stored(&deployments_col(), &dep_a)
+            .ok_or("deployment missing")?;
+        assert_eq!(dep.spec.as_ref().and_then(|s| s.replicas), Some(0));
+
+        // Once FweModel verifies on node-a, reconcile drives replicas 0 -> 1 and records last_applied_phase.
+        let mut verified_model = sample_model(Vec::new());
+        verified_model.spec.roots.push(ModelNodeRootSpec {
+            node: "node-b".to_string(),
+            host_path: "/var/lib/fwe/models/q4".to_string(),
+            store_host_path: None,
+            snapshot_host_path: None,
+        });
+        if let Some(st) = verified_model.status.as_mut() {
+            st.nodes.push(ModelNodeVerificationStatus {
+                node: "node-b".to_string(),
+                verified: true,
+                ..ModelNodeVerificationStatus::default()
+            });
+        }
+        server.seed(&fwemodels_col(), &verified_model)?;
+        // Seed a stale `<base>-remote` ConfigMap for backend-a (which has `remote_tier: None`) and
+        // confirm reconcile removes the exact `<base>-remote` ConfigMap name.
+        let stale_remote_name = serving_remote_config_map_name(SERVING_NAME, BACKEND_NAME);
+        server.seed(
+            &cms_col(),
+            &k8s_openapi::api::core::v1::ConfigMap {
+                metadata: k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta {
+                    name: Some(stale_remote_name.clone()),
+                    namespace: Some(SERVING_NS.to_string()),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        )?;
+        let out_scale = reconcile_at(&server, &srv, t0, 30).await?;
+        assert!(
+            server
+                .get_stored::<k8s_openapi::api::core::v1::ConfigMap>(&cms_col(), &stale_remote_name)
+                .is_none(),
+            "stale `{stale_remote_name}` ConfigMap must be deleted when remote_tier is None"
+        );
+        assert_eq!(out_scale.deployments_replica_patched, vec![dep_a.clone()]);
+        let srv = stored_serving(&server)?;
+        assert_eq!(
+            backend_status(&srv)?.last_applied_phase,
+            Some(ServingPhase::Canary)
+        );
+        let dep: k8s_openapi::api::apps::v1::Deployment = server
+            .get_stored(&deployments_col(), &dep_a)
+            .ok_or("deployment missing")?;
+        assert_eq!(dep.spec.as_ref().and_then(|s| s.replicas), Some(1));
+
+        // 2. Two-backend + external router ordering:
+        //    backendOrder = [backend-a, backend-b]; backend-b is already Serving and router-cm holds
+        //    an external `external-fork` entry. When backend-a enters Soaking, order is
+        //    [backend-b, external-fork, backend-a] (Soaking appended last); after soakHours elapse,
+        //    order becomes [backend-a, backend-b, external-fork].
+        let mut backend_b = sample_backend(0);
+        backend_b.name = "backend-b".to_string();
+        backend_b.node = "node-b".to_string();
+        let mut two_srv = srv.clone();
+        two_srv.spec.router = Some(ServingRouterSpec {
+            config_map: "router-cm".to_string(),
+            backend_order: vec!["backend-a".to_string(), "backend-b".to_string()],
+        });
+        two_srv.spec.backends.push(backend_b);
+        server.seed(&fweservings_col(), &two_srv)?;
+        server.seed(
+            &cms_col(),
+            &k8s_openapi::api::core::v1::ConfigMap {
+                metadata: k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta {
+                    name: Some("router-cm".to_string()),
+                    namespace: Some(SERVING_NS.to_string()),
+                    ..Default::default()
+                },
+                data: Some(BTreeMap::from([(
+                    "backends.yaml".to_string(),
+                    "backends:\n- name: external-fork\n  url: http://external-fork.inference.svc:8080\n  reserve_slots: 1\n  signals: \"\"\n  capacity:\n    fallback_slots: 4\n    fallback_slot_ctx: 32768\n"
+                        .to_string(),
+                )])),
+                ..Default::default()
+            },
+        )?;
+
+        reconcile_at(&server, &two_srv, t0, 60).await?;
+        mark_deployment_ready(&server)?;
+        let dep_b = serving_backend_resource_name(SERVING_NAME, "backend-b");
+        let mut dep_b_obj: k8s_openapi::api::apps::v1::Deployment = server
+            .get_stored(&deployments_col(), &dep_b)
+            .ok_or("dep_b missing")?;
+        dep_b_obj.status = Some(DeploymentStatus {
+            observed_generation: dep_b_obj.metadata.generation,
+            ready_replicas: Some(1),
+            updated_replicas: Some(1),
+            replicas: Some(1),
+            ..Default::default()
+        });
+        server.seed(&deployments_col(), &dep_b_obj)?;
+
+        let two_srv = stored_serving(&server)?;
+        let out_sched = reconcile_at(&server, &two_srv, t0, 90).await?;
+        assert_eq!(out_sched.canary_jobs_scheduled.len(), 2);
+
+        let job_a = serving_canary_job_name(SERVING_NAME, "backend-a");
+        let job_b = serving_canary_job_name(SERVING_NAME, "backend-b");
+        server.complete_job_with_log(SERVING_NS, &job_a, &pass_report())?;
+        server.complete_job_with_log(SERVING_NS, &job_b, &pass_report())?;
+        let two_srv = stored_serving(&server)?;
+        let out_ingest = reconcile_at(&server, &two_srv, t0, 120).await?;
+        assert_eq!(
+            out_ingest.canary_verdicts_ingested,
+            vec!["backend-a".to_string(), "backend-b".to_string()]
+        );
+        assert!(out_ingest.router_updated);
+
+        let router_cm: k8s_openapi::api::core::v1::ConfigMap = server
+            .get_stored(&cms_col(), "router-cm")
+            .ok_or("router-cm missing")?;
+        let yaml_soak = router_cm
+            .data
+            .as_ref()
+            .and_then(|d| d.get("backends.yaml"))
+            .ok_or("backends.yaml")?;
+        assert!(
+            yaml_soak.starts_with("backends:\n"),
+            "backends.yaml must carry top-level `backends:` key: {yaml_soak}"
+        );
+        let parsed_soak = super::parse_router_backends_yaml(yaml_soak)?;
+        let names_soak: Vec<&str> = parsed_soak.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names_soak, vec!["backend-b", "external-fork", "backend-a"]);
+
+        // Advance past backend-a's 1h soak -> promoted to Serving and moved to front of backendOrder.
+        let two_srv = stored_serving(&server)?;
+        reconcile_at(&server, &two_srv, t0, 3_720).await?;
+        let router_cm: k8s_openapi::api::core::v1::ConfigMap = server
+            .get_stored(&cms_col(), "router-cm")
+            .ok_or("router-cm missing")?;
+        let yaml_serving = router_cm
+            .data
+            .as_ref()
+            .and_then(|d| d.get("backends.yaml"))
+            .ok_or("backends.yaml")?;
+        let parsed_serving = super::parse_router_backends_yaml(yaml_serving)?;
+        let names_serving: Vec<&str> = parsed_serving.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(
+            names_serving,
+            vec!["backend-a", "backend-b", "external-fork"]
+        );
+
+        // 3. Removing backend-b from spec cleans up its owned Deployment, Service, and Job,
+        //    and break-glass Parking scales backend-a's existing Deployment to 0 even when FweModel is missing.
+        let mut single_srv = stored_serving(&server)?;
+        single_srv.spec.backends.retain(|b| b.name == "backend-a");
+        if let Some(r) = single_srv.spec.router.as_mut() {
+            r.backend_order = vec!["backend-a".to_string()];
+        }
+        server.seed(&fweservings_col(), &single_srv)?;
+        reconcile_at(&server, &single_srv, t0, 3_780).await?;
+        assert!(
+            server
+                .get_stored::<k8s_openapi::api::apps::v1::Deployment>(&deployments_col(), &dep_b)
+                .is_none(),
+            "orphaned backend-b Deployment must be deleted"
+        );
+
+        let models_api: kube::Api<FweModel> = kube::Api::namespaced(server.client(), SERVING_NS);
+        models_api
+            .delete(MODEL_NAME, &kube::api::DeleteParams::default())
+            .await?;
+        let mut breakglass_park = stored_serving(&server)?;
+        breakglass_park.spec.phase = ServingPhase::Parked;
+        server.seed(&fweservings_col(), &breakglass_park)?;
+        let out_park = reconcile_at(&server, &breakglass_park, t0, 3_840).await?;
+        assert_eq!(out_park.deployments_replica_patched, vec![dep_a.clone()]);
+        assert_eq!(out_park.canary_jobs_deleted, vec![job_a]);
+        let dep_after: k8s_openapi::api::apps::v1::Deployment = server
+            .get_stored(&deployments_col(), &dep_a)
+            .ok_or("dep_a missing")?;
+        assert_eq!(
+            dep_after.spec.as_ref().and_then(|s| s.replicas),
+            Some(0),
+            "break-glass Parked must scale existing Deployment to 0 even when FweModel was deleted"
+        );
         Ok(())
     }
 }
