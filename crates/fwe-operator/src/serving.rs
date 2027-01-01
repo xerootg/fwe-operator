@@ -12,7 +12,7 @@ use fwe_operator_api::{
     ConditionStatus, FweExpertPlacement, FweModel, FweNode, FweServing, FweServingSpec,
     FweServingStatus, GpuVendor, ModelNodeRootSpec, ServingBackendSpec, ServingBackendStatus,
     ServingCanaryStatus, ServingPhase, ServingRemoteBoxEndpointSpec, ServingRemoteTierSpec,
-    ServingTolerationSpec, all_crds,
+    ServingRouterSpec, ServingTolerationSpec, all_crds,
 };
 use fwe_place::MIB;
 use jiff::Timestamp;
@@ -86,6 +86,14 @@ pub fn annotation_backend_name_key() -> String {
 #[must_use]
 pub fn annotation_remote_config_sha256_key() -> String {
     format!("{API_GROUP}/remote-config-sha256")
+}
+
+/// Pod-template annotation key recording the SHA-256 of the router `backends.yaml`
+/// payload so `llm-router` `Deployment` pods roll whenever the rendered membership
+/// changes (and only then: an empty `backends: []` never rolls the router).
+#[must_use]
+pub fn annotation_router_backends_checksum_key() -> String {
+    format!("{API_GROUP}/router-backends-sha256")
 }
 
 /// Errors produced when validating or rendering an [`FweServing`] resource.
@@ -745,6 +753,13 @@ pub fn validate_fweserving_spec(spec: &FweServingSpec) -> Result<(), ServingRend
                 "`spec.router.configMap` must be a valid DNS-1123 ConfigMap name".to_string(),
             ));
         }
+        if let Some(dep) = router.deployment.as_deref()
+            && (dep.is_empty() || dep != dep.trim() || !is_dns1123_subdomain(dep))
+        {
+            return Err(ServingRenderError::InvalidSpec(
+                "`spec.router.deployment` must be a valid DNS-1123 Deployment name".to_string(),
+            ));
+        }
         let mut seen_order = BTreeSet::new();
         for entry in &router.backend_order {
             let t = entry.trim();
@@ -1070,6 +1085,42 @@ pub fn validate_fweserving_spec(spec: &FweServingSpec) -> Result<(), ServingRend
                         ep.name
                     )));
                 }
+            }
+        }
+
+        // `backend.router` tunes only `llm-router` scoring and health hysteresis; every
+        // constraint below mirrors `llm-router`'s own config validation so a spec that
+        // passes here can never CrashLoop the router on load.
+        if let Some(r) = backend.router.as_ref() {
+            for (field, seed) in [
+                ("router.seedPrefillTokPerS", r.seed_prefill_tok_per_s),
+                ("router.seedDecodeTokPerS", r.seed_decode_tok_per_s),
+            ] {
+                if let Some(v) = seed
+                    && (!v.is_finite() || v <= 0.0)
+                {
+                    return Err(ServingRenderError::InvalidSpec(format!(
+                        "backend `{b_name}` `{field}` ({v}) must be finite and > 0 when specified"
+                    )));
+                }
+            }
+            if let Some(n) = r.max_busy_slots
+                && (n == 0 || n > backend.slots.count)
+            {
+                return Err(ServingRenderError::InvalidSpec(format!(
+                    "backend `{b_name}` `router.maxBusySlots` ({n}) must be between 1 and `slots.count` ({})",
+                    backend.slots.count
+                )));
+            }
+            if r.health_rise.is_some_and(|n| n == 0) {
+                return Err(ServingRenderError::InvalidSpec(format!(
+                    "backend `{b_name}` `router.healthRise` must be >= 1 when specified"
+                )));
+            }
+            if r.health_fall.is_some_and(|n| n == 0) {
+                return Err(ServingRenderError::InvalidSpec(format!(
+                    "backend `{b_name}` `router.healthFall` must be >= 1 when specified"
+                )));
             }
         }
 
@@ -2959,6 +3010,11 @@ pub const CONDITION_FAILED: &str = "Failed";
 /// `kubectl scale` during maintenance windows survives reconciles that only drift templates.
 const FIELD_MANAGER_SCALE: &str = "fwe-operator-scale";
 
+/// Server-Side Apply field manager that owns only the router `Deployment` pod-template
+/// checksum annotation, leaving every other field of the externally managed `llm-router`
+/// `Deployment` (replicas, container args, foreign annotations) untouched.
+const FIELD_MANAGER_ROUTER: &str = "fwe-operator-router";
+
 const COMPONENT_SERVING_CANARY: &str = "serving-canary";
 const MAX_CANARY_POD_LOG_BYTES: usize = 1_048_576;
 const FAILURE_ORDER_MISMATCH: &str = "OrderMismatch";
@@ -3015,6 +3071,11 @@ pub fn gold_config_map_digest(gold_cm: &ConfigMap) -> String {
 /// backend: its serving/identity, image, compute, threads, slots, bank, `mmproj`, alias,
 /// remote tier, `spec.clients` auth wiring, `canary.orderId`, `canary.golds` name, the
 /// `FweModel` primary shard and store digests, and the gold `ConfigMap` content digest.
+///
+/// `spec.backends[].router` is deliberately excluded: it tunes only `llm-router`
+/// scoring/hysteresis, never `fwe-engine` inference exactness, so editing it updates
+/// the router `backends.yaml` and rolls the router `Deployment` checksum without
+/// re-canarying the backend.
 ///
 /// A recorded canary verdict is only reused while this digest matches the current inputs.
 #[must_use]
@@ -3572,14 +3633,48 @@ struct RawRouterBackendsDoc {
 }
 
 /// One `llm-router` backend entry rendered by `fwe-operator` into `backends.yaml`.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+///
+/// Carries `f64` scoring fields (`seed_prefill_tok_per_s` / `seed_decode_tok_per_s`), so
+/// it derives `PartialEq` without `Eq`. Every optional field stays `None` when the
+/// backend declares no `spec.backends[].router`, keeping existing output byte-identical.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 struct RouterBackend {
     name: String,
     url: String,
     #[serde(rename = "reserve_slots")]
     reserve_slots: u32,
     signals: String,
+    #[serde(
+        rename = "max_busy_slots",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    max_busy_slots: Option<u32>,
+    #[serde(
+        rename = "seed_prefill_tok_per_s",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    seed_prefill_tok_per_s: Option<f64>,
+    #[serde(
+        rename = "seed_decode_tok_per_s",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    seed_decode_tok_per_s: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    health: Option<RouterBackendHealth>,
     capacity: RouterBackendCapacity,
+}
+
+/// `llm-router` health-check hysteresis thresholds for one backend entry; the whole
+/// mapping is omitted when neither threshold is configured.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+struct RouterBackendHealth {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    rise: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    fall: Option<u32>,
 }
 
 /// Router capacity fallback fields derived from the backend slot configuration.
@@ -3606,11 +3701,22 @@ fn build_router_backend(
             .min()
             .unwrap_or_default()
     });
+    let router_cfg = backend.router.as_ref();
+    let health = router_cfg.and_then(|r| {
+        (r.health_rise.is_some() || r.health_fall.is_some()).then_some(RouterBackendHealth {
+            rise: r.health_rise,
+            fall: r.health_fall,
+        })
+    });
     RouterBackend {
         name: backend.name.clone(),
         url: format!("http://{base_name}.{namespace}.svc:{HTTP_PORT}"),
         reserve_slots: backend.slots.reserve,
         signals: "fwe".to_string(),
+        max_busy_slots: router_cfg.and_then(|r| r.max_busy_slots),
+        seed_prefill_tok_per_s: router_cfg.and_then(|r| r.seed_prefill_tok_per_s),
+        seed_decode_tok_per_s: router_cfg.and_then(|r| r.seed_decode_tok_per_s),
+        health,
         capacity: RouterBackendCapacity {
             fallback_slots: backend.slots.count,
             fallback_slot_ctx,
@@ -3729,6 +3835,13 @@ pub struct ServingReconcileOutcome {
     pub router_updated: bool,
     /// Backend names of this `FweServing` present in the desired router membership.
     pub router_managed_backends: Vec<String>,
+    /// Whether the router `Deployment` pod-template checksum annotation was patched during
+    /// this reconcile call, triggering a rolling restart of `llm-router`.
+    pub router_deployment_rolled: bool,
+    /// SHA-256 of the effective `backends.yaml` payload when a non-empty membership was
+    /// active this reconcile; `None` when the zero-write invariant or the empty-membership
+    /// guard suppressed the router `Deployment` checksum evaluation.
+    pub router_backends_sha256: Option<String>,
 }
 
 /// Fetched external resources and rendered manifests for one backend preflight.
@@ -5272,10 +5385,21 @@ async fn cleanup_orphaned_resources(
     Ok(())
 }
 
-/// Desired `backends.yaml` payload for the router `ConfigMap`, or `None` when the
-/// zero-write invariant or byte-identical skip applies.
+/// Desired `backends.yaml` payload for the router `ConfigMap` plus the effective
+/// membership state needed to roll the router `Deployment` checksum.
 struct RouterPlan {
+    /// Payload to write, or `None` when the zero-write invariant or byte-identical
+    /// skip applies.
     desired_yaml: Option<String>,
+    /// Effective `backends.yaml` whenever the membership is active and non-empty
+    /// (`desired_count > 0`), even when `desired_yaml` is `None` because the
+    /// `ConfigMap` is already byte-identical. A previously missed router `Deployment`
+    /// checksum patch therefore self-heals on the next reconcile. Always `None` when
+    /// `desired_count == 0`: `llm-router` refuses `backends: []` at startup, so an
+    /// emptied membership must never roll the router `Deployment`.
+    effective_yaml: Option<String>,
+    /// Number of desired backend entries (`backends` list length).
+    desired_count: usize,
     managed_names: Vec<String>,
 }
 
@@ -5288,6 +5412,8 @@ fn compute_router_plan(
     let Some(router_spec) = serving.spec.router.as_ref() else {
         return Ok(RouterPlan {
             desired_yaml: None,
+            effective_yaml: None,
+            desired_count: 0,
             managed_names: Vec::new(),
         });
     };
@@ -5341,6 +5467,8 @@ fn compute_router_plan(
     if !active_nonempty && !any_prev_in_router && !cm_has_our_backends {
         return Ok(RouterPlan {
             desired_yaml: None,
+            effective_yaml: None,
+            desired_count: 0,
             managed_names,
         });
     }
@@ -5352,9 +5480,12 @@ fn compute_router_plan(
                 router_spec.config_map
             ))
         })?;
+    let desired_count = desired.len();
     if desired.is_empty() && router_cm.is_none() {
         return Ok(RouterPlan {
             desired_yaml: None,
+            effective_yaml: None,
+            desired_count,
             managed_names,
         });
     }
@@ -5364,14 +5495,13 @@ fn compute_router_plan(
     if !desired_yaml.ends_with('\n') {
         desired_yaml.push('\n');
     }
-    if existing_raw.is_some_and(|raw| raw == desired_yaml.as_str()) {
-        return Ok(RouterPlan {
-            desired_yaml: None,
-            managed_names,
-        });
-    }
+    let needs_write = !existing_raw.is_some_and(|raw| raw == desired_yaml.as_str());
+    let desired_yaml_opt = needs_write.then(|| desired_yaml.clone());
+    let effective_yaml = (desired_count > 0).then_some(desired_yaml);
     Ok(RouterPlan {
-        desired_yaml: Some(desired_yaml),
+        desired_yaml: desired_yaml_opt,
+        effective_yaml,
+        desired_count,
         managed_names,
     })
 }
@@ -5395,6 +5525,81 @@ async fn apply_router_config_map(
         ..Default::default()
     };
     apply_config_map_object(client, namespace, &cm).await
+}
+
+/// Rolls the router `Deployment` pod-template checksum annotation to the SHA-256 of the
+/// effective `backends.yaml` payload so `llm-router` pods restart whenever the rendered
+/// membership changes.
+///
+/// When `effective_yaml` is `None` — the serving declares no router, the zero-write
+/// inactive invariant applied, or the desired membership is empty (`backends: []`,
+/// which `llm-router` refuses at startup and would CrashLoop on) — nothing is patched
+/// and no checksum is recorded. When `spec.router.deployment` is `None` the checksum
+/// targets a `Deployment` named after `router.configMap` if one exists, but never
+/// creates one. The patch is scoped to a single annotation under
+/// [`FIELD_MANAGER_ROUTER`] so `spec.replicas`, container args, and foreign annotations
+/// of the externally managed `llm-router` `Deployment` are never touched, and a
+/// checksum that already matches performs zero writes.
+async fn sync_router_deployment_checksum(
+    client: &Client,
+    namespace: &str,
+    serving: &FweServing,
+    router: &ServingRouterSpec,
+    effective_yaml: Option<&str>,
+    outcome: &mut ServingReconcileOutcome,
+) -> Result<(), OperatorError> {
+    let Some(yaml) = effective_yaml else {
+        return Ok(());
+    };
+    let checksum = sha256_hex(yaml.as_bytes());
+    outcome.router_backends_sha256 = Some(checksum.clone());
+    let dep_name = router.deployment.as_deref().unwrap_or(&router.config_map);
+    let dep_api: Api<Deployment> = Api::namespaced(client.clone(), namespace);
+    let Some(existing) = dep_api.get_opt(dep_name).await? else {
+        if router.deployment.is_some() {
+            return Err(OperatorError::Reconcile(format!(
+                "router Deployment `{dep_name}` was not found in namespace `{namespace}`; create it or unset `spec.router.deployment`"
+            )));
+        }
+        return Ok(());
+    };
+    if resource_is_owned_by_serving(&existing.metadata, serving, COMPONENT_SERVING_BACKEND, None) {
+        return Err(OperatorError::Reconcile(format!(
+            "router Deployment `{dep_name}` in namespace `{namespace}` is a backend Deployment owned by FweServing `{}`; `spec.router.deployment` must name the `llm-router` Deployment instead",
+            serving.name_any()
+        )));
+    }
+    let ann_key = annotation_router_backends_checksum_key();
+    let current_checksum = existing
+        .spec
+        .as_ref()
+        .and_then(|s| s.template.metadata.as_ref())
+        .and_then(|m| m.annotations.as_ref())
+        .and_then(|a| a.get(&ann_key));
+    if current_checksum == Some(&checksum) {
+        return Ok(());
+    }
+    let body = serde_json::json!({
+        "apiVersion": "apps/v1",
+        "kind": "Deployment",
+        "metadata": { "name": dep_name },
+        "spec": {
+            "template": {
+                "metadata": {
+                    "annotations": { (ann_key): checksum },
+                },
+            },
+        },
+    });
+    dep_api
+        .patch(
+            dep_name,
+            &PatchParams::apply(FIELD_MANAGER_ROUTER).force(),
+            &Patch::Apply(&body),
+        )
+        .await?;
+    outcome.router_deployment_rolled = true;
+    Ok(())
 }
 
 fn preserve_condition_time(
@@ -5678,19 +5883,25 @@ pub async fn reconcile_fweserving(
         }
         None => None,
     };
-    let (router_write, router_parse_err) =
+    let (router_write, router_effective_yaml, router_desired_count, router_parse_err) =
         match compute_router_plan(serving, &decisions, &prev_status, router_cm.as_ref()) {
             Ok(plan) => {
                 outcome.router_managed_backends = plan.managed_names;
-                (plan.desired_yaml, None)
+                (
+                    plan.desired_yaml,
+                    plan.effective_yaml,
+                    plan.desired_count,
+                    None,
+                )
             }
-            Err(err) if parked => (None, Some(err)),
+            Err(err) if parked => (None, None, 0, Some(err)),
             Err(err) => return Err(err),
         };
 
     // Any transition that removes a previously routed backend from the router (`Parked`,
     // soak failure, spec removal, or spec change back into bring-up) updates
-    // `router.configMap` BEFORE deleting or scaling Deployments so traffic drains first.
+    // `router.configMap` AND rolls the router `Deployment` checksum BEFORE deleting or
+    // scaling Deployments so traffic drains first.
     let removing_from_router = parked
         || prev_status.backends.iter().any(|p| {
             p.in_router
@@ -5698,12 +5909,24 @@ pub async fn reconcile_fweserving(
                     .iter()
                     .any(|d| d.backend_name == p.name && d.status.in_router)
         });
-    if removing_from_router
-        && let Some(yaml) = &router_write
-        && let Some(router) = serving.spec.router.as_ref()
-    {
-        apply_router_config_map(client, &namespace, &router.config_map, yaml).await?;
-        outcome.router_updated = true;
+    if removing_from_router && let Some(router) = serving.spec.router.as_ref() {
+        if let Some(yaml) = &router_write {
+            apply_router_config_map(client, &namespace, &router.config_map, yaml).await?;
+            outcome.router_updated = true;
+        }
+        // An emptied membership renders `backends: []`, which `llm-router` refuses at
+        // startup; skip the checksum evaluation (and its apiserver GET) entirely then.
+        if router_desired_count > 0 {
+            sync_router_deployment_checksum(
+                client,
+                &namespace,
+                serving,
+                router,
+                router_effective_yaml.as_deref(),
+                &mut outcome,
+            )
+            .await?;
+        }
     }
 
     cleanup_orphaned_resources(client, &namespace, serving, parked, &mut outcome).await?;
@@ -5760,12 +5983,27 @@ pub async fn reconcile_fweserving(
         }
     }
 
-    if !removing_from_router
-        && let Some(yaml) = &router_write
-        && let Some(router) = serving.spec.router.as_ref()
-    {
-        apply_router_config_map(client, &namespace, &router.config_map, yaml).await?;
-        outcome.router_updated = true;
+    if !removing_from_router && let Some(router) = serving.spec.router.as_ref() {
+        // Backend Deployments/Services are up to date: publish the router membership
+        // (when it changed) and roll the router `Deployment` checksum (when the
+        // effective payload changed or a previously missed patch needs self-healing).
+        if let Some(yaml) = &router_write {
+            apply_router_config_map(client, &namespace, &router.config_map, yaml).await?;
+            outcome.router_updated = true;
+        }
+        // An emptied membership renders `backends: []`, which `llm-router` refuses at
+        // startup; skip the checksum evaluation (and its apiserver GET) entirely then.
+        if router_desired_count > 0 {
+            sync_router_deployment_checksum(
+                client,
+                &namespace,
+                serving,
+                router,
+                router_effective_yaml.as_deref(),
+                &mut outcome,
+            )
+            .await?;
+        }
     }
 
     let serving_api: Api<FweServing> = Api::namespaced(client.clone(), &namespace);
@@ -5821,6 +6059,7 @@ mod tests {
     use k8s_openapi::api::core::v1::{ContainerStatus, PodStatus};
 
     use crate::mock_k8s::MockApiserver;
+    use crate::placement::sha256_hex;
 
     use super::{
         CONDITION_FAILED, CONDITION_READY, CanaryEvaluation, ServingReconcileConfig,
@@ -6820,6 +7059,7 @@ dta:
             prompt_cache_disk: None,
             expert_placement: None,
             remote_tier: None,
+            router: None,
             resources: fwe_operator_api::ServingResourcesSpec {
                 cpu: "8".to_string(),
                 memory: "32Gi".to_string(),
@@ -6850,6 +7090,7 @@ dta:
                 auto_promote,
                 router: Some(ServingRouterSpec {
                     config_map: "router-cm".to_string(),
+                    deployment: None,
                     backend_order: vec![BACKEND_NAME.to_string()],
                 }),
                 clients,
@@ -6945,7 +7186,14 @@ dta:
     }
 
     fn mark_deployment_ready(server: &MockApiserver) -> Result<(), Box<dyn std::error::Error>> {
-        let dep_name = serving_backend_resource_name(SERVING_NAME, BACKEND_NAME);
+        mark_named_backend_ready(server, BACKEND_NAME)
+    }
+
+    fn mark_named_backend_ready(
+        server: &MockApiserver,
+        backend_name: &str,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let dep_name = serving_backend_resource_name(SERVING_NAME, backend_name);
         let mut dep: k8s_openapi::api::apps::v1::Deployment = server
             .get_stored(&deployments_col(), &dep_name)
             .ok_or_else(|| "deployment missing".to_string())?;
@@ -6959,10 +7207,10 @@ dta:
         });
         server.seed(&deployments_col(), &dep)?;
         // Seed one running pod with zero restarts so soak restart accounting starts at 0.
-        let base = serving_backend_resource_name(SERVING_NAME, BACKEND_NAME);
+        let base = serving_backend_resource_name(SERVING_NAME, backend_name);
         let mut labels = BTreeMap::new();
         labels.insert("app.kubernetes.io/name".to_string(), base.clone());
-        labels.insert(format!("{API_GROUP}/backend"), BACKEND_NAME.to_string());
+        labels.insert(format!("{API_GROUP}/backend"), backend_name.to_string());
         labels.insert(format!("{API_GROUP}/serving"), SERVING_NAME.to_string());
         let pod = k8s_openapi::api::core::v1::Pod {
             metadata: k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta {
@@ -7405,6 +7653,118 @@ dta:
             .map(|(i, _)| i)
             .collect();
         (router_idx, scale_idx)
+    }
+
+    /// Indexes of recorded non-status writes against one named `Deployment`.
+    fn deployment_write_indexes(server: &MockApiserver, dep_name: &str) -> Vec<usize> {
+        let suffix = format!("/deployments/{dep_name}");
+        server
+            .writes()
+            .iter()
+            .enumerate()
+            .filter(|(_, w)| !w.is_status && w.path.ends_with(&suffix))
+            .map(|(i, _)| i)
+            .collect()
+    }
+
+    /// Externally managed `llm-router` `Deployment` with foreign annotations, replicas,
+    /// and container args that the checksum patch must never disturb.
+    fn sample_router_deployment(name: &str) -> k8s_openapi::api::apps::v1::Deployment {
+        k8s_openapi::api::apps::v1::Deployment {
+            metadata: k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta {
+                name: Some(name.to_string()),
+                namespace: Some(SERVING_NS.to_string()),
+                ..Default::default()
+            },
+            spec: Some(k8s_openapi::api::apps::v1::DeploymentSpec {
+                replicas: Some(2),
+                selector: k8s_openapi::apimachinery::pkg::apis::meta::v1::LabelSelector::default(),
+                template: k8s_openapi::api::core::v1::PodTemplateSpec {
+                    metadata: Some(k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta {
+                        name: Some("llm-router".to_string()),
+                        annotations: Some(BTreeMap::from([(
+                            "example.com/static-rev".to_string(),
+                            "v1".to_string(),
+                        )])),
+                        ..Default::default()
+                    }),
+                    spec: Some(k8s_openapi::api::core::v1::PodSpec {
+                        containers: vec![k8s_openapi::api::core::v1::Container {
+                            name: "router".to_string(),
+                            image: Some("ghcr.io/xerootg/llm-router:test".to_string()),
+                            args: Some(vec![
+                                "--config".to_string(),
+                                "/etc/llm-router/router.yaml".to_string(),
+                            ]),
+                            ..Default::default()
+                        }],
+                        ..Default::default()
+                    }),
+                },
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+    }
+
+    /// Reads the router `Deployment` pod-template backends checksum annotation.
+    fn stored_router_checksum(
+        server: &MockApiserver,
+        dep_name: &str,
+    ) -> Result<Option<String>, Box<dyn std::error::Error>> {
+        let dep: k8s_openapi::api::apps::v1::Deployment = server
+            .get_stored(&deployments_col(), dep_name)
+            .ok_or("router deployment missing")?;
+        Ok(dep
+            .spec
+            .as_ref()
+            .and_then(|s| s.template.metadata.as_ref())
+            .and_then(|m| m.annotations.as_ref())
+            .and_then(|a| a.get(&super::annotation_router_backends_checksum_key()))
+            .cloned())
+    }
+
+    /// Removes the checksum annotation from the stored router `Deployment` so the next
+    /// reconcile must self-heal it.
+    fn strip_router_checksum(
+        server: &MockApiserver,
+        dep_name: &str,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let mut dep: k8s_openapi::api::apps::v1::Deployment = server
+            .get_stored(&deployments_col(), dep_name)
+            .ok_or("router deployment missing")?;
+        if let Some(annotations) = dep
+            .spec
+            .as_mut()
+            .and_then(|s| s.template.metadata.as_mut())
+            .and_then(|m| m.annotations.as_mut())
+        {
+            annotations.remove(&super::annotation_router_backends_checksum_key());
+        }
+        server.seed(&deployments_col(), &dep)?;
+        Ok(())
+    }
+
+    /// Walks a fresh mock from `Parked` through a passing canary to the first
+    /// post-ingest reconcile, returning the outcome of that reconcile.
+    async fn walk_to_first_router_membership(
+        server: &MockApiserver,
+        serving: &FweServing,
+        t0: jiff::Timestamp,
+    ) -> Result<ServingReconcileOutcome, Box<dyn std::error::Error>> {
+        seed_common(server, serving, &sample_model(Vec::new()));
+        reconcile_at(server, serving, t0, 0).await?;
+        let srv = stored_serving(server)?;
+        let mut canary_srv = srv.clone();
+        canary_srv.spec.phase = ServingPhase::Canary;
+        server.seed(&fweservings_col(), &canary_srv)?;
+        reconcile_at(server, &canary_srv, t0, 0).await?;
+        mark_deployment_ready(server)?;
+        let srv = stored_serving(server)?;
+        reconcile_at(server, &srv, t0, 60).await?;
+        let srv = stored_serving(server)?;
+        server.complete_job_with_log(SERVING_NS, &canary_job_name(), &pass_report())?;
+        reconcile_at(server, &srv, t0, 120).await
     }
 
     #[tokio::test]
@@ -8167,6 +8527,7 @@ dta:
         let mut two_srv = srv.clone();
         two_srv.spec.router = Some(ServingRouterSpec {
             config_map: "router-cm".to_string(),
+            deployment: None,
             backend_order: vec!["backend-a".to_string(), "backend-b".to_string()],
         });
         two_srv.spec.backends.push(backend_b);
@@ -9837,6 +10198,658 @@ exit "${MOCK_EXIT:-0}"
             assert_eq!(
                 backend_status(&stored_serving(&server)?)?.state,
                 BackendRolloutState::Failed
+            );
+        }
+
+        Ok(())
+    }
+
+    #[test]
+    fn router_deployment_and_backend_router_fields_are_validated()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use super::validate_fweserving_spec;
+
+        let base = sample_serving(ServingPhase::Canary, true, 24, None);
+
+        // 1. `router.deployment` must be a trimmed DNS-1123 subdomain when present.
+        for bad_dep in [
+            "Router_X",
+            "under_score",
+            " leading-slash",
+            "trailing-dash-",
+            "",
+            "-start-dash",
+            "double..dots",
+        ] {
+            let mut s = base.clone();
+            if let Some(router) = s.spec.router.as_mut() {
+                router.deployment = Some(bad_dep.to_string());
+            }
+            assert!(
+                validate_fweserving_spec(&s.spec).is_err(),
+                "expected router.deployment `{bad_dep}` to be rejected"
+            );
+        }
+        let mut ok_dep = base.clone();
+        if let Some(router) = ok_dep.spec.router.as_mut() {
+            router.deployment = Some("llm-router".to_string());
+        }
+        assert!(validate_fweserving_spec(&ok_dep.spec).is_ok());
+
+        let tuned_router = || fwe_operator_api::ServingBackendRouterSpec {
+            seed_prefill_tok_per_s: Some(900.5),
+            seed_decode_tok_per_s: Some(40.25),
+            max_busy_slots: Some(3),
+            health_rise: Some(3),
+            health_fall: Some(5),
+        };
+
+        // 2. Seed rates must be finite and strictly positive (NaN, inf, 0, negative).
+        for bad_seed in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, 0.0, -1.5] {
+            for field in ["seed_prefill_tok_per_s", "seed_decode_tok_per_s"] {
+                let mut s = base.clone();
+                s.spec.backends[0].router = Some(fwe_operator_api::ServingBackendRouterSpec {
+                    seed_prefill_tok_per_s: (field == "seed_prefill_tok_per_s").then_some(bad_seed),
+                    seed_decode_tok_per_s: (field == "seed_decode_tok_per_s").then_some(bad_seed),
+                    ..tuned_router()
+                });
+                assert!(
+                    validate_fweserving_spec(&s.spec).is_err(),
+                    "expected {field} `{bad_seed}` to be rejected"
+                );
+            }
+        }
+
+        // 3. `max_busy_slots` must be between 1 and `slots.count` (4 in the sample).
+        for bad_busy in [0_u32, 5] {
+            let mut s = base.clone();
+            s.spec.backends[0].router = Some(fwe_operator_api::ServingBackendRouterSpec {
+                max_busy_slots: Some(bad_busy),
+                ..tuned_router()
+            });
+            assert!(
+                validate_fweserving_spec(&s.spec).is_err(),
+                "expected maxBusySlots {bad_busy} to be rejected"
+            );
+        }
+
+        // 4. Health hysteresis thresholds must be >= 1 when specified.
+        for (field, value) in [("healthRise", 0_u32), ("healthFall", 0)] {
+            let mut s = base.clone();
+            s.spec.backends[0].router = Some(fwe_operator_api::ServingBackendRouterSpec {
+                health_rise: (field == "healthRise").then_some(value),
+                health_fall: (field == "healthFall").then_some(value),
+                ..tuned_router()
+            });
+            assert!(
+                validate_fweserving_spec(&s.spec).is_err(),
+                "expected {field} {value} to be rejected"
+            );
+        }
+
+        // 5. The fully tuned spec itself passes, and omitting `router` entirely is valid.
+        let mut tuned = base.clone();
+        tuned.spec.backends[0].router = Some(tuned_router());
+        assert!(validate_fweserving_spec(&tuned.spec).is_ok());
+        assert!(validate_fweserving_spec(&base.spec).is_ok());
+        Ok(())
+    }
+
+    #[test]
+    fn backend_router_fields_never_affect_canary_spec_digest() {
+        let base = sample_serving(ServingPhase::Canary, true, 24, None);
+        let baseline = canary_backend_digest_for(&base, None, None);
+
+        let mut tuned = base.clone();
+        tuned.spec.backends[0].router = Some(fwe_operator_api::ServingBackendRouterSpec {
+            seed_prefill_tok_per_s: Some(900.5),
+            seed_decode_tok_per_s: Some(40.25),
+            max_busy_slots: Some(2),
+            health_rise: Some(3),
+            health_fall: Some(5),
+        });
+        assert_eq!(
+            canary_backend_digest_for(&tuned, None, None),
+            baseline,
+            "backend.router only tunes llm-router scoring; it must never re-canary a backend"
+        );
+
+        // Each individual field change is equally digest-neutral.
+        for mutate in [
+            |r: &mut fwe_operator_api::ServingBackendRouterSpec| r.seed_decode_tok_per_s = None,
+            |r: &mut fwe_operator_api::ServingBackendRouterSpec| r.max_busy_slots = Some(4),
+            |r: &mut fwe_operator_api::ServingBackendRouterSpec| r.health_rise = Some(9),
+            |r: &mut fwe_operator_api::ServingBackendRouterSpec| r.health_fall = Some(9),
+        ] {
+            let mut s = tuned.clone();
+            if let Some(router) = s.spec.backends[0].router.as_mut() {
+                mutate(router);
+            }
+            assert_eq!(canary_backend_digest_for(&s, None, None), baseline);
+        }
+    }
+
+    #[tokio::test]
+    async fn router_deployment_checksum_rolls_membership_self_heals_and_skips_empty_membership()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let t0: jiff::Timestamp = "2026-12-19T12:00:00Z".parse()?;
+        let server = MockApiserver::new();
+        let mut serving = sample_serving(ServingPhase::Parked, true, 1, Some(sample_clients()));
+        serving.spec.backends[0].router = Some(fwe_operator_api::ServingBackendRouterSpec {
+            seed_prefill_tok_per_s: Some(900.5),
+            seed_decode_tok_per_s: Some(40.25),
+            max_busy_slots: Some(3),
+            health_rise: Some(3),
+            health_fall: Some(5),
+        });
+        // `router.deployment` unset: the checksum targets a Deployment named after
+        // `router.configMap` (`router-cm`) when one exists.
+        seed_common(&server, &serving, &sample_model(Vec::new()));
+        server.seed(&deployments_col(), &sample_router_deployment("router-cm"))?;
+
+        // 1. Parked with no routed history: zero router Deployment writes and no checksum.
+        let out = reconcile_at(&server, &serving, t0, 0).await?;
+        assert!(!out.router_deployment_rolled);
+        assert_eq!(out.router_backends_sha256, None);
+        assert!(deployment_write_indexes(&server, "router-cm").is_empty());
+
+        // 2. Loading (Canary phase, Deployment not ready): still zero router Deployment writes.
+        let srv = stored_serving(&server)?;
+        let mut canary_srv = srv.clone();
+        canary_srv.spec.phase = ServingPhase::Canary;
+        server.seed(&fweservings_col(), &canary_srv)?;
+        server.clear_writes();
+        reconcile_at(&server, &canary_srv, t0, 0).await?;
+        assert!(deployment_write_indexes(&server, "router-cm").is_empty());
+
+        // 3. Pass ingest into Soaking: `router.configMap` carries every tuned field AND the
+        //    checksum lands on the router Deployment pod template after backend readiness.
+        mark_deployment_ready(&server)?;
+        let srv = stored_serving(&server)?;
+        reconcile_at(&server, &srv, t0, 60).await?;
+        let srv = stored_serving(&server)?;
+        server.complete_job_with_log(SERVING_NS, &canary_job_name(), &pass_report())?;
+        server.clear_writes();
+        let out = reconcile_at(&server, &srv, t0, 120).await?;
+        assert!(out.router_updated);
+        assert!(out.router_deployment_rolled);
+        assert!(out.router_backends_sha256.is_some());
+        let router_cm: k8s_openapi::api::core::v1::ConfigMap = server
+            .get_stored(&cms_col(), "router-cm")
+            .ok_or("router ConfigMap missing")?;
+        let yaml = router_cm
+            .data
+            .as_ref()
+            .and_then(|d| d.get("backends.yaml"))
+            .ok_or("backends.yaml missing")?;
+        for needle in [
+            "seed_prefill_tok_per_s: 900.5",
+            "seed_decode_tok_per_s: 40.25",
+            "max_busy_slots: 3",
+            "rise: 3",
+            "fall: 5",
+        ] {
+            assert!(
+                yaml.contains(needle),
+                "backends.yaml missing `{needle}`: {yaml}"
+            );
+        }
+        let expected_checksum = sha256_hex(yaml.as_bytes());
+        assert_eq!(
+            out.router_backends_sha256.as_deref(),
+            Some(expected_checksum.as_str())
+        );
+        let router_dep: k8s_openapi::api::apps::v1::Deployment = server
+            .get_stored(&deployments_col(), "router-cm")
+            .ok_or("router deployment missing")?;
+        let annotations = router_dep
+            .spec
+            .as_ref()
+            .and_then(|s| s.template.metadata.as_ref())
+            .and_then(|m| m.annotations.as_ref())
+            .ok_or("router pod annotations missing")?;
+        assert_eq!(
+            annotations
+                .get(&super::annotation_router_backends_checksum_key())
+                .map(String::as_str),
+            Some(expected_checksum.as_str())
+        );
+        assert_eq!(
+            annotations
+                .get("example.com/static-rev")
+                .map(String::as_str),
+            Some("v1"),
+            "foreign router annotations must survive the checksum patch"
+        );
+        assert_eq!(
+            router_dep.spec.as_ref().and_then(|s| s.replicas),
+            Some(2),
+            "router spec.replicas must be untouched"
+        );
+        let router_args = router_dep
+            .spec
+            .as_ref()
+            .and_then(|s| s.template.spec.as_ref())
+            .and_then(|p| p.containers.first())
+            .and_then(|c| c.args.as_ref())
+            .ok_or("router container args missing")?;
+        assert_eq!(
+            router_args.len(),
+            2,
+            "router container args must be untouched"
+        );
+        let backend_dep = serving_backend_resource_name(SERVING_NAME, BACKEND_NAME);
+        let backend_writes = deployment_write_indexes(&server, &backend_dep);
+        let router_writes = deployment_write_indexes(&server, "router-cm");
+        assert_eq!(
+            router_writes.len(),
+            1,
+            "exactly one router Deployment patch"
+        );
+        assert!(
+            !backend_writes.is_empty() && backend_writes.iter().all(|b| *b < router_writes[0]),
+            "checksum must be patched after the backend Deployment writes (backend={backend_writes:?}, router={router_writes:?})"
+        );
+
+        // 4. Steady Soaking reconcile with no membership change: zero writes to the router
+        //    ConfigMap and the router Deployment.
+        server.clear_writes();
+        let out = reconcile_at(&server, &srv, t0, 180).await?;
+        assert!(!out.router_updated);
+        assert!(!out.router_deployment_rolled);
+        assert!(out.router_backends_sha256.is_some());
+        assert!(
+            !server
+                .writes()
+                .iter()
+                .any(|w| w.path.contains("/configmaps/router-cm")),
+            "steady state must not rewrite the router ConfigMap"
+        );
+        assert!(deployment_write_indexes(&server, "router-cm").is_empty());
+
+        // 5. A manually wiped checksum annotation self-heals on the next reconcile without
+        //    rewriting the byte-identical router ConfigMap.
+        strip_router_checksum(&server, "router-cm")?;
+        server.clear_writes();
+        let out = reconcile_at(&server, &srv, t0, 240).await?;
+        assert!(out.router_deployment_rolled);
+        assert!(!out.router_updated);
+        assert!(
+            !server
+                .writes()
+                .iter()
+                .any(|w| w.path.contains("/configmaps/router-cm")),
+            "self-heal must not rewrite the router ConfigMap"
+        );
+        assert_eq!(
+            stored_router_checksum(&server, "router-cm")?.as_deref(),
+            Some(expected_checksum.as_str())
+        );
+
+        // 6. Promote to Serving, then change `backend.router.seedDecodeTokPerS`: state stays
+        //    Serving, the canary digest is unchanged, backends.yaml updates, and the router
+        //    Deployment checksum bumps.
+        let srv = stored_serving(&server)?;
+        reconcile_at(&server, &srv, t0, 60 * 60 * 2).await?;
+        let srv = stored_serving(&server)?;
+        assert_eq!(backend_status(&srv)?.state, BackendRolloutState::Serving);
+        let digest_before = backend_status(&srv)?
+            .canary_spec_digest
+            .clone()
+            .ok_or("canary digest missing")?;
+        let mut tuned = srv.clone();
+        if let Some(router) = tuned.spec.backends[0].router.as_mut() {
+            router.seed_decode_tok_per_s = Some(55.5);
+        }
+        server.seed(&fweservings_col(), &tuned)?;
+        server.clear_writes();
+        let out = reconcile_at(&server, &tuned, t0, 60 * 60 * 2 + 30).await?;
+        let srv = stored_serving(&server)?;
+        assert_eq!(
+            backend_status(&srv)?.state,
+            BackendRolloutState::Serving,
+            "a router scoring change must not re-canary a Serving backend"
+        );
+        assert_eq!(
+            backend_status(&srv)?.canary_spec_digest.as_deref(),
+            Some(digest_before.as_str()),
+            "canary digest must be unchanged by backend.router edits"
+        );
+        assert!(out.router_updated);
+        assert!(out.router_deployment_rolled);
+        let router_cm: k8s_openapi::api::core::v1::ConfigMap = server
+            .get_stored(&cms_col(), "router-cm")
+            .ok_or("router ConfigMap missing")?;
+        let yaml_tuned = router_cm
+            .data
+            .as_ref()
+            .and_then(|d| d.get("backends.yaml"))
+            .ok_or("backends.yaml missing")?;
+        assert!(
+            yaml_tuned.contains("seed_decode_tok_per_s: 55.5"),
+            "{yaml_tuned}"
+        );
+        assert!(!yaml_tuned.contains("40.25"), "{yaml_tuned}");
+        let tuned_checksum = sha256_hex(yaml_tuned.as_bytes());
+        assert_ne!(tuned_checksum, expected_checksum);
+        assert_eq!(
+            stored_router_checksum(&server, "router-cm")?.as_deref(),
+            Some(tuned_checksum.as_str())
+        );
+
+        // 7. Parking the LAST backend writes `backends: []` and never rolls the router
+        //    Deployment: `llm-router` refuses an empty backends list at startup, so a roll
+        //    would CrashLoop it.
+        let mut parked = srv.clone();
+        parked.spec.phase = ServingPhase::Parked;
+        server.seed(&fweservings_col(), &parked)?;
+        server.clear_writes();
+        let out = reconcile_at(&server, &parked, t0, 60 * 60 * 2 + 60).await?;
+        assert!(
+            out.router_updated,
+            "parking the last backend must write backends: []"
+        );
+        assert!(!out.router_deployment_rolled);
+        assert_eq!(out.router_backends_sha256, None);
+        assert!(deployment_write_indexes(&server, "router-cm").is_empty());
+        let router_cm: k8s_openapi::api::core::v1::ConfigMap = server
+            .get_stored(&cms_col(), "router-cm")
+            .ok_or("router ConfigMap missing")?;
+        assert_eq!(
+            router_cm
+                .data
+                .as_ref()
+                .and_then(|d| d.get("backends.yaml"))
+                .map(String::as_str),
+            Some("backends: []\n")
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn router_deployment_target_guards_and_partial_drain_ordering()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let t0: jiff::Timestamp = "2026-12-19T12:00:00Z".parse()?;
+
+        // 1. `router.deployment: None` with no Deployment named `router.configMap`:
+        //    reconcile succeeds, never creates a stub Deployment, and an untuned backend
+        //    renders none of the optional router-scoring keys.
+        {
+            let server = MockApiserver::new();
+            let serving = sample_serving(ServingPhase::Parked, true, 0, None);
+            let out = walk_to_first_router_membership(&server, &serving, t0).await?;
+            let srv = stored_serving(&server)?;
+            assert_eq!(backend_status(&srv)?.state, BackendRolloutState::Serving);
+            assert!(out.router_backends_sha256.is_some());
+            assert!(!out.router_deployment_rolled);
+            assert!(deployment_write_indexes(&server, "router-cm").is_empty());
+            let router_cm: k8s_openapi::api::core::v1::ConfigMap = server
+                .get_stored(&cms_col(), "router-cm")
+                .ok_or("router ConfigMap missing")?;
+            let yaml = router_cm
+                .data
+                .as_ref()
+                .and_then(|d| d.get("backends.yaml"))
+                .ok_or("backends.yaml missing")?;
+            for absent in [
+                "max_busy_slots",
+                "seed_prefill_tok_per_s",
+                "seed_decode_tok_per_s",
+                "health:",
+            ] {
+                assert!(
+                    !yaml.contains(absent),
+                    "untuned backend must not render `{absent}`: {yaml}"
+                );
+            }
+        }
+
+        // 2. Explicit `router.deployment` naming a missing Deployment fails with
+        //    `OperatorError::Reconcile` once a non-empty membership is active.
+        {
+            let server = MockApiserver::new();
+            let mut serving = sample_serving(ServingPhase::Parked, true, 0, None);
+            if let Some(router) = serving.spec.router.as_mut() {
+                router.deployment = Some("missing-router".to_string());
+            }
+            seed_common(&server, &serving, &sample_model(Vec::new()));
+            reconcile_at(&server, &serving, t0, 0).await?;
+            let srv = stored_serving(&server)?;
+            let mut canary_srv = srv.clone();
+            canary_srv.spec.phase = ServingPhase::Canary;
+            server.seed(&fweservings_col(), &canary_srv)?;
+            reconcile_at(&server, &canary_srv, t0, 0).await?;
+            mark_deployment_ready(&server)?;
+            let srv = stored_serving(&server)?;
+            reconcile_at(&server, &srv, t0, 60).await?;
+            let srv = stored_serving(&server)?;
+            server.complete_job_with_log(SERVING_NS, &canary_job_name(), &pass_report())?;
+            let client = server.client();
+            let err = reconcile_fweserving(
+                &client,
+                &srv,
+                &ServingReconcileConfig::default(),
+                t0 + SignedDuration::from_secs(120),
+            )
+            .await;
+            assert!(
+                matches!(&err, Err(crate::OperatorError::Reconcile(msg)) if msg.contains("missing-router")),
+                "expected missing router Deployment error, got {err:?}"
+            );
+        }
+
+        // 3. Pointing `router.deployment` at the operator-owned backend Deployment is
+        //    rejected instead of stamping a serving Deployment with the router checksum.
+        {
+            let server = MockApiserver::new();
+            let backend_dep = serving_backend_resource_name(SERVING_NAME, BACKEND_NAME);
+            let mut serving = sample_serving(ServingPhase::Parked, true, 0, None);
+            if let Some(router) = serving.spec.router.as_mut() {
+                router.deployment = Some(backend_dep.clone());
+            }
+            seed_common(&server, &serving, &sample_model(Vec::new()));
+            reconcile_at(&server, &serving, t0, 0).await?;
+            let srv = stored_serving(&server)?;
+            let mut canary_srv = srv.clone();
+            canary_srv.spec.phase = ServingPhase::Canary;
+            server.seed(&fweservings_col(), &canary_srv)?;
+            reconcile_at(&server, &canary_srv, t0, 0).await?;
+            mark_deployment_ready(&server)?;
+            let srv = stored_serving(&server)?;
+            reconcile_at(&server, &srv, t0, 60).await?;
+            let srv = stored_serving(&server)?;
+            server.complete_job_with_log(SERVING_NS, &canary_job_name(), &pass_report())?;
+            let client = server.client();
+            let err = reconcile_fweserving(
+                &client,
+                &srv,
+                &ServingReconcileConfig::default(),
+                t0 + SignedDuration::from_secs(120),
+            )
+            .await;
+            assert!(
+                matches!(&err, Err(crate::OperatorError::Reconcile(msg)) if msg.contains("backend Deployment owned by FweServing")),
+                "expected owned-backend rejection, got {err:?}"
+            );
+            let stamped: k8s_openapi::api::apps::v1::Deployment = server
+                .get_stored(&deployments_col(), &backend_dep)
+                .ok_or("backend deployment missing")?;
+            let stamped_annotations = stamped
+                .spec
+                .as_ref()
+                .and_then(|s| s.template.metadata.as_ref())
+                .and_then(|m| m.annotations.as_ref());
+            assert!(
+                stamped_annotations.is_none_or(
+                    |a| !a.contains_key(&super::annotation_router_backends_checksum_key())
+                ),
+                "backend Deployment must never receive the router checksum annotation"
+            );
+        }
+
+        // 4. Draining ONE backend (model digest change) while `backend-a` and an external
+        //    entry remain: router ConfigMap write, then checksum patch, then the drained
+        //    backend's Deployment scale-down to 0.
+        {
+            let server = MockApiserver::new();
+            let model = sample_model(Vec::new());
+            let mut model_b = sample_model(Vec::new());
+            model_b.metadata.name = Some("model-q4-b".to_string());
+            model_b.spec.roots.push(ModelNodeRootSpec {
+                node: "node-b".to_string(),
+                host_path: "/var/lib/fwe/models/q4".to_string(),
+                store_host_path: None,
+                snapshot_host_path: None,
+            });
+            if let Some(st) = model_b.status.as_mut() {
+                st.nodes.push(ModelNodeVerificationStatus {
+                    node: "node-b".to_string(),
+                    verified: true,
+                    ..ModelNodeVerificationStatus::default()
+                });
+            }
+            let mut golds_b = sample_gold_cm(GOLD_ORDER, MODEL_SHA);
+            golds_b.metadata.name = Some("golds-b".to_string());
+
+            let mut serving = sample_serving(ServingPhase::Parked, true, 0, None);
+            let mut backend_b = sample_backend(0);
+            backend_b.name = "backend-b".to_string();
+            backend_b.node = "node-b".to_string();
+            backend_b.model = "model-q4-b".to_string();
+            backend_b.canary.golds = "golds-b".to_string();
+            serving.spec.backends.push(backend_b);
+            if let Some(router) = serving.spec.router.as_mut() {
+                router.backend_order = vec!["backend-a".to_string(), "backend-b".to_string()];
+            }
+            seed_common(&server, &serving, &model);
+            server.seed(&fwemodels_col(), &model_b)?;
+            server.seed(&cms_col(), &golds_b)?;
+            server.seed(
+                &cms_col(),
+                &k8s_openapi::api::core::v1::ConfigMap {
+                    metadata: k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta {
+                        name: Some("router-cm".to_string()),
+                        namespace: Some(SERVING_NS.to_string()),
+                        ..Default::default()
+                    },
+                    data: Some(BTreeMap::from([(
+                        "backends.yaml".to_string(),
+                        "backends:\n- name: external-fork\n  url: http://external-fork.inference.svc:8080\n  reserve_slots: 1\n  signals: \"\"\n  capacity:\n    fallback_slots: 4\n    fallback_slot_ctx: 32768\n"
+                            .to_string(),
+                    )])),
+                    ..Default::default()
+                },
+            )?;
+            server.seed(&deployments_col(), &sample_router_deployment("router-cm"))?;
+
+            reconcile_at(&server, &serving, t0, 0).await?;
+            let srv = stored_serving(&server)?;
+            let mut canary_srv = srv.clone();
+            canary_srv.spec.phase = ServingPhase::Canary;
+            server.seed(&fweservings_col(), &canary_srv)?;
+            reconcile_at(&server, &canary_srv, t0, 0).await?;
+            mark_deployment_ready(&server)?;
+            mark_named_backend_ready(&server, "backend-b")?;
+            let srv = stored_serving(&server)?;
+            reconcile_at(&server, &srv, t0, 60).await?;
+            let srv = stored_serving(&server)?;
+            let job_a = serving_canary_job_name(SERVING_NAME, BACKEND_NAME);
+            let job_b = serving_canary_job_name(SERVING_NAME, "backend-b");
+            server.complete_job_with_log(SERVING_NS, &job_a, &pass_report())?;
+            server.complete_job_with_log(SERVING_NS, &job_b, &pass_report())?;
+            server.clear_writes();
+            let out = reconcile_at(&server, &srv, t0, 120).await?;
+            assert!(out.router_updated);
+            assert!(out.router_deployment_rolled);
+            let checksum_full = stored_router_checksum(&server, "router-cm")?
+                .ok_or("checksum missing after both backends joined")?;
+            let router_cm: k8s_openapi::api::core::v1::ConfigMap = server
+                .get_stored(&cms_col(), "router-cm")
+                .ok_or("router ConfigMap missing")?;
+            let names_full: Vec<String> = super::parse_router_backends_yaml(
+                router_cm
+                    .data
+                    .as_ref()
+                    .and_then(|d| d.get("backends.yaml"))
+                    .ok_or("backends.yaml missing")?,
+            )?
+            .iter()
+            .filter_map(|e| e.get("name").and_then(serde_json::Value::as_str))
+            .map(ToString::to_string)
+            .collect();
+            assert_eq!(names_full, vec!["backend-a", "backend-b", "external-fork"]);
+            let srv = stored_serving(&server)?;
+
+            // Drain only backend-b: its model goes pending re-verification with a new
+            // shard digest while backend-a and the external entry remain routed.
+            let new_sha = "2222222222222222222222222222222222222222222222222222222222222222";
+            let mut drained_model = model_b.clone();
+            drained_model.spec.files[0].sha256 = new_sha.to_string();
+            if let Some(st) = drained_model.status.as_mut() {
+                for node in &mut st.nodes {
+                    node.verified = false;
+                }
+            }
+            server.seed(&fwemodels_col(), &drained_model)?;
+            let mut drained_golds = golds_b.clone();
+            if let Some(data) = drained_golds.data.as_mut() {
+                data.insert("model_sha256".to_string(), new_sha.to_string());
+            }
+            server.seed(&cms_col(), &drained_golds)?;
+            server.clear_writes();
+            let out = reconcile_at(&server, &srv, t0, 150).await?;
+            assert!(out.router_updated);
+            assert!(out.router_deployment_rolled);
+            let srv = stored_serving(&server)?;
+            assert_eq!(
+                backend_status(&srv)?.state,
+                BackendRolloutState::Serving,
+                "backend-a must stay Serving while backend-b drains"
+            );
+            let backend_b_dep = serving_backend_resource_name(SERVING_NAME, "backend-b");
+            let dep_b: k8s_openapi::api::apps::v1::Deployment = server
+                .get_stored(&deployments_col(), &backend_b_dep)
+                .ok_or("backend-b deployment missing")?;
+            assert_eq!(
+                dep_b.spec.as_ref().and_then(|s| s.replicas),
+                Some(0),
+                "drained backend-b must be scaled to 0"
+            );
+            let router_cm: k8s_openapi::api::core::v1::ConfigMap = server
+                .get_stored(&cms_col(), "router-cm")
+                .ok_or("router ConfigMap missing")?;
+            let yaml_drained = router_cm
+                .data
+                .as_ref()
+                .and_then(|d| d.get("backends.yaml"))
+                .ok_or("backends.yaml missing")?;
+            let names_drained: Vec<String> = super::parse_router_backends_yaml(yaml_drained)?
+                .iter()
+                .filter_map(|e| e.get("name").and_then(serde_json::Value::as_str))
+                .map(ToString::to_string)
+                .collect();
+            assert_eq!(names_drained, vec!["backend-a", "external-fork"]);
+            let checksum_drained = stored_router_checksum(&server, "router-cm")?
+                .ok_or("checksum missing after drain")?;
+            assert_ne!(checksum_drained, checksum_full);
+            assert_eq!(checksum_drained, sha256_hex(yaml_drained.as_bytes()));
+
+            let writes = server.writes();
+            let cm_idx = writes
+                .iter()
+                .position(|w| w.path.contains("/configmaps/router-cm"))
+                .ok_or("router ConfigMap write missing")?;
+            let checksum_idx = writes
+                .iter()
+                .position(|w| w.method == "PATCH" && w.path.ends_with("/deployments/router-cm"))
+                .ok_or("router checksum patch missing")?;
+            let dep_b_idx = writes
+                .iter()
+                .position(|w| w.path.ends_with(&format!("/deployments/{backend_b_dep}")))
+                .ok_or("backend-b deployment write missing")?;
+            assert!(
+                cm_idx < checksum_idx && checksum_idx < dep_b_idx,
+                "drain order must be router ConfigMap write -> checksum patch -> backend Deployment scale-down ({cm_idx} < {checksum_idx} < {dep_b_idx})"
             );
         }
 
