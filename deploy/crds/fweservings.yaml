@@ -550,6 +550,14 @@ spec:
                       format: int32
                       nullable: true
                       type: integer
+                    soakBaselineRouter5xx:
+                      description: |-
+                        Controller memo: cumulative router 5xx count observed for this backend when `Soaking`
+                        started, so pre-existing historical 5xx counts do not fail a new soak window.
+                      format: uint64
+                      minimum: 0.0
+                      nullable: true
+                      type: integer
                     soakStartedAt:
                       description: RFC 3339 timestamp when spill soak began after a passing canary.
                       nullable: true

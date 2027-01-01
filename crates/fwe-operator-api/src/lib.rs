@@ -823,6 +823,10 @@ pub struct ServingBackendStatus {
     /// so container restarts during the soak window are detected accurately.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub soak_baseline_restarts: Option<i32>,
+    /// Controller memo: cumulative router 5xx count observed for this backend when `Soaking`
+    /// started, so pre-existing historical 5xx counts do not fail a new soak window.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub soak_baseline_router_5xx: Option<u64>,
     /// Controller memo: stable failure classification of the last backend failure
     /// (`OrderMismatch`, `GoldConfigMapMismatch`, `NodeMismatch`, `CanaryFailed`, or
     /// `SoakFailed`), used to keep the `Failed` status condition reason deterministic
@@ -1848,6 +1852,7 @@ spec:
                 canary_spec_digest: Some("0123456789abcdef".to_string()),
                 last_canary_job_uid: Some("uid-canary-1".to_string()),
                 soak_baseline_restarts: Some(0),
+                soak_baseline_router_5xx: Some(0),
                 failure_reason: None,
             }],
             conditions: vec![Condition {

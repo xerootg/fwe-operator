@@ -2161,6 +2161,7 @@ mod tests {
                     canary_spec_digest: Some("0123456789abcdef".to_string()),
                     last_canary_job_uid: Some("uid-canary-1".to_string()),
                     soak_baseline_restarts: Some(0),
+                    soak_baseline_router_5xx: Some(0),
                     failure_reason: None,
                 }],
                 conditions: Vec::new(),
@@ -2333,6 +2334,7 @@ mod tests {
                 canary_spec_digest: None,
                 last_canary_job_uid: None,
                 soak_baseline_restarts: None,
+                soak_baseline_router_5xx: None,
                 failure_reason: None,
             }
         };

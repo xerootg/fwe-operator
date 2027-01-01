@@ -46,7 +46,7 @@ spec:
           rc=0
           /usr/local/bin/canary-fwe.sh --url 'http://fwe-glm-flash-backend-a.inference.svc:8080' --golds /golds --expect-order-id 'cuda-mmvq-fourwarp-fastmath@028082ef8' --out /tmp/canary-out $auth_args >&2 || rc="$?"
           if [ -f /tmp/canary-out/result.json ]; then
-            python3 -c 'import json,sys; print(json.dumps(json.load(open(sys.argv[1])),separators=(",",":")))' /tmp/canary-out/result.json || true
+            python3 -c 'import json,sys; print("FWE-OPERATOR-CANARY-VERDICT " + json.dumps(json.load(open(sys.argv[1])),separators=(",",":")))' /tmp/canary-out/result.json || true
           fi
           exit "$rc"
         env:
@@ -59,10 +59,19 @@ spec:
         image: >-
           ghcr.io/xerootg/fwe-engine@sha256:1111111111111111111111111111111111111111111111111111111111111111
         name: canary-serving
+        securityContext:
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop:
+            - ALL
+          readOnlyRootFilesystem: true
+          runAsNonRoot: true
         volumeMounts:
         - mountPath: /golds
           name: golds
           readOnly: true
+        - mountPath: /tmp
+          name: tmp
       restartPolicy: Never
       volumes:
       - configMap:
@@ -70,3 +79,5 @@ spec:
           name: golds-a
           optional: false
         name: golds
+      - emptyDir: {}
+        name: tmp
