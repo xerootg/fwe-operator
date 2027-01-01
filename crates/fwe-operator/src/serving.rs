@@ -5427,7 +5427,7 @@ fn compute_router_plan(
         .filter(|s| !s.is_empty() && *s != serving_name.as_str())
     {
         return Err(OperatorError::Reconcile(format!(
-            "router ConfigMap `{}` in namespace `{namespace}` is already claimed by FweServing `{claimed_by}`; each router ConfigMap belongs to at most one FweServing",
+            "router ConfigMap `{}` in namespace `{namespace}` is already claimed by FweServing `{claimed_by}`; each router ConfigMap belongs to at most one FweServing (remove annotation `{serving_ann_key}` to release)",
             router_spec.config_map
         )));
     }
@@ -5623,7 +5623,7 @@ async fn sync_router_deployment_checksum(
         .filter(|s| !s.is_empty() && *s != serving_name)
     {
         return Err(OperatorError::Reconcile(format!(
-            "router Deployment `{dep_name}` in namespace `{namespace}` is already claimed by FweServing `{claimed_by}`; each router Deployment belongs to at most one FweServing"
+            "router Deployment `{dep_name}` in namespace `{namespace}` is already claimed by FweServing `{claimed_by}`; each router Deployment belongs to at most one FweServing (remove annotation `{serving_ann_key}` to release)"
         )));
     }
     let ann_key = annotation_router_backends_checksum_key();
@@ -10542,6 +10542,116 @@ exit "${MOCK_EXIT:-0}"
             stored_router_checksum(&server, "router-cm")?.as_deref(),
             Some(expected_checksum.as_str())
         );
+
+        // 5b. An unclaimed (or empty-string-claimed) router ConfigMap whose `backends.yaml`
+        //     already matches is rewritten once to stamp `fwe.xerootg.github.io/serving-name`
+        //     without re-rolling the already-claimed router Deployment.
+        let claim_key = super::annotation_serving_name_key();
+        for initial_claim in [None, Some("")] {
+            let mut cm: k8s_openapi::api::core::v1::ConfigMap = server
+                .get_stored(&cms_col(), "router-cm")
+                .ok_or("router ConfigMap missing")?;
+            match initial_claim {
+                None => {
+                    if let Some(ann) = cm.metadata.annotations.as_mut() {
+                        ann.remove(&claim_key);
+                    }
+                }
+                Some(v) => {
+                    cm.metadata
+                        .annotations
+                        .get_or_insert_with(BTreeMap::new)
+                        .insert(claim_key.clone(), v.to_string());
+                }
+            }
+            server.seed(&cms_col(), &cm)?;
+            server.clear_writes();
+            let out = reconcile_at(&server, &srv, t0, 260).await?;
+            assert!(
+                out.router_updated,
+                "unclaimed router ConfigMap ({initial_claim:?}) must self-heal its claim annotation"
+            );
+            assert!(
+                !out.router_deployment_rolled,
+                "ConfigMap claim self-heal must not re-patch an already-claimed router Deployment"
+            );
+            assert!(deployment_write_indexes(&server, "router-cm").is_empty());
+            let healed_cm: k8s_openapi::api::core::v1::ConfigMap = server
+                .get_stored(&cms_col(), "router-cm")
+                .ok_or("router ConfigMap missing")?;
+            assert_eq!(
+                healed_cm
+                    .metadata
+                    .annotations
+                    .as_ref()
+                    .and_then(|a| a.get(&claim_key))
+                    .map(String::as_str),
+                Some(SERVING_NAME)
+            );
+        }
+
+        // 5c. An unclaimed (or empty-string-claimed) router Deployment whose pod-template
+        //     checksum already matches is patched once to stamp `fwe.xerootg.github.io/serving-name`
+        //     without rewriting `router.configMap`, and the next reconcile performs zero patches.
+        for initial_claim in [None, Some("")] {
+            let mut dep: k8s_openapi::api::apps::v1::Deployment = server
+                .get_stored(&deployments_col(), "router-cm")
+                .ok_or("router Deployment missing")?;
+            if let Some(ann) = dep
+                .spec
+                .as_mut()
+                .and_then(|s| s.template.metadata.as_mut())
+                .and_then(|m| m.annotations.as_mut())
+            {
+                match initial_claim {
+                    None => {
+                        ann.remove(&claim_key);
+                    }
+                    Some(v) => {
+                        ann.insert(claim_key.clone(), v.to_string());
+                    }
+                }
+            }
+            server.seed(&deployments_col(), &dep)?;
+            server.clear_writes();
+            let out = reconcile_at(&server, &srv, t0, 280).await?;
+            assert!(
+                out.router_deployment_rolled,
+                "unclaimed router Deployment ({initial_claim:?}) must self-heal its claim annotation"
+            );
+            assert!(!out.router_updated);
+            assert!(
+                !server
+                    .writes()
+                    .iter()
+                    .any(|w| w.path.contains("/configmaps/router-cm")),
+                "Deployment claim self-heal must not rewrite router.configMap"
+            );
+            assert_eq!(deployment_write_indexes(&server, "router-cm").len(), 1);
+            let healed_dep: k8s_openapi::api::apps::v1::Deployment = server
+                .get_stored(&deployments_col(), "router-cm")
+                .ok_or("router Deployment missing")?;
+            let healed_ann = healed_dep
+                .spec
+                .as_ref()
+                .and_then(|s| s.template.metadata.as_ref())
+                .and_then(|m| m.annotations.as_ref());
+            assert_eq!(
+                healed_ann
+                    .and_then(|a| a.get(&claim_key))
+                    .map(String::as_str),
+                Some(SERVING_NAME)
+            );
+            assert_eq!(
+                stored_router_checksum(&server, "router-cm")?.as_deref(),
+                Some(expected_checksum.as_str())
+            );
+            server.clear_writes();
+            let steady = reconcile_at(&server, &srv, t0, 290).await?;
+            assert!(!steady.router_updated);
+            assert!(!steady.router_deployment_rolled);
+            assert!(deployment_write_indexes(&server, "router-cm").is_empty());
+        }
 
         // 6. Promote to Serving, then change `backend.router.seedDecodeTokPerS`: state stays
         //    Serving, the canary digest is unchanged, backends.yaml updates, and the router
