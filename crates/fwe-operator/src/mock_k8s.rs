@@ -1,6 +1,6 @@
 //! In-memory mock Kubernetes API server backing `kube::Client` in controller unit tests.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::convert::Infallible;
 use std::sync::{Arc, Mutex};
 
@@ -27,6 +27,7 @@ struct ServerState {
     collections: BTreeMap<String, BTreeMap<String, Value>>,
     pod_logs: BTreeMap<(String, String), String>,
     pod_log_errors: BTreeMap<(String, String), (StatusCode, String)>,
+    retain_deletes: BTreeSet<(String, String)>,
     writes: Vec<RecordedWrite>,
 }
 
@@ -59,6 +60,14 @@ impl MockApiserver {
     /// Clears the recorded write log between test steps.
     pub(crate) fn clear_writes(&self) {
         self.lock().writes.clear();
+    }
+
+    /// Simulates foreground deletion on the next `DELETE` of `(collection_path, name)`:
+    /// stamps `metadata.deletionTimestamp` and keeps the object stored until a later `DELETE`.
+    pub(crate) fn retain_next_delete(&self, collection_path: &str, name: &str) {
+        self.lock()
+            .retain_deletes
+            .insert((collection_path.to_string(), name.to_string()));
     }
 
     /// Configures `GET /api/v1/namespaces/{namespace}/pods/{pod_name}/log` to return an HTTP error status.
@@ -613,6 +622,24 @@ impl MockApiserver {
             return status_response(StatusCode::NOT_FOUND, "NotFound", "invalid item path");
         };
         let mut guard = self.lock();
+        if guard
+            .retain_deletes
+            .remove(&(col.to_string(), name.to_string()))
+        {
+            guard.next_id += 1;
+            let id = guard.next_id;
+            if let Some(existing) = guard.collections.get_mut(col).and_then(|m| m.get_mut(name)) {
+                if let Some(meta) = existing.get_mut("metadata").and_then(Value::as_object_mut) {
+                    meta.insert(
+                        "deletionTimestamp".to_string(),
+                        Value::String("2026-12-19T12:00:00Z".to_string()),
+                    );
+                }
+                bump_resource_version(existing, id);
+                let out = existing.clone();
+                return json_response(StatusCode::OK, &out);
+            }
+        }
         let removed = guard.collections.get_mut(col).and_then(|m| m.remove(name));
         match removed {
             Some(val) => json_response(StatusCode::OK, &val),

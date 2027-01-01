@@ -3565,6 +3565,7 @@ pub fn evaluate_canary_job_report(
 /// Top-level `backends.yaml` document structure preserving unmanaged external `llm-router`
 /// entries as opaque values alongside operator-rendered backend entries.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct RawRouterBackendsDoc {
     #[serde(default)]
     backends: Vec<Value>,
@@ -4193,12 +4194,16 @@ fn steady_canaried_decision(
 
     // Soaking: enforce zero-restart, zero-5xx above baseline, always-ready spill health.
     let baseline = prev.soak_baseline_restarts.unwrap_or(0);
-    let baseline_5xx = prev.soak_baseline_router_5xx.unwrap_or(0);
+    let stored_baseline_5xx = prev.soak_baseline_router_5xx.unwrap_or(0);
     let router_5xx = config
         .observed_router_5xx
         .get(&backend.name)
         .copied()
-        .unwrap_or(baseline_5xx);
+        .unwrap_or(stored_baseline_5xx);
+    // Rebase downward when the router restarted and its monotonic counter reset below the
+    // stored baseline so subsequent 5xx responses during soak are still detected immediately.
+    let baseline_5xx = stored_baseline_5xx.min(router_5xx);
+    let effective_baseline_5xx = Some(baseline_5xx);
     let soak_failure = if !dep_ready {
         Some("soak failed: backend Deployment has no ready replica".to_string())
     } else if current_restarts > baseline {
@@ -4269,7 +4274,7 @@ fn steady_canaried_decision(
             canary_spec_digest: Some(preflight.current_digest.clone()),
             last_canary_job_uid: prev.last_canary_job_uid.clone(),
             soak_baseline_restarts: prev.soak_baseline_restarts,
-            soak_baseline_router_5xx: prev.soak_baseline_router_5xx,
+            soak_baseline_router_5xx: effective_baseline_5xx,
             failure_reason: None,
         }
     } else {
@@ -4285,7 +4290,7 @@ fn steady_canaried_decision(
             canary_spec_digest: Some(preflight.current_digest.clone()),
             last_canary_job_uid: prev.last_canary_job_uid.clone(),
             soak_baseline_restarts: prev.soak_baseline_restarts,
-            soak_baseline_router_5xx: prev.soak_baseline_router_5xx,
+            soak_baseline_router_5xx: effective_baseline_5xx,
             failure_reason: None,
         }
     };
@@ -5765,9 +5770,23 @@ pub async fn reconcile_fweserving(
 
     let serving_api: Api<FweServing> = Api::namespaced(client.clone(), &namespace);
     let conditions = build_serving_conditions(serving, &decisions, &prev_status.conditions, now);
+    let backends_status: Vec<ServingBackendStatus> = decisions
+        .iter()
+        .map(|d| {
+            let mut st = d.status.clone();
+            if router_parse_err.is_some()
+                && prev_by_name
+                    .get(d.backend_name.as_str())
+                    .is_some_and(|p| p.in_router)
+            {
+                st.in_router = true;
+            }
+            st
+        })
+        .collect();
     let desired_status = FweServingStatus {
         observed_generation: serving.metadata.generation,
-        backends: decisions.iter().map(|d| d.status.clone()).collect(),
+        backends: backends_status,
         conditions,
     };
     patch_fweserving_status_if_changed(
@@ -9302,6 +9321,525 @@ exit "${MOCK_EXIT:-0}"
                 .all(|r| dep_golds_idx.iter().any(|d| d > r)),
             "editing gold ConfigMap values must drain router before updating Deployment"
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn isolated_ownership_guards_router_orphan_recovery_and_terminating_job_conflict()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let t0: jiff::Timestamp = "2026-12-19T12:00:00Z".parse()?;
+        let base_name = serving_backend_resource_name(SERVING_NAME, BACKEND_NAME);
+        let remote_cm_name = serving_remote_config_map_name(SERVING_NAME, BACKEND_NAME);
+
+        // 1. Foreign Service at `<base>` (with no Deployment yet): rejected without adoption.
+        {
+            let server = MockApiserver::new();
+            let serving = sample_serving(ServingPhase::Canary, true, 24, None);
+            let model = sample_model(Vec::new());
+            seed_common(&server, &serving, &model);
+            server.seed(
+                &services_col(),
+                &k8s_openapi::api::core::v1::Service {
+                    metadata: k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta {
+                        name: Some(base_name.clone()),
+                        namespace: Some(SERVING_NS.to_string()),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+            )?;
+            let client = server.client();
+            let res =
+                reconcile_fweserving(&client, &serving, &ServingReconcileConfig::default(), t0)
+                    .await;
+            assert!(
+                res.is_err(),
+                "foreign Service at `{base_name}` must be rejected"
+            );
+            let svc: k8s_openapi::api::core::v1::Service = server
+                .get_stored(&services_col(), &base_name)
+                .ok_or("foreign Service missing")?;
+            assert!(
+                svc.metadata.owner_references.is_none(),
+                "foreign Service must not be adopted"
+            );
+        }
+
+        // 2. Service with matching labels/annotations and FweServing name, but a stale UID from a
+        //    deleted-and-recreated FweServing: rejected by the UID ownership check.
+        {
+            let server = MockApiserver::new();
+            let serving = sample_serving(ServingPhase::Canary, true, 24, None);
+            let model = sample_model(Vec::new());
+            seed_common(&server, &serving, &model);
+            server.seed(
+                &services_col(),
+                &k8s_openapi::api::core::v1::Service {
+                    metadata: k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta {
+                        name: Some(base_name.clone()),
+                        namespace: Some(SERVING_NS.to_string()),
+                        labels: Some(super::build_backend_labels(
+                            SERVING_NAME,
+                            BACKEND_NAME,
+                            &base_name,
+                            super::COMPONENT_SERVING_BACKEND,
+                        )),
+                        annotations: Some(super::build_backend_annotations(
+                            SERVING_NAME,
+                            BACKEND_NAME,
+                        )),
+                        owner_references: Some(vec![
+                            k8s_openapi::apimachinery::pkg::apis::meta::v1::OwnerReference {
+                                api_version: format!("{API_GROUP}/{API_VERSION}"),
+                                kind: "FweServing".to_string(),
+                                name: SERVING_NAME.to_string(),
+                                uid: "00000000-0000-0000-0000-ffffffffffff".to_string(),
+                                controller: Some(true),
+                                block_owner_deletion: Some(true),
+                            },
+                        ]),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+            )?;
+            let client = server.client();
+            let res =
+                reconcile_fweserving(&client, &serving, &ServingReconcileConfig::default(), t0)
+                    .await;
+            assert!(
+                res.is_err(),
+                "Service owned by a stale FweServing UID must be rejected"
+            );
+        }
+
+        // 3. Backend with `remoteTier` and a foreign `<base>-remote` ConfigMap (no colliding
+        //    Service or Deployment): rejected without overwriting or adopting the ConfigMap.
+        {
+            let server = MockApiserver::new();
+            let mut serving = sample_serving(ServingPhase::Canary, true, 24, None);
+            serving.spec.backends[0].remote_tier = Some(fwe_operator_api::ServingRemoteTierSpec {
+                deadline_us: 1_500,
+                rows: None,
+                set_host_path: Some("/var/lib/fwe/sets".to_string()),
+                boxes: vec![fwe_operator_api::ServingRemoteBoxEndpointSpec {
+                    name: "tier-a".to_string(),
+                    addr: "expert-tier-a.inference.svc:9100".to_string(),
+                    deadline_us: None,
+                    rows: None,
+                    weight: None,
+                }],
+            });
+            let mut model = sample_model(Vec::new());
+            model.spec.store = Some(fwe_operator_api::ModelStoreSpec {
+                path: "model.k3xs".to_string(),
+                format: fwe_operator_api::StoreFormat::K3xsV1,
+                sha256: MODEL_SHA.to_string(),
+            });
+            model.spec.roots[0].store_host_path = Some("/var/lib/fwe/store".to_string());
+            seed_common(&server, &serving, &model);
+            server.seed(
+                &cms_col(),
+                &k8s_openapi::api::core::v1::ConfigMap {
+                    metadata: k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta {
+                        name: Some(remote_cm_name.clone()),
+                        namespace: Some(SERVING_NS.to_string()),
+                        ..Default::default()
+                    },
+                    data: Some(BTreeMap::from([(
+                        "keep".to_string(),
+                        "foreign".to_string(),
+                    )])),
+                    ..Default::default()
+                },
+            )?;
+            let client = server.client();
+            let res =
+                reconcile_fweserving(&client, &serving, &ServingReconcileConfig::default(), t0)
+                    .await;
+            assert!(
+                res.is_err(),
+                "foreign `{remote_cm_name}` ConfigMap must not be overwritten"
+            );
+            let cm: k8s_openapi::api::core::v1::ConfigMap = server
+                .get_stored(&cms_col(), &remote_cm_name)
+                .ok_or("foreign remote ConfigMap missing")?;
+            assert!(cm.metadata.owner_references.is_none());
+            assert_eq!(
+                cm.data
+                    .as_ref()
+                    .and_then(|d| d.get("keep"))
+                    .map(String::as_str),
+                Some("foreign")
+            );
+        }
+
+        // 4. Backend WITHOUT `remoteTier` and a foreign `<base>-remote` ConfigMap (no colliding
+        //    Service or Deployment): reconcile succeeds AND preserves the foreign ConfigMap.
+        {
+            let server = MockApiserver::new();
+            let serving = sample_serving(ServingPhase::Canary, true, 24, None);
+            let model = sample_model(Vec::new());
+            seed_common(&server, &serving, &model);
+            server.seed(
+                &cms_col(),
+                &k8s_openapi::api::core::v1::ConfigMap {
+                    metadata: k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta {
+                        name: Some(remote_cm_name.clone()),
+                        namespace: Some(SERVING_NS.to_string()),
+                        ..Default::default()
+                    },
+                    data: Some(BTreeMap::from([(
+                        "keep".to_string(),
+                        "foreign".to_string(),
+                    )])),
+                    ..Default::default()
+                },
+            )?;
+            reconcile_at(&server, &serving, t0, 0).await?;
+            let cm: k8s_openapi::api::core::v1::ConfigMap = server
+                .get_stored(&cms_col(), &remote_cm_name)
+                .ok_or("foreign stale-named ConfigMap must not be deleted")?;
+            assert_eq!(
+                cm.data
+                    .as_ref()
+                    .and_then(|d| d.get("keep"))
+                    .map(String::as_str),
+                Some("foreign")
+            );
+        }
+
+        // 5. `phase: Parked` with a foreign Deployment (`replicas = 3`) at `<base>`: rejected by
+        //    `upsert_backend_deployment` without scaling or adopting the foreign Deployment.
+        {
+            let server = MockApiserver::new();
+            let serving = sample_serving(ServingPhase::Parked, true, 24, None);
+            let model = sample_model(Vec::new());
+            seed_common(&server, &serving, &model);
+            server.seed(
+                &deployments_col(),
+                &k8s_openapi::api::apps::v1::Deployment {
+                    metadata: k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta {
+                        name: Some(base_name.clone()),
+                        namespace: Some(SERVING_NS.to_string()),
+                        ..Default::default()
+                    },
+                    spec: Some(k8s_openapi::api::apps::v1::DeploymentSpec {
+                        replicas: Some(3),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+            )?;
+            let client = server.client();
+            let res =
+                reconcile_fweserving(&client, &serving, &ServingReconcileConfig::default(), t0)
+                    .await;
+            assert!(
+                res.is_err(),
+                "Parked reconcile must reject a foreign Deployment at `{base_name}`"
+            );
+            let dep: k8s_openapi::api::apps::v1::Deployment = server
+                .get_stored(&deployments_col(), &base_name)
+                .ok_or("foreign Deployment missing")?;
+            assert_eq!(dep.spec.as_ref().and_then(|s| s.replicas), Some(3));
+            assert!(dep.metadata.owner_references.is_none());
+        }
+
+        // 6. Ready foreign Deployment at `<base>` during `phase: Canary`: rejected in
+        //    `decide_active_backend` BEFORE any canary Job is scheduled.
+        {
+            let server = MockApiserver::new();
+            let serving = sample_serving(ServingPhase::Canary, true, 24, None);
+            let model = sample_model(Vec::new());
+            seed_common(&server, &serving, &model);
+            server.seed(
+                &deployments_col(),
+                &k8s_openapi::api::apps::v1::Deployment {
+                    metadata: k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta {
+                        name: Some(base_name.clone()),
+                        namespace: Some(SERVING_NS.to_string()),
+                        generation: Some(1),
+                        ..Default::default()
+                    },
+                    spec: Some(k8s_openapi::api::apps::v1::DeploymentSpec {
+                        replicas: Some(1),
+                        ..Default::default()
+                    }),
+                    status: Some(DeploymentStatus {
+                        observed_generation: Some(1),
+                        ready_replicas: Some(1),
+                        updated_replicas: Some(1),
+                        replicas: Some(1),
+                        ..Default::default()
+                    }),
+                },
+            )?;
+            let client = server.client();
+            let res =
+                reconcile_fweserving(&client, &serving, &ServingReconcileConfig::default(), t0)
+                    .await;
+            assert!(res.is_err());
+            assert!(
+                server
+                    .get_stored::<k8s_openapi::api::batch::v1::Job>(&jobs_col(), &canary_job_name())
+                    .is_none(),
+                "no canary Job may be scheduled against a ready foreign Deployment"
+            );
+        }
+
+        // 7. Router ConfigMap still lists `backend-a` while `FweServing.status` is empty (`None`)
+        //    and `phase: Parked`: `cm_has_our_backends` cleans the stale entry out of `router-cm`.
+        //    Also validates untrimmed `name` and unknown top-level keys in `backends.yaml`.
+        {
+            assert!(
+                super::parse_router_backends_yaml(
+                    "backends:\n- name: \" untrimmed \"\n  url: http://a:8080\n"
+                )
+                .is_err()
+            );
+            assert!(
+                super::parse_router_backends_yaml(
+                    "backends:\n- name: ok\n  url: http://a:8080\nextra_top_key: true\n"
+                )
+                .is_err()
+            );
+
+            let server = MockApiserver::new();
+            let serving = sample_serving(ServingPhase::Parked, true, 24, None);
+            let model = sample_model(Vec::new());
+            seed_common(&server, &serving, &model);
+            server.seed(
+                &cms_col(),
+                &k8s_openapi::api::core::v1::ConfigMap {
+                    metadata: k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta {
+                        name: Some("router-cm".to_string()),
+                        namespace: Some(SERVING_NS.to_string()),
+                        ..Default::default()
+                    },
+                    data: Some(BTreeMap::from([(
+                        "backends.yaml".to_string(),
+                        concat!(
+                            "backends:\n",
+                            "- name: backend-a\n",
+                            "  url: http://stale:8080\n",
+                            "- name: ext-keep\n",
+                            "  url: http://ext-keep:8080\n",
+                        )
+                        .to_string(),
+                    )])),
+                    ..Default::default()
+                },
+            )?;
+            reconcile_at(&server, &serving, t0, 0).await?;
+            let cm: k8s_openapi::api::core::v1::ConfigMap = server
+                .get_stored(&cms_col(), "router-cm")
+                .ok_or("router-cm missing")?;
+            let parsed = super::parse_router_backends_yaml(
+                cm.data
+                    .as_ref()
+                    .and_then(|d| d.get("backends.yaml"))
+                    .ok_or("backends.yaml missing")?,
+            )?;
+            let names: Vec<&str> = parsed
+                .iter()
+                .filter_map(|e| e.get("name").and_then(serde_json::Value::as_str))
+                .collect();
+            assert_eq!(names, vec!["ext-keep"]);
+        }
+
+        // 8. Foreground-terminating canary Job (`409 AlreadyExists` on immediate create, then
+        //    non-reingestion while `deletionTimestamp` remains set), `Soaking` stability across
+        //    pending `FweModel` re-verification, router 5xx counter reset rebasing, and honest
+        //    `in_router: true` preservation when `Parked` hits malformed `backends.yaml`.
+        {
+            let server = MockApiserver::new();
+            let serving = sample_serving(ServingPhase::Canary, true, 24, None);
+            let model = sample_model(Vec::new());
+            seed_common(&server, &serving, &model);
+            reconcile_at(&server, &serving, t0, 0).await?;
+            mark_deployment_ready(&server)?;
+            let srv = stored_serving(&server)?;
+            reconcile_at(&server, &srv, t0, 10).await?;
+
+            // Fail the initial canary Job and ingest `Failed`.
+            server.fail_job(SERVING_NS, &canary_job_name(), "BackoffLimitExceeded", None)?;
+            let srv = stored_serving(&server)?;
+            reconcile_at(&server, &srv, t0, 20).await?;
+            let srv = stored_serving(&server)?;
+            assert_eq!(backend_status(&srv)?.state, BackendRolloutState::Failed);
+
+            // Transition phase `Canary -> Serving` while `retain_next_delete` keeps the failed
+            // Job terminating (`deletionTimestamp` set): `create` hits HTTP 409 (`AlreadyExists`),
+            // which reconcile tolerates (`Canarying`, `canary_jobs_scheduled` empty).
+            server.retain_next_delete(&jobs_col(), &canary_job_name());
+            let mut retry_srv = srv.clone();
+            retry_srv.spec.phase = ServingPhase::Serving;
+            server.seed(&fweservings_col(), &retry_srv)?;
+            let out_409 = reconcile_at(&server, &retry_srv, t0, 30).await?;
+            assert!(
+                out_409.canary_jobs_scheduled.is_empty(),
+                "409 conflict on foreground-terminating Job must return without error"
+            );
+            let srv_after_409 = stored_serving(&server)?;
+            assert_eq!(
+                backend_status(&srv_after_409)?.state,
+                BackendRolloutState::Canarying
+            );
+
+            // Next tick while the failed Job STILL has `deletionTimestamp` set (and
+            // `last_canary_job_uid` is now `None`): must hold `Canarying`, NOT re-ingest `Failed`.
+            reconcile_at(&server, &srv_after_409, t0, 35).await?;
+            let srv_still_term = stored_serving(&server)?;
+            assert_eq!(
+                backend_status(&srv_still_term)?.state,
+                BackendRolloutState::Canarying,
+                "terminating failed Job must never be ingested"
+            );
+
+            // Once Kubernetes finishes garbage-collecting the terminating Job, reconcile creates
+            // a fresh Job and transitions to `Soaking` on Pass.
+            let jobs_api: kube::Api<k8s_openapi::api::batch::v1::Job> =
+                kube::Api::namespaced(server.client(), SERVING_NS);
+            jobs_api
+                .delete(&canary_job_name(), &kube::api::DeleteParams::default())
+                .await?;
+            reconcile_at(&server, &srv_still_term, t0, 40).await?;
+            server.complete_job_with_log(SERVING_NS, &canary_job_name(), &pass_report())?;
+            let srv_ready_ingest = stored_serving(&server)?;
+            let client = server.client();
+            let cfg_5 = ServingReconcileConfig {
+                canary_image: None,
+                canary_active_deadline_secs: super::DEFAULT_CANARY_ACTIVE_DEADLINE_SECS,
+                observed_router_5xx: BTreeMap::from([(BACKEND_NAME.to_string(), 5_u64)]),
+            };
+            reconcile_fweserving(
+                &client,
+                &srv_ready_ingest,
+                &cfg_5,
+                t0 + SignedDuration::from_secs(50),
+            )
+            .await?;
+            let soak_srv = stored_serving(&server)?;
+            assert_eq!(
+                backend_status(&soak_srv)?.state,
+                BackendRolloutState::Soaking
+            );
+            assert_eq!(backend_status(&soak_srv)?.soak_baseline_router_5xx, Some(5));
+
+            // Pending `FweModel` re-verification during `Soaking` keeps the backend `Soaking`
+            // (`replicas == 1`, `in_router == true`).
+            let mut unverified_model = sample_model(Vec::new());
+            if let Some(st) = unverified_model.status.as_mut() {
+                st.nodes[0].verified = false;
+            }
+            server.seed(&fwemodels_col(), &unverified_model)?;
+            reconcile_fweserving(
+                &client,
+                &soak_srv,
+                &cfg_5,
+                t0 + SignedDuration::from_secs(60),
+            )
+            .await?;
+            let soak_unverified = stored_serving(&server)?;
+            assert_eq!(
+                backend_status(&soak_unverified)?.state,
+                BackendRolloutState::Soaking
+            );
+            assert!(backend_status(&soak_unverified)?.in_router);
+
+            // Router restart resets its monotonic 5xx counter `5 -> 0`: soak rebases
+            // `soak_baseline_router_5xx` to `Some(0)`, so a subsequent `1` fails the soak.
+            let cfg_0 = ServingReconcileConfig {
+                observed_router_5xx: BTreeMap::from([(BACKEND_NAME.to_string(), 0_u64)]),
+                ..cfg_5.clone()
+            };
+            reconcile_fweserving(
+                &client,
+                &soak_unverified,
+                &cfg_0,
+                t0 + SignedDuration::from_secs(70),
+            )
+            .await?;
+            let soak_rebased = stored_serving(&server)?;
+            assert_eq!(
+                backend_status(&soak_rebased)?.soak_baseline_router_5xx,
+                Some(0)
+            );
+
+            // Corrupt `backends.yaml` while parking a routed `Soaking` backend: scales Deployment
+            // to 0, returns `Err`, and keeps `status.backends[0].in_router == true` because the
+            // router ConfigMap could not be rewritten.
+            server.seed(
+                &cms_col(),
+                &k8s_openapi::api::core::v1::ConfigMap {
+                    metadata: k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta {
+                        name: Some("router-cm".to_string()),
+                        namespace: Some(SERVING_NS.to_string()),
+                        ..Default::default()
+                    },
+                    data: Some(BTreeMap::from([(
+                        "backends.yaml".to_string(),
+                        "backends: \"corrupt\"\n".to_string(),
+                    )])),
+                    ..Default::default()
+                },
+            )?;
+            let mut park_corrupt = soak_rebased.clone();
+            park_corrupt.spec.phase = ServingPhase::Parked;
+            server.seed(&fweservings_col(), &park_corrupt)?;
+            let park_err = reconcile_fweserving(
+                &client,
+                &park_corrupt,
+                &cfg_0,
+                t0 + SignedDuration::from_secs(80),
+            )
+            .await;
+            assert!(park_err.is_err());
+            let parked_after_corrupt = stored_serving(&server)?;
+            assert_eq!(
+                backend_status(&parked_after_corrupt)?.state,
+                BackendRolloutState::Parked
+            );
+            assert!(
+                backend_status(&parked_after_corrupt)?.in_router,
+                "`in_router` must stay true when malformed `backends.yaml` prevented router removal"
+            );
+
+            // Also confirm the rebased `0` baseline catches a single new 5xx (`0 -> 1`) on soak.
+            server.seed(
+                &cms_col(),
+                &k8s_openapi::api::core::v1::ConfigMap {
+                    metadata: k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta {
+                        name: Some("router-cm".to_string()),
+                        namespace: Some(SERVING_NS.to_string()),
+                        ..Default::default()
+                    },
+                    data: Some(BTreeMap::from([(
+                        "backends.yaml".to_string(),
+                        "backends: []\n".to_string(),
+                    )])),
+                    ..Default::default()
+                },
+            )?;
+            server.seed(&fweservings_col(), &soak_rebased)?;
+            let cfg_1 = ServingReconcileConfig {
+                observed_router_5xx: BTreeMap::from([(BACKEND_NAME.to_string(), 1_u64)]),
+                ..cfg_5
+            };
+            reconcile_fweserving(
+                &client,
+                &soak_rebased,
+                &cfg_1,
+                t0 + SignedDuration::from_secs(90),
+            )
+            .await?;
+            assert_eq!(
+                backend_status(&stored_serving(&server)?)?.state,
+                BackendRolloutState::Failed
+            );
+        }
+
         Ok(())
     }
 }
