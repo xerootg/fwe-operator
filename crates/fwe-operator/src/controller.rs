@@ -173,10 +173,11 @@ struct WatchScan {
     active_serving_nodes: BTreeSet<String>,
     /// `(namespace, model)` -> nodes with an active serving need for that model.
     model_active_nodes: BTreeMap<(String, String), BTreeSet<String>>,
-    /// `(namespace, model)` -> declared root nodes, for placement-driven verification warm-up.
+    /// `(namespace, model)` -> declared root nodes, for placement-driven verification.
     model_root_nodes: BTreeMap<(String, String), BTreeSet<String>>,
-    /// `(namespace, model)` pairs a placement needs but that are not yet verified or routed.
-    placement_pending_models: BTreeSet<(String, String)>,
+    /// `(namespace, model)` pairs referenced by an `FweExpertPlacement` (all roots stay eligible
+    /// because placement requires model-wide `Verified=True` on the current generation).
+    placement_referenced_models: BTreeSet<(String, String)>,
 }
 
 fn scan_watch_scope(
@@ -189,7 +190,7 @@ fn scan_watch_scope(
         active_serving_nodes: BTreeSet::new(),
         model_active_nodes: BTreeMap::new(),
         model_root_nodes: BTreeMap::new(),
-        placement_pending_models: BTreeSet::new(),
+        placement_referenced_models: BTreeSet::new(),
     };
 
     for model in models {
@@ -261,18 +262,8 @@ fn scan_watch_scope(
                 scan.referenced_nodes.insert(node.clone());
             }
         }
-        if model_name.is_empty() {
-            continue;
-        }
-        let verified_or_routed = models.iter().any(|m| {
-            m.namespace().as_deref() == Some(namespace.as_str())
-                && m.name_any() == model_name
-                && m.status.as_ref().is_some_and(|st| {
-                    !st.routed_layers.is_empty() || st.nodes.iter().any(|node_st| node_st.verified)
-                })
-        });
-        if !verified_or_routed {
-            scan.placement_pending_models
+        if !model_name.is_empty() {
+            scan.placement_referenced_models
                 .insert((namespace, model_name));
         }
     }
@@ -358,7 +349,7 @@ pub async fn run_reconcile_pass(
                 .or_default()
                 .extend(nodes.iter().cloned());
         }
-        for (namespace, model) in &scan.placement_pending_models {
+        for (namespace, model) in &scan.placement_referenced_models {
             if let Some(roots) = scan
                 .model_root_nodes
                 .get(&(namespace.clone(), model.clone()))
@@ -494,16 +485,28 @@ pub async fn run_controller_until(
     config: OperatorRunConfig,
     metrics: Arc<OperatorMetrics>,
     readiness: Arc<ReadinessState>,
-    mut shutdown: watch::Receiver<bool>,
+    shutdown: watch::Receiver<bool>,
 ) -> Result<(), OperatorError> {
     config.validate()?;
-
     let server = ObservabilityServer::bind(
         config.admin_listen,
         Arc::clone(&metrics),
         Arc::clone(&readiness),
     )
     .await?;
+    run_controller_with_server(client, config, server, metrics, readiness, shutdown).await
+}
+
+/// Runs the live controller loop against an already-bound [`ObservabilityServer`] until `shutdown` fires.
+pub async fn run_controller_with_server(
+    client: Client,
+    config: OperatorRunConfig,
+    server: ObservabilityServer,
+    metrics: Arc<OperatorMetrics>,
+    readiness: Arc<ReadinessState>,
+    mut shutdown: watch::Receiver<bool>,
+) -> Result<(), OperatorError> {
+    config.validate()?;
     let (server_shutdown_tx, server_shutdown_rx) = watch::channel(false);
     let server_handle = server.spawn(server_shutdown_rx);
 
@@ -574,9 +577,7 @@ mod tests {
     use tokio::net::TcpStream;
     use tokio::sync::watch;
 
-    use crate::controller::{
-        OperatorRunConfig, ReconcilePassSummary, run_controller_until, run_reconcile_pass,
-    };
+    use crate::controller::{OperatorRunConfig, ReconcilePassSummary, run_reconcile_pass};
     use crate::mock_k8s::MockApiserver;
     use crate::model::verify_job_name;
     use crate::observability::{ControllerKind, OperatorMetrics, ReadinessState};
@@ -1095,64 +1096,112 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn run_controller_until_gates_readiness_and_shuts_down_cleanly()
+    async fn run_controller_with_server_gates_readiness_survives_transient_errors_and_shuts_down()
     -> Result<(), Box<dyn std::error::Error>> {
-        // The reserved ephemeral port can race with a parallel test listener (the OS hands out
-        // just-freed ports eagerly), so retry the whole scenario on a bind failure.
-        for _attempt in 0..3 {
-            match run_controller_until_once().await {
-                Ok(()) => return Ok(()),
-                Err(err) => {
-                    if err.to_string().contains("Address already in use") {
-                        continue;
+        use std::convert::Infallible;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let mock = MockApiserver::new();
+        mock.seed("/api/v1/nodes", &sample_cluster_node(NODE))?;
+        mock.seed(&fwemodels_col(), &fresh_verified_model())?;
+        mock.seed(&cms_col(), &gold_table_cm())?;
+        mock.seed(&cms_col(), &canary_golds_cm())?;
+        mock.seed(&fweservings_col(), &sample_serving(ServingPhase::Canary))?;
+
+        let fail_api = Arc::new(AtomicBool::new(true));
+        let client = {
+            let mock_clone = mock.clone();
+            let fail_flag = Arc::clone(&fail_api);
+            let svc = tower::service_fn(move |req: http::Request<kube::client::Body>| {
+                let server = mock_clone.clone();
+                let should_fail = fail_flag.load(Ordering::SeqCst);
+                async move {
+                    if should_fail {
+                        let body = serde_json::to_vec(&serde_json::json!({
+                            "apiVersion": "v1",
+                            "kind": "Status",
+                            "status": "Failure",
+                            "message": "synthetic apiserver outage",
+                            "reason": "InternalError",
+                            "code": 500
+                        }))
+                        .unwrap_or_default();
+                        let resp = http::Response::builder()
+                            .status(http::StatusCode::INTERNAL_SERVER_ERROR)
+                            .header("content-type", "application/json")
+                            .body(kube::client::Body::from(body))
+                            .unwrap_or_else(|_| http::Response::new(kube::client::Body::empty()));
+                        Ok::<http::Response<kube::client::Body>, Infallible>(resp)
+                    } else {
+                        Ok::<http::Response<kube::client::Body>, Infallible>(
+                            server.handle(req).await,
+                        )
                     }
-                    return Err(err);
                 }
-            }
-        }
-        Err("admin listener bind kept racing with parallel test listeners".into())
-    }
-
-    async fn run_controller_until_once() -> Result<(), Box<dyn std::error::Error>> {
-        let server = MockApiserver::new();
-        server.seed("/api/v1/nodes", &sample_cluster_node(NODE))?;
-        server.seed(&fwemodels_col(), &fresh_verified_model())?;
-        server.seed(&cms_col(), &gold_table_cm())?;
-        server.seed(&cms_col(), &canary_golds_cm())?;
-        server.seed(&fweservings_col(), &sample_serving(ServingPhase::Canary))?;
-
-        // Reserve an ephemeral loopback port, release it, and hand it to the operator.
-        let probe =
-            tokio::net::TcpListener::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
-                .await?;
-        let admin_addr = probe.local_addr()?;
-        drop(probe);
-
-        let config = OperatorRunConfig {
-            admin_listen: admin_addr,
-            reconcile_interval: Duration::from_millis(200),
-            ..OperatorRunConfig::default()
+            });
+            kube::Client::new(svc, "default")
         };
 
         let metrics = Arc::new(OperatorMetrics::new());
         let readiness = Arc::new(ReadinessState::default());
+        let obs_server = crate::observability::ObservabilityServer::bind(
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+            Arc::clone(&metrics),
+            Arc::clone(&readiness),
+        )
+        .await?;
+        let admin_addr = obs_server.local_addr();
+
+        let config = OperatorRunConfig {
+            admin_listen: admin_addr,
+            reconcile_interval: Duration::from_millis(100),
+            ..OperatorRunConfig::default()
+        };
+
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
-        let client = server.client();
-        let mut handle = tokio::spawn(run_controller_until(
+        let mut handle = tokio::spawn(crate::controller::run_controller_with_server(
             client,
             config,
+            obs_server,
             Arc::clone(&metrics),
             Arc::clone(&readiness),
             shutdown_rx,
         ));
 
-        // A healthy run stays pending until shutdown; an early exit is a bind race or a bug.
-        if let Ok(joined) = tokio::time::timeout(Duration::from_millis(250), &mut handle).await {
-            joined??;
-            return Err("run_controller_until exited before shutdown was signaled".into());
+        // While the initial pass fails against a 500 API server, /healthz is 200 OK while
+        // /readyz stays 503 Service Unavailable with the outage message.
+        let unready_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        let mut saw_unready_outage = false;
+        while tokio::time::Instant::now() < unready_deadline {
+            if let Ok(resp) = send_raw(
+                admin_addr,
+                b"GET /readyz HTTP/1.1\r\nHost: localhost\r\n\r\n",
+            )
+            .await
+                && resp.starts_with("HTTP/1.1 503 Service Unavailable\r\n")
+                && resp.contains("synthetic apiserver outage")
+            {
+                saw_unready_outage = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
         }
+        assert!(
+            saw_unready_outage,
+            "/readyz must report 503 with the initial pass failure before the first snapshot"
+        );
+        let health_early = send_raw(
+            admin_addr,
+            b"GET /healthz HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        )
+        .await?;
+        assert!(
+            health_early.starts_with("HTTP/1.1 200 OK\r\n"),
+            "{health_early}"
+        );
 
-        // /readyz must transition to 200 after the first successful pass snapshot.
+        // Lift the outage: /readyz must transition to 200 after the first successful snapshot.
+        fail_api.store(false, Ordering::SeqCst);
         let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
         let mut ready = false;
         while tokio::time::Instant::now() < deadline {
@@ -1171,12 +1220,23 @@ mod tests {
         assert!(ready, "/readyz never became ready within the deadline");
         assert!(readiness.is_ready());
 
-        let health = send_raw(
+        // A transient API failure AFTER the first snapshot keeps /readyz at 200 OK (`ever_ready`).
+        fail_api.store(true, Ordering::SeqCst);
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        let ready_during_transient = send_raw(
             admin_addr,
-            b"GET /healthz HTTP/1.1\r\nHost: localhost\r\n\r\n",
+            b"GET /readyz HTTP/1.1\r\nHost: localhost\r\n\r\n",
         )
         .await?;
-        assert!(health.starts_with("HTTP/1.1 200 OK\r\n"), "{health}");
+        assert!(
+            ready_during_transient.starts_with("HTTP/1.1 200 OK\r\n"),
+            "transient API error after initial sync must not flap /readyz: {ready_during_transient}"
+        );
+
+        if let Ok(joined) = tokio::time::timeout(Duration::from_millis(20), &mut handle).await {
+            joined??;
+            return Err("run_controller_with_server exited before shutdown was signaled".into());
+        }
 
         let metrics_body = send_raw(
             admin_addr,
@@ -1203,6 +1263,191 @@ mod tests {
         assert!(started.elapsed() < Duration::from_secs(1));
         assert!(!readiness.is_alive());
         assert!(!readiness.is_ready());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn namespace_scoping_verify_parked_opt_in_multi_root_placement_and_probe_suppression()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use fwe_operator_api::{
+            FweExpertPlacement, FweExpertPlacementSpec, FweNode, FweNodeSpec, PlacementBankSpec,
+            PlacementBoxSpec, PlacementConfigMapRef, PlacementRank, PlacementRoutingSpec,
+        };
+
+        let t0: Timestamp = "2026-12-19T12:00:00Z".parse()?;
+        let server = MockApiserver::new();
+        server.seed("/api/v1/nodes", &sample_cluster_node(NODE))?;
+        server.seed("/api/v1/nodes", &sample_cluster_node("node-b"))?;
+
+        // Two-root FweModel in `inference` + an FweModel in `other` that namespace-scoping ignores.
+        let mut two_root = sample_model();
+        two_root.spec.roots.push(ModelNodeRootSpec {
+            node: "node-b".to_string(),
+            host_path: "/var/lib/fwe/models/q4".to_string(),
+            store_host_path: None,
+            snapshot_host_path: None,
+        });
+        server.seed(&fwemodels_col(), &two_root)?;
+        let mut other_model = sample_model();
+        other_model.metadata.namespace = Some("other".to_string());
+        server.seed(
+            &format!("/apis/{API_GROUP}/{API_VERSION}/namespaces/other/fwemodels"),
+            &other_model,
+        )?;
+        let mut other_serving = sample_serving(ServingPhase::Canary);
+        other_serving.metadata.namespace = Some("other".to_string());
+        server.seed(
+            &format!("/apis/{API_GROUP}/{API_VERSION}/namespaces/other/fweservings"),
+            &other_serving,
+        )?;
+
+        // 1. Scoped to `inference`, `verify_parked_models = true` schedules verification Jobs in
+        //    `inference` even while `FweServing` is Parked, and never touches namespace `other`.
+        server.seed(&fweservings_col(), &sample_serving(ServingPhase::Parked))?;
+        let metrics = OperatorMetrics::new();
+        let opt_in_cfg = OperatorRunConfig {
+            namespace: Some(NS.to_string()),
+            verify_parked_models: true,
+            ..OperatorRunConfig::default()
+        };
+        let s1 = run_pass(&server, &metrics, &opt_in_cfg, t0).await?;
+        assert!(s1.errors.is_empty(), "{:?}", s1.errors);
+        assert!(
+            server
+                .get_stored::<Job>(&jobs_col(), &verify_job_name(MODEL_NAME, NODE))
+                .is_some(),
+            "verify_parked_models=true must schedule verify Jobs even while Parked"
+        );
+        assert!(
+            server
+                .get_stored::<Job>(
+                    "/apis/batch/v1/namespaces/other/jobs",
+                    &verify_job_name(MODEL_NAME, NODE)
+                )
+                .is_none(),
+            "namespace-scoped pass must ignore resources in other namespaces"
+        );
+
+        // Complete `node-a` only, leaving `node-b` unverified; then switch to default
+        // `verify_parked_models = false` with an `FweExpertPlacement` referencing `MODEL_NAME`.
+        // Both roots must remain eligible so `node-b` also reaches `Verified=True`.
+        complete_verify_job_with_times(&server, t0, t0 + SignedDuration::from_secs(10))?;
+        let mut placement = FweExpertPlacement::new(
+            "place-a",
+            FweExpertPlacementSpec {
+                model: MODEL_NAME.to_string(),
+                layers: Vec::new(),
+                routing: PlacementRoutingSpec {
+                    csv: PlacementConfigMapRef {
+                        config_map: "missing-csv".to_string(),
+                        key: Some("routing.csv".to_string()),
+                    },
+                    rank: PlacementRank::Decode,
+                },
+                bank: PlacementBankSpec {
+                    mib: Some(1024.0),
+                    align_mib: Some(2.0),
+                    overlap_mib: Some(0.0),
+                    ..Default::default()
+                },
+                boxes: vec![PlacementBoxSpec {
+                    name: "box-b".to_string(),
+                    node: Some("node-b".to_string()),
+                    budget_gib: Some(8.0),
+                    budget_mib: None,
+                    budget_bytes: None,
+                    compute: None,
+                    combos: None,
+                    advertised_set: None,
+                }],
+            },
+        );
+        placement.metadata.namespace = Some(NS.to_string());
+        server.seed(
+            &format!("/apis/{API_GROUP}/{API_VERSION}/namespaces/{NS}/fweexpertplacements"),
+            &placement,
+        )?;
+        let default_scoped = OperatorRunConfig {
+            namespace: Some(NS.to_string()),
+            verify_parked_models: false,
+            ..OperatorRunConfig::default()
+        };
+        let s2 = run_pass(
+            &server,
+            &metrics,
+            &default_scoped,
+            t0 + SignedDuration::from_secs(20),
+        )
+        .await?;
+        assert!(s2.errors.is_empty(), "{:?}", s2.errors);
+        // Pass `s2` ingested `node-a` (so `node-a` is now `verified = true`) and scheduled `node-b`;
+        // a subsequent pass must still keep `node-b` eligible rather than reverting it to `ParkedDeferral`.
+        assert!(
+            server
+                .get_stored::<Job>(&jobs_col(), &verify_job_name(MODEL_NAME, "node-b"))
+                .is_some(),
+            "placement-referenced multi-root model must schedule verification on its remaining root"
+        );
+        let report_b = serde_json::to_string(&crate::model::VerifyJobReport {
+            node: "node-b".to_string(),
+            verified_at: None,
+            files: vec![ModelFileMemo {
+                path: "model.gguf".to_string(),
+                sha256: MODEL_SHA.to_string(),
+                size_bytes: 1024,
+                mtime_unix: 1_766_140_000,
+            }],
+            store: None,
+            snapshot: None,
+            inspect_gguf_stdout: "GGUF v3 (1 shard(s)): 10 tensors (0 IQ4_XS), payload=1.0 MiB"
+                .to_string(),
+            verify_store_stdout: None,
+            routed_layers: Vec::new(),
+        })?;
+        server.complete_job_with_log(NS, &verify_job_name(MODEL_NAME, "node-b"), &report_b)?;
+        let s3 = run_pass(
+            &server,
+            &metrics,
+            &default_scoped,
+            t0 + SignedDuration::from_secs(40),
+        )
+        .await?;
+        assert!(s3.errors.is_empty(), "{:?}", s3.errors);
+        assert_eq!(
+            stored_model_condition(&server)?.status,
+            ConditionStatus::True
+        );
+
+        // 2. Active serving suppresses opt-in `FweNode` bandwidth probe Jobs on that node.
+        let mut fwenode: FweNode = server
+            .get_stored(&fwenodes_col(), NODE)
+            .ok_or("FweNode missing")?;
+        fwenode.spec = FweNodeSpec { probe: true };
+        server.seed(&fwenodes_col(), &fwenode)?;
+        server.seed(&cms_col(), &gold_table_cm())?;
+        server.seed(&cms_col(), &canary_golds_cm())?;
+        let mut active_srv: FweServing = server
+            .get_stored(&fweservings_col(), SERVING_NAME)
+            .ok_or("stored FweServing missing")?;
+        active_srv.spec.phase = ServingPhase::Canary;
+        server.seed(&fweservings_col(), &active_srv)?;
+        let s4 = run_pass(
+            &server,
+            &metrics,
+            &default_scoped,
+            t0 + SignedDuration::from_secs(60),
+        )
+        .await?;
+        assert!(s4.errors.is_empty(), "{:?}", s4.errors);
+        assert!(
+            server
+                .get_stored::<Job>(
+                    "/apis/batch/v1/namespaces/fwe-system/jobs",
+                    &crate::node::probe_job_name(NODE)
+                )
+                .is_none(),
+            "active serving node must suppress opt-in node bandwidth probe Jobs"
+        );
         Ok(())
     }
 }

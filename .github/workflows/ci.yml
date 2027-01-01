@@ -85,8 +85,11 @@ jobs:
           cache-to: type=gha,mode=max,scope=image-${{ matrix.arch }}
       - name: Smoke test built container
         run: |
+          set -euo pipefail
           docker run --rm fwe-operator:ci --help >/dev/null
-          docker run --rm fwe-operator:ci crds | head -n 5 | grep -q CustomResourceDefinition
+          docker run --rm fwe-operator:ci run --help >/dev/null
+          CRDS_OUT="$(docker run --rm fwe-operator:ci crds)"
+          printf '%s\n' "$CRDS_OUT" | grep -q "^kind: CustomResourceDefinition$"
       - name: Log in to ghcr.io
         if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
         uses: docker/login-action@v3

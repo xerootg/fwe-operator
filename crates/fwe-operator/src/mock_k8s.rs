@@ -303,7 +303,7 @@ impl MockApiserver {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    async fn handle(&self, req: Request<Body>) -> Response<Body> {
+    pub(crate) async fn handle(&self, req: Request<Body>) -> Response<Body> {
         let method = req.method().clone();
         let path = req.uri().path().to_string();
         let query = req.uri().query().unwrap_or("").to_string();
